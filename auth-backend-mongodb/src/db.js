@@ -34,6 +34,26 @@ export async function connectMongo() {
   await resetsCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'ttl_password_resets' });
   await resetsCol.createIndex({ username: 1 }, { unique: true, name: 'uniq_reset_username' });
 
+  const fcmTokensCol = database.collection('fcm_tokens');
+  await fcmTokensCol.createIndex({ uid: 1, deviceId: 1 }, { unique: true, name: 'uniq_fcm_uid_device' });
+  await fcmTokensCol.createIndex({ token: 1 }, { unique: true, name: 'uniq_fcm_token' });
+  await fcmTokensCol.createIndex({ uid: 1 }, { name: 'idx_fcm_uid' });
+
+  const dispatchesCol = database.collection('notification_dispatches');
+  await dispatchesCol.createIndex({ dedupKey: 1 }, { unique: true, name: 'uniq_dispatch_dedup' });
+  await dispatchesCol.createIndex(
+    { createdAt: 1 },
+    { expireAfterSeconds: 86400, name: 'ttl_notification_dispatches' }
+  );
+
+  const adminAccountsCol = database.collection('admin_accounts');
+  await adminAccountsCol.createIndex({ username: 1 }, { unique: true, name: 'uniq_admin_username' });
+  await adminAccountsCol.createIndex({ uid: 1 }, { unique: true, name: 'uniq_admin_uid' });
+  await adminAccountsCol.createIndex({ role: 1, status: 1 }, { name: 'idx_admin_role_status' });
+
+  const userConsentsCol = database.collection('user_consents');
+  await userConsentsCol.createIndex({ uid: 1 }, { unique: true, name: 'uniq_consent_uid' });
+
   return { client, db: database };
 }
 

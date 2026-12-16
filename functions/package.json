@@ -1,0 +1,19 @@
+{
+  "name": "pulsechat-cloud-functions",
+  "description": "Firebase Cloud Functions for PulseChat RBAC custom claim synchronization from Firestore admin_whitelist.",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "lint": "node --check index.js src/claimsSync.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.2.0"
+  },
+  "private": true
+}

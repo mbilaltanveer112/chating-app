@@ -26,6 +26,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Notifications
@@ -70,6 +72,8 @@ fun ProfileScreen(
     twoStepEnabled: Boolean = false,
     lockedChatsCount: Int = 0,
     blockedUsersCount: Int = 0,
+    isAdmin: Boolean = false,
+    onOpenAdminPanel: () -> Unit = {},
     onOpenPrivacySecurity: () -> Unit = {},
     onSaveProfile: (String, String, Bitmap?) -> Unit,
     onToggleDarkMode: (Boolean) -> Unit,
@@ -267,6 +271,57 @@ fun ProfileScreen(
             }
         }
 
+        // Admin Panel Entry (visible exclusively to active admins/moderators/support agents)
+        if (isAdmin) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenAdminPanel)
+                    .testTag("open_admin_panel_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.AdminPanelSettings,
+                                contentDescription = "Open Chat Admin Panel",
+                                tint = MaterialTheme.colorScheme.onSecondary
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Chat Admin Panel",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "SaaS dashboard, users, moderation & broadcasts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open Admin Panel"
+                    )
+                }
+            }
+        }
+
         // Privacy & Security Hub Entry
         Surface(
             shape = RoundedCornerShape(22.dp),
@@ -371,12 +426,13 @@ fun ProfileScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Rounded.Notifications, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column {
-                            Text("Message Alerts", style = MaterialTheme.typography.titleSmall)
-                            Text("Local alerts for incoming chats", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Push Notifications", style = MaterialTheme.typography.titleSmall)
+                            Text("Real-time alerts in foreground & background", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Switch(
@@ -395,7 +451,48 @@ fun ProfileScreen(
                             } else {
                                 onToggleNotifications(enabled)
                             }
+                        },
+                        modifier = Modifier.testTag("notifications_switch")
+                    )
+                }
+
+                val isBatteryUnrestricted = remember(context) {
+                    com.example.util.NotificationHelper.isIgnoringBatteryOptimizations(context)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            com.example.util.NotificationHelper.openBatteryOptimizationSettings(context)
                         }
+                        .padding(vertical = 8.dp)
+                        .testTag("battery_optimization_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text("Background Delivery", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = if (isBatteryUnrestricted) {
+                                    "Unrestricted • Reliable background push"
+                                } else {
+                                    "Battery optimized • Tap to allow unrestricted delivery"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open battery optimization settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

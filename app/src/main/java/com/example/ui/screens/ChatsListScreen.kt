@@ -979,10 +979,13 @@ private fun ChatRoomListItem(
         roomTheme.accent.accentColor(isDarkTheme)
     }
     val hasCustomTheme = !roomTheme.isDefault
-    val activeTypers = room.activeTypingUids(currentUserId, typingClockMs)
+    val excludedTypingUids = remember(blockedUserIds, blockedEitherWayUserIds) {
+        blockedUserIds + blockedEitherWayUserIds
+    }
+    val activeTypers = room.activeTypingUids(currentUserId, typingClockMs, excludedUids = excludedTypingUids)
     val othersTyping = activeTypers.isNotEmpty() && !isBlockedEitherWay
     val typingText = if (room.isGroup) {
-        "${room.typingSummaryLabel(currentUserId, usersMap, typingClockMs)}..."
+        "${room.typingSummaryLabel(currentUserId, usersMap, typingClockMs, excludedUids = excludedTypingUids)}..."
     } else {
         "is typing..."
     }
@@ -1218,7 +1221,7 @@ private fun ChatRoomListItem(
                             if (isEncryptedPreview) {
                                 Icon(
                                     imageVector = Icons.Rounded.Lock,
-                                    contentDescription = "End-to-end encrypted",
+                                    contentDescription = "Server-managed encrypted",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(13.dp)
                                 )

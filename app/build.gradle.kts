@@ -29,15 +29,31 @@ android {
         envFile.inputStream().use { load(it) }
       }
     }
-    fun envString(key: String): String {
-      val raw = (envProps.getProperty(key) ?: System.getenv(key) ?: "").trim().removeSurrounding("\"")
+    fun envString(key: String, default: String = ""): String {
+      val fromEnv = (envProps.getProperty(key) ?: System.getenv(key) ?: "").trim().removeSurrounding("\"")
+      val raw = fromEnv.ifEmpty { default }
+      val escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+      return "\"$escaped\""
+    }
+    fun httpUrlEnvString(key: String, default: String): String {
+      val fromEnv = (envProps.getProperty(key) ?: System.getenv(key) ?: "").trim().removeSurrounding("\"")
+      val isHttpUrl = fromEnv.startsWith("https://", ignoreCase = true) ||
+        fromEnv.startsWith("http://", ignoreCase = true)
+      if (fromEnv.isNotEmpty() && !isHttpUrl) {
+        logger.warn("Ignoring non-HTTP(S) $key value in BuildConfig; falling back to default auth backend URL.")
+      }
+      val raw = if (isHttpUrl) fromEnv else default
       val escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
       return "\"$escaped\""
     }
     buildConfigField("String", "TURN_SERVER_URL", envString("TURN_SERVER_URL"))
     buildConfigField("String", "TURN_USERNAME", envString("TURN_USERNAME"))
     buildConfigField("String", "TURN_CREDENTIAL", envString("TURN_CREDENTIAL"))
-    buildConfigField("String", "AUTH_BACKEND_BASE_URL", envString("AUTH_BACKEND_BASE_URL"))
+    buildConfigField(
+      "String",
+      "AUTH_BACKEND_BASE_URL",
+      httpUrlEnvString("AUTH_BACKEND_BASE_URL", "https://chating-app-1pdm.onrender.com")
+    )
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -132,6 +148,8 @@ dependencies {
   implementation(libs.firebase.ai)
   implementation(libs.firebase.firestore)
   implementation(libs.firebase.auth)
+  implementation(libs.firebase.storage)
+  implementation(libs.firebase.messaging)
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)

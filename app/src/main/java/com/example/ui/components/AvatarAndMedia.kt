@@ -73,7 +73,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -223,13 +225,20 @@ fun TypingDots(
 fun TypingIndicatorBubble(
     typers: List<Pair<String, PublicProfile?>>,
     label: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bubbleColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    dotColor: Color = MaterialTheme.colorScheme.primary,
+    labelColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    avatarBorderColor: Color = MaterialTheme.colorScheme.background
 ) {
     val visibleTypers = typers.take(3)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .semantics { contentDescription = label }
+            .semantics {
+                contentDescription = label
+                liveRegion = LiveRegionMode.Polite
+            }
             .testTag("typing_indicator_bubble"),
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -245,7 +254,7 @@ fun TypingIndicatorBubble(
                             .offset(x = (idx * 16).dp)
                             .border(
                                 width = 1.5.dp,
-                                color = MaterialTheme.colorScheme.background,
+                                color = avatarBorderColor,
                                 shape = CircleShape
                             )
                             .clip(CircleShape)
@@ -265,13 +274,13 @@ fun TypingIndicatorBubble(
 
         Surface(
             shape = RoundedCornerShape(
-                topStart = 20.dp,
-                topEnd = 20.dp,
+                topStart = 12.dp,
+                topEnd = 12.dp,
                 bottomStart = 6.dp,
-                bottomEnd = 20.dp
+                bottomEnd = 12.dp
             ),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            tonalElevation = 2.dp
+            color = bubbleColor,
+            shadowElevation = 0.8.dp
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -279,13 +288,13 @@ fun TypingIndicatorBubble(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 TypingDots(
-                    color = MaterialTheme.colorScheme.primary,
+                    color = dotColor,
                     dotSize = 6.dp
                 )
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = labelColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -301,9 +310,11 @@ fun VoiceNoteContent(
     isPlaying: Boolean,
     progress: Float,
     onTogglePlay: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeColorOverride: Color? = null
 ) {
-    val activeColor = if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
+    val activeColor = activeColorOverride
+        ?: if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
     val trackColor = activeColor.copy(alpha = 0.28f)
     val bars = remember(message.waveform) {
         if (message.waveform.isNotEmpty()) message.waveform
@@ -375,9 +386,11 @@ fun VoiceNoteContent(
 fun DocumentAttachmentContent(
     message: ChatMessage,
     isFromMe: Boolean,
-    onOpenDocument: () -> Unit
+    onOpenDocument: () -> Unit,
+    contentColorOverride: Color? = null
 ) {
-    val contentColor = if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+    val contentColor = contentColorOverride
+        ?: if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = contentColor.copy(alpha = 0.1f),
@@ -504,7 +517,8 @@ fun VideoAttachmentContent(
 
 @Composable
 fun FullScreenImageDialog(
-    bitmap: Bitmap,
+    bitmap: Bitmap? = null,
+    imageUrl: String? = null,
     caption: String,
     isAiImage: Boolean,
     onDismiss: () -> Unit,
@@ -521,14 +535,25 @@ fun FullScreenImageDialog(
                 .background(Color.Black.copy(alpha = 0.95f))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = caption.ifBlank { "Full screen photo" },
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(vertical = 72.dp)
-            )
+            if (!imageUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = imageUrl,
+                    contentDescription = caption.ifBlank { "Full screen photo" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(vertical = 72.dp)
+                )
+            } else if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = caption.ifBlank { "Full screen photo" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(vertical = 72.dp)
+                )
+            }
 
             Row(
                 modifier = Modifier

@@ -127,7 +127,8 @@ enum class ReportStatus(
     PENDING("pending", "Pending Review"),
     UNDER_REVIEW("under_review", "Under Review"),
     RESOLVED("resolved", "Resolved"),
-    DISMISSED("dismissed", "Dismissed");
+    DISMISSED("dismissed", "Dismissed"),
+    REJECTED("rejected", "Rejected");
 
     companion object {
         fun fromWire(value: String?): ReportStatus =
@@ -211,7 +212,10 @@ data class PrivacySettings(
     val screenshotMode: String = ScreenshotProtectionMode.ALLOW.wireValue,
     val defaultDisappearingSeconds: Long = 0L,
     val spamProtectionLevel: String = SpamProtectionLevel.STANDARD.wireValue,
-    val e2eeEnabled: Boolean = true,
+    val e2eeEnabled: Boolean = false,
+    val adminAccessDisclosureAcceptedAtEpochMs: Long = 0L,
+    val migrationConsentStatus: String = "pending",
+    val encryptionPolicyVersion: String = "server_managed_v1",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -263,6 +267,11 @@ data class UserReport(
     val status: String = ReportStatus.PENDING.wireValue,
     val reviewNotes: String = "",
     val reviewedBy: String = "",
+    val assignedToUid: String = "",
+    val assignedToName: String = "",
+    val internalNotes: String = "",
+    val actionTaken: String = "",
+    val actionHistory: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {

@@ -116,19 +116,7 @@ object E2eeCryptoManager {
      * (when available on device) so private keys are never stored in plaintext in DataStore.
      */
     fun wrapPrivateMaterialForStorage(material: LocalE2eeKeyMaterial): String {
-        val json = JSONObject().apply {
-            put("userId", material.userId)
-            put("keyVersion", material.keyVersion)
-            put("ikPub", material.identityPublicKey)
-            put("ikPriv", material.identityPrivateKey)
-            put("spkPub", material.signedPreKeyPublic)
-            put("spkPriv", material.signedPreKeyPrivate)
-            put("spkSig", material.signedPreKeySignature)
-            put("opkPub", material.oneTimePreKeyPublic)
-            put("opkPriv", material.oneTimePreKeyPrivate)
-            put("fp", material.keyFingerprint)
-        }.toString()
-
+        val json = materialToJson(material)
         val masterKey = getOrCreateAndroidKeyStoreMasterKey()
         return if (masterKey != null) {
             val cipher = Cipher.getInstance(AES_GCM)
@@ -167,20 +155,55 @@ object E2eeCryptoManager {
                 }
                 else -> return null
             }
-            val obj = JSONObject(jsonStr)
-            LocalE2eeKeyMaterial(
-                userId = obj.getString("userId"),
-                keyVersion = obj.optInt("keyVersion", 1),
-                identityPublicKey = obj.getString("ikPub"),
-                identityPrivateKey = obj.getString("ikPriv"),
-                signedPreKeyPublic = obj.getString("spkPub"),
-                signedPreKeyPrivate = obj.getString("spkPriv"),
-                signedPreKeySignature = obj.getString("spkSig"),
-                oneTimePreKeyPublic = obj.getString("opkPub"),
-                oneTimePreKeyPrivate = obj.getString("opkPriv"),
-                keyFingerprint = obj.getString("fp")
-            )
+            materialFromJson(jsonStr)
         }.getOrNull()
+    }
+
+    /**
+     * Serializes a user's key material for storage in their strictly owner-only Firestore
+     * document (`users/{uid}/security/e2ee_key_backup`) so relogin, reinstall, and new devices
+     * restore the exact same keys while `/chats/{chatId}/messages` remain E2EE-encrypted.
+     */
+    fun encodeMaterialForCloudBackup(material: LocalE2eeKeyMaterial): String {
+        val raw = encodeKey(materialToJson(material).toByteArray(StandardCharsets.UTF_8))
+        return "v1:$raw"
+    }
+
+    fun decodeMaterialFromCloudBackup(encoded: String): LocalE2eeKeyMaterial? {
+        if (!encoded.startsWith("v1:")) return null
+        return runCatching {
+            val jsonStr = String(decodeKey(encoded.removePrefix("v1:")), StandardCharsets.UTF_8)
+            materialFromJson(jsonStr)
+        }.getOrNull()
+    }
+
+    private fun materialToJson(material: LocalE2eeKeyMaterial): String = JSONObject().apply {
+        put("userId", material.userId)
+        put("keyVersion", material.keyVersion)
+        put("ikPub", material.identityPublicKey)
+        put("ikPriv", material.identityPrivateKey)
+        put("spkPub", material.signedPreKeyPublic)
+        put("spkPriv", material.signedPreKeyPrivate)
+        put("spkSig", material.signedPreKeySignature)
+        put("opkPub", material.oneTimePreKeyPublic)
+        put("opkPriv", material.oneTimePreKeyPrivate)
+        put("fp", material.keyFingerprint)
+    }.toString()
+
+    private fun materialFromJson(jsonStr: String): LocalE2eeKeyMaterial {
+        val obj = JSONObject(jsonStr)
+        return LocalE2eeKeyMaterial(
+            userId = obj.getString("userId"),
+            keyVersion = obj.optInt("keyVersion", 1),
+            identityPublicKey = obj.getString("ikPub"),
+            identityPrivateKey = obj.getString("ikPriv"),
+            signedPreKeyPublic = obj.getString("spkPub"),
+            signedPreKeyPrivate = obj.getString("spkPriv"),
+            signedPreKeySignature = obj.getString("spkSig"),
+            oneTimePreKeyPublic = obj.getString("opkPub"),
+            oneTimePreKeyPrivate = obj.getString("opkPriv"),
+            keyFingerprint = obj.getString("fp")
+        )
     }
 
     fun verifySignedPreKey(bundle: UserKeyBundle): Boolean {

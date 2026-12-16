@@ -1,0 +1,599 @@
+package com.example.ui.screens
+
+import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.PublicProfile
+import com.example.data.model.StatusUpdate
+import com.example.data.model.UserPrivate
+import com.example.data.model.UserStatusGroup
+import com.example.data.model.formatStatusTimestamp
+import com.example.data.model.groupStatusesForFeed
+import com.example.ui.components.AddStatusBottomSheet
+import com.example.ui.components.SegmentedStatusRingAvatar
+import com.example.ui.components.StatusStoryViewerDialog
+import com.example.ui.components.UserAvatar
+import com.example.ui.theme.StatusAddCircleBgDark
+import com.example.ui.theme.StatusAddCircleBgLight
+import com.example.ui.theme.StatusAvatarBgDark
+import com.example.ui.theme.StatusDividerDark
+import com.example.ui.theme.StatusRingUnviewed
+import com.example.ui.theme.StatusSectionHeaderDark
+import com.example.ui.theme.StatusSubtitleDark
+import com.example.ui.theme.StatusSurfaceDark
+import com.example.ui.viewmodel.UiState
+import com.example.util.MediaUtils
+import kotlinx.coroutines.launch
+
+private data class ActiveStatusViewerState(
+    val ownerName: String,
+    val ownerAvatarData: String,
+    val ownerPhotoUrl: String,
+    val statuses: List<StatusUpdate>,
+    val initialIndex: Int,
+    val isOwnStatus: Boolean
+)
+
+@Composable
+fun UpdatesScreen(
+    currentUserId: String,
+    privateUser: UserPrivate?,
+    statusesState: UiState<List<StatusUpdate>>,
+    usersMap: Map<String, PublicProfile>,
+    blockedUserIds: Set<String>,
+    isDarkTheme: Boolean,
+    isPosting: Boolean,
+    onPostTextStatus: (text: String, bgHex: String, onDone: () -> Unit) -> Unit,
+    onPostPhotoStatus: (bitmap: Bitmap, caption: String, onDone: () -> Unit) -> Unit,
+    onMarkStatusViewed: (StatusUpdate) -> Unit,
+    onDeleteStatus: (StatusUpdate, onDone: () -> Unit) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val surfaceBg = if (isDarkTheme) StatusSurfaceDark else MaterialTheme.colorScheme.background
+    val titleColor = if (isDarkTheme) Color.White else MaterialTheme.colorScheme.onBackground
+    val subtitleColor = if (isDarkTheme) StatusSubtitleDark else MaterialTheme.colorScheme.onSurfaceVariant
+    val sectionColor = if (isDarkTheme) StatusSectionHeaderDark else MaterialTheme.colorScheme.onSurfaceVariant
+    val dividerColor = if (isDarkTheme) StatusDividerDark else MaterialTheme.colorScheme.outlineVariant
+    val addCircleBg = if (isDarkTheme) StatusAddCircleBgDark else StatusAddCircleBgLight
+
+    var showAddSheet by remember { mutableStateOf(false) }
+    var pendingPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var activeViewer by remember { mutableStateOf<ActiveStatusViewerState?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val bmp = MediaUtils.uriToBitmap(context, uri, maxDimension = 1200)
+                if (bmp != null) {
+                    pendingPhotoBitmap = bmp
+                    showAddSheet = true
+                } else {
+                    onNotify("Unable to load selected photo")
+                }
+            }
+        }
+    }
+
+    val allStatuses = (statusesState as? UiState.Success)?.data.orEmpty()
+    val partition = remember(allStatuses, currentUserId, blockedUserIds, usersMap) {
+        groupStatusesForFeed(
+            allStatuses = allStatuses,
+            currentUserId = currentUserId,
+            blockedUserIds = blockedUserIds,
+            usersMap = usersMap
+        )
+    }
+
+    // Keep viewer synced if user deletes one of their own statuses while viewing
+    val viewer = activeViewer
+    val syncedViewer = remember(viewer, allStatuses) {
+        if (viewer == null) null
+        else {
+            val remaining = if (viewer.isOwnStatus) {
+                partition.myStatuses
+            } else {
+                val ownerUid = viewer.statuses.firstOrNull()?.userId
+                (partition.recentUpdates + partition.viewedUpdates)
+                    .firstOrNull { it.userId == ownerUid }
+                    ?.statuses
+                    ?: viewer.statuses
+            }
+            if (remaining.isEmpty()) null else viewer.copy(statuses = remaining)
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("updates_screen"),
+        color = surfaceBg
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            // Top Bar: "Updates" + Camera icon
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Updates",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontSize = 23.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = titleColor
+                )
+
+                IconButton(
+                    onClick = {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("updates_camera_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PhotoCamera,
+                        contentDescription = "Add photo status",
+                        tint = titleColor,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                // My Status Row
+                item(key = "my_status_row") {
+                    MyStatusRow(
+                        privateUser = privateUser,
+                        myStatuses = partition.myStatuses,
+                        isDarkTheme = isDarkTheme,
+                        titleColor = titleColor,
+                        subtitleColor = subtitleColor,
+                        addCircleBg = addCircleBg,
+                        onRowClick = {
+                            if (partition.myStatuses.isNotEmpty()) {
+                                activeViewer = ActiveStatusViewerState(
+                                    ownerName = privateUser?.displayName?.ifBlank { "My Status" } ?: "My Status",
+                                    ownerAvatarData = privateUser?.avatarData.orEmpty(),
+                                    ownerPhotoUrl = privateUser?.photoUrl.orEmpty(),
+                                    statuses = partition.myStatuses,
+                                    initialIndex = 0,
+                                    isOwnStatus = true
+                                )
+                            } else {
+                                pendingPhotoBitmap = null
+                                showAddSheet = true
+                            }
+                        },
+                        onAddClick = {
+                            pendingPhotoBitmap = null
+                            showAddSheet = true
+                        }
+                    )
+                }
+
+                item(key = "divider_top") {
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = dividerColor,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Loading / Error indicator
+                if (statusesState is UiState.Loading) {
+                    item(key = "statuses_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = StatusRingUnviewed,
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 2.5.dp
+                            )
+                        }
+                    }
+                } else if (statusesState is UiState.Error) {
+                    item(key = "statuses_error") {
+                        Text(
+                            text = statusesState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                        )
+                    }
+                } else {
+                    // RECENT UPDATES section
+                    item(key = "recent_header") {
+                        SectionHeading(
+                            label = "RECENT UPDATES",
+                            color = sectionColor
+                        )
+                    }
+
+                    if (partition.recentUpdates.isEmpty()) {
+                        item(key = "recent_empty") {
+                            Text(
+                                text = "No recent updates from contacts right now.",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                color = subtitleColor,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
+                    } else {
+                        items(
+                            items = partition.recentUpdates,
+                            key = { "recent_${it.userId}" }
+                        ) { group ->
+                            StatusUpdateContactRow(
+                                group = group,
+                                hasUnviewed = true,
+                                titleColor = titleColor,
+                                subtitleColor = subtitleColor,
+                                onClick = {
+                                    activeViewer = ActiveStatusViewerState(
+                                        ownerName = group.userName,
+                                        ownerAvatarData = group.avatarData,
+                                        ownerPhotoUrl = group.photoUrl,
+                                        statuses = group.statuses,
+                                        initialIndex = group.firstUnviewedIndexFor(currentUserId),
+                                        isOwnStatus = false
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    item(key = "divider_mid") {
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = dividerColor,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
+
+                    // VIEWED UPDATES section
+                    item(key = "viewed_header") {
+                        SectionHeading(
+                            label = "VIEWED UPDATES",
+                            color = sectionColor
+                        )
+                    }
+
+                    if (partition.viewedUpdates.isEmpty()) {
+                        item(key = "viewed_empty") {
+                            Text(
+                                text = "Statuses you've already viewed appear here.",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                color = subtitleColor,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("viewed_updates_empty_text")
+                            )
+                        }
+                    } else {
+                        items(
+                            items = partition.viewedUpdates,
+                            key = { "viewed_${it.userId}" }
+                        ) { group ->
+                            StatusUpdateContactRow(
+                                group = group,
+                                hasUnviewed = false,
+                                titleColor = titleColor,
+                                subtitleColor = subtitleColor,
+                                onClick = {
+                                    activeViewer = ActiveStatusViewerState(
+                                        ownerName = group.userName,
+                                        ownerAvatarData = group.avatarData,
+                                        ownerPhotoUrl = group.photoUrl,
+                                        statuses = group.statuses,
+                                        initialIndex = 0,
+                                        isOwnStatus = false
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        AddStatusBottomSheet(
+            pendingPhotoBitmap = pendingPhotoBitmap,
+            isPosting = isPosting,
+            onPickPhoto = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onClearPhoto = { pendingPhotoBitmap = null },
+            onPostText = { text, bgHex ->
+                onPostTextStatus(text, bgHex) {
+                    showAddSheet = false
+                    pendingPhotoBitmap = null
+                }
+            },
+            onPostPhoto = { bitmap, caption ->
+                onPostPhotoStatus(bitmap, caption) {
+                    showAddSheet = false
+                    pendingPhotoBitmap = null
+                }
+            },
+            onDismiss = {
+                showAddSheet = false
+                pendingPhotoBitmap = null
+            }
+        )
+    }
+
+    if (syncedViewer != null) {
+        StatusStoryViewerDialog(
+            ownerName = syncedViewer.ownerName,
+            ownerAvatarData = syncedViewer.ownerAvatarData,
+            ownerPhotoUrl = syncedViewer.ownerPhotoUrl,
+            statuses = syncedViewer.statuses,
+            initialIndex = syncedViewer.initialIndex,
+            isOwnStatus = syncedViewer.isOwnStatus,
+            onMarkViewed = onMarkStatusViewed,
+            onDeleteStatus = { status ->
+                onDeleteStatus(status) {
+                    if (syncedViewer.statuses.size <= 1) {
+                        activeViewer = null
+                    }
+                }
+            },
+            onDismiss = { activeViewer = null }
+        )
+    }
+}
+
+@Composable
+private fun MyStatusRow(
+    privateUser: UserPrivate?,
+    myStatuses: List<StatusUpdate>,
+    isDarkTheme: Boolean,
+    titleColor: Color,
+    subtitleColor: Color,
+    addCircleBg: Color,
+    onRowClick: () -> Unit,
+    onAddClick: () -> Unit
+) {
+    val hasActive = myStatuses.isNotEmpty()
+    val latestMs = myStatuses.lastOrNull()?.createdEpochMs ?: 0L
+    val subtitle = if (!hasActive) {
+        "Tap to add status"
+    } else {
+        val countLabel = if (myStatuses.size == 1) "1 update" else "${myStatuses.size} updates"
+        "${formatStatusTimestamp(latestMs)} • $countLabel"
+    }
+    val hasCustomPhoto = !privateUser?.avatarData.isNullOrBlank() || !privateUser?.photoUrl.isNullOrBlank()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onRowClick)
+            .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 14.dp)
+            .testTag("my_status_row"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (hasActive) {
+            SegmentedStatusRingAvatar(
+                name = privateUser?.displayName.orEmpty().ifBlank { "Me" },
+                avatarData = privateUser?.avatarData.orEmpty(),
+                photoUrl = privateUser?.photoUrl.orEmpty(),
+                segmentCount = myStatuses.size,
+                hasUnviewed = true,
+                ringSize = 58.dp,
+                avatarSize = 48.dp
+            )
+        } else if (hasCustomPhoto) {
+            UserAvatar(
+                name = privateUser?.displayName.orEmpty().ifBlank { "Me" },
+                avatarData = privateUser?.avatarData.orEmpty(),
+                photoUrl = privateUser?.photoUrl.orEmpty(),
+                isOnline = false,
+                size = 56.dp
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(if (isDarkTheme) StatusAvatarBgDark else MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Person,
+                    contentDescription = "My Status",
+                    tint = if (isDarkTheme) Color.White.copy(alpha = 0.88f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "My Status",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                color = subtitleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        IconButton(
+            onClick = onAddClick,
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("add_status_plus_button")
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(addCircleBg),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Add new status",
+                    tint = StatusRingUnviewed,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeading(
+    label: String,
+    color: Color
+) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.8.sp
+        ),
+        color = color,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp)
+    )
+}
+
+@Composable
+private fun StatusUpdateContactRow(
+    group: UserStatusGroup,
+    hasUnviewed: Boolean,
+    titleColor: Color,
+    subtitleColor: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .testTag("status_row_${group.userId}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        SegmentedStatusRingAvatar(
+            name = group.userName,
+            avatarData = group.avatarData,
+            photoUrl = group.photoUrl,
+            segmentCount = group.statuses.size,
+            hasUnviewed = hasUnviewed,
+            ringSize = 58.dp,
+            avatarSize = 48.dp
+        )
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = group.userName,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = formatStatusTimestamp(group.latestTimestampMs),
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                color = subtitleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

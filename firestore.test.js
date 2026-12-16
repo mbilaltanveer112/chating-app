@@ -843,6 +843,18 @@ test("Security docs & Reports: owner-only 2FA/chat_lock/privacy_settings; admin-
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("security").doc("privacy_settings").get()
   );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("security").doc("e2ee_key_backup").set({
+      docType: "e2ee_key_backup",
+      activeFingerprint: "AAAA-BBBB-CCCC-DDDD",
+      materials: ["v1:dGVzdC1rZXktbWF0ZXJpYWw="],
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("security").doc("e2ee_key_backup").get()
+  );
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("security").doc("unknown_doc").set({
       docType: "unknown_doc",
@@ -1134,6 +1146,243 @@ test("Bidirectional block markers (blocked_by): blocker sets own marker under ta
     aliceDb.collection("users").doc(BOB_UID).collection("blocked_by").doc(ALICE_UID).delete()
   );
 });
+
+test("Firebase Auth custom claims authorize admin roles cleanly and block suspended or normal users", async () => {
+  const superAdminDb = testEnv.authenticatedContext("super_claim_uid", {
+    admin: true,
+    adminRole: "super_admin",
+  }).firestore();
+  const supportDb = testEnv.authenticatedContext("support_claim_uid", {
+    admin: true,
+    adminRole: "support_agent",
+  }).firestore();
+  const normalDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Super Admin authorized purely via custom claims can read & manage /admins and app settings
+  await assertSucceeds(
+    superAdminDb.collection("admin_settings").doc("app_config").set({
+      appName: "PulseChat",
+      maintenanceMode: false,
+      registrationEnabled: true,
+      updatedByUid: "super_claim_uid",
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("admins").doc("support_claim_uid").set({
+      uid: "support_claim_uid",
+      role: "support_agent",
+      active: true,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Support Agent can list reports and read app settings, but cannot overwrite app settings or promote roles
+  await assertSucceeds(supportDb.collection("reports").get());
+  await assertFails(
+    supportDb.collection("admin_settings").doc("app_config").update({
+      maintenanceMode: true,
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    supportDb.collection("admins").doc(BOB_UID).set({
+      uid: BOB_UID,
+      role: "super_admin",
+      active: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Normal user cannot write admin settings or read all admin roles
+  await assertFails(normalDb.collection("admins").get());
+  await assertFails(
+    normalDb.collection("admin_settings").doc("app_config").update({
+      maintenanceMode: true,
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Deactivating /admins/{uid} overrides claim access cleanly
+  await assertSucceeds(
+    superAdminDb.collection("admins").doc("support_claim_uid").update({
+      active: false,
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(supportDb.collection("reports").get());
+});
+
+test("Admin whitelist: super_admin-only CRUD with strict schema validation; normal users, admins, and moderators denied", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const normalDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const regularAdminDb = testEnv.authenticatedContext("regular_admin_uid", {
+    admin: true,
+    adminRole: "admin",
+  }).firestore();
+  const superAdminDb = testEnv.authenticatedContext("super_whitelist_uid", {
+    admin: true,
+    adminRole: "super_admin",
+  }).firestore();
+
+  // Super Admin creates valid UID and email whitelist entries
+  await assertSucceeds(
+    superAdminDb.collection("admin_whitelist").doc("wl_alice").set({
+      uid: ALICE_UID,
+      role: "moderator",
+      active: true,
+      displayName: "Alice Mod",
+      addedByUid: "super_whitelist_uid",
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("admin_whitelist").doc("wl_email").set({
+      email: "ops@pulsechat.app",
+      role: "admin",
+      active: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Super Admin can read/list, update active flag, and delete whitelist entries
+  await assertSucceeds(superAdminDb.collection("admin_whitelist").get());
+  await assertSucceeds(
+    superAdminDb.collection("admin_whitelist").doc("wl_alice").update({
+      active: false,
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Invalid role, uppercase email, or missing identifier fail validation
+  await assertFails(
+    superAdminDb.collection("admin_whitelist").doc("wl_bad_role").set({
+      uid: CHARLIE_UID,
+      role: "root_owner",
+      active: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    superAdminDb.collection("admin_whitelist").doc("wl_bad_email").set({
+      email: "UpperCase@PulseChat.app",
+      role: "admin",
+      active: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    superAdminDb.collection("admin_whitelist").doc("wl_no_target").set({
+      role: "admin",
+      active: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Unauthenticated, normal users, and non-super admins cannot read, list, create, or delete whitelist entries
+  for (const db of [unauthDb, normalDb, regularAdminDb]) {
+    await assertFails(db.collection("admin_whitelist").doc("wl_alice").get());
+    await assertFails(db.collection("admin_whitelist").get());
+    await assertFails(
+      db.collection("admin_whitelist").doc("wl_escalate").set({
+        uid: BOB_UID,
+        role: "super_admin",
+        active: true,
+        createdAt: pastTimestamp(),
+      })
+    );
+    await assertFails(db.collection("admin_whitelist").doc("wl_alice").delete());
+  }
+
+  await assertSucceeds(superAdminDb.collection("admin_whitelist").doc("wl_email").delete());
+});
+
+test("Admin logs: authorized admins record immutable admin_logs entries; non-admins, spoofing, update, and delete denied", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const normalDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const modDb = testEnv.authenticatedContext("mod_logger_uid", {
+    admin: true,
+    adminRole: "moderator",
+  }).firestore();
+  const otherAdminDb = testEnv.authenticatedContext("other_admin_uid", {
+    admin: true,
+    adminRole: "admin",
+  }).firestore();
+
+  // Moderator records user suspension and report resolution in admin_logs
+  await assertSucceeds(
+    modDb.collection("admin_logs").doc("log_suspend_bob").set({
+      adminUid: "mod_logger_uid",
+      actionType: "USER_SUSPENDED",
+      timestamp: pastTimestamp(),
+      targetDocumentId: BOB_UID,
+      targetCollection: "user_moderation",
+      adminName: "Mod One",
+      adminRole: "moderator",
+      details: "Repeated spam violations",
+    })
+  );
+  await assertSucceeds(
+    modDb.collection("admin_logs").doc("log_resolve_rep").set({
+      adminUid: "mod_logger_uid",
+      actionType: "REPORT_RESOLVED",
+      timestamp: pastTimestamp(),
+      targetDocumentId: "rep_123",
+    })
+  );
+
+  // Admins can read/list admin_logs
+  await assertSucceeds(otherAdminDb.collection("admin_logs").get());
+  await assertSucceeds(modDb.collection("admin_logs").doc("log_suspend_bob").get());
+
+  // Admins cannot update or delete existing admin_logs (immutable audit trail)
+  await assertFails(
+    otherAdminDb.collection("admin_logs").doc("log_suspend_bob").update({
+      actionType: "USER_REACTIVATED",
+    })
+  );
+  await assertFails(
+    otherAdminDb.collection("admin_logs").doc("log_suspend_bob").delete()
+  );
+
+  // Admin cannot spoof another admin's UID
+  await assertFails(
+    modDb.collection("admin_logs").doc("log_spoof").set({
+      adminUid: "other_admin_uid",
+      actionType: "USER_SUSPENDED",
+      timestamp: pastTimestamp(),
+      targetDocumentId: BOB_UID,
+    })
+  );
+
+  // Missing required fields or extra unapproved fields fail
+  await assertFails(
+    modDb.collection("admin_logs").doc("log_missing_target").set({
+      adminUid: "mod_logger_uid",
+      actionType: "USER_SUSPENDED",
+      timestamp: pastTimestamp(),
+    })
+  );
+
+  // Unauthenticated and normal users cannot read or write admin_logs
+  for (const db of [unauthDb, normalDb]) {
+    await assertFails(db.collection("admin_logs").get());
+    await assertFails(db.collection("admin_logs").doc("log_suspend_bob").get());
+    await assertFails(
+      db.collection("admin_logs").doc("log_unauth").set({
+        adminUid: BOB_UID,
+        actionType: "USER_SUSPENDED",
+        timestamp: pastTimestamp(),
+        targetDocumentId: ALICE_UID,
+      })
+    );
+  }
+});
+
+
+
 
 
 

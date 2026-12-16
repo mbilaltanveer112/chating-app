@@ -6,6 +6,7 @@ import com.example.R
 import com.example.ui.auth.AuthValidators
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -19,6 +20,7 @@ import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -63,9 +65,11 @@ class MongoAuthRepository(
                 )
             )
         val okHttp = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(65, TimeUnit.SECONDS)
+            .callTimeout(75, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .apply {
                 if (BuildConfig.DEBUG) {
                     addInterceptor(
@@ -178,7 +182,7 @@ class MongoAuthRepository(
     }
 
     override suspend fun loginWithUsername(username: String, password: String): Result<SparkAuthResult> {
-        val userCheck = AuthValidators.validateUsername(username)
+        val userCheck = AuthValidators.validateLoginIdentifier(username)
         if (!userCheck.valid) return Result.failure(IllegalArgumentException(userCheck.error))
         if (password.isEmpty()) return Result.failure(IllegalArgumentException("Enter your password."))
 
@@ -466,6 +470,7 @@ class MongoAuthRepository(
 
     private fun mapBackendError(error: Throwable, fallback: String): String {
         if (error is HttpException) {
+            val code = error.code()
             val bodyStr = runCatching { error.response()?.errorBody()?.string() }.getOrNull()
             if (!bodyStr.isNullOrBlank()) {
                 val parsed = runCatching { errorAdapter.fromJson(bodyStr) }.getOrNull()
@@ -473,10 +478,22 @@ class MongoAuthRepository(
                     ?: parsed?.message?.takeIf { it.isNotBlank() }
                 if (!msg.isNullOrBlank()) return msg
             }
-            return "Server returned HTTP ${error.code()}."
+            return when (code) {
+                401 -> "Invalid username or password."
+                429 -> "Too many authentication requests. Please wait a moment and try again."
+                502, 503, 504 ->
+                    "The authentication server is waking up or temporarily unavailable. Please try again in a few seconds."
+                else -> "Server returned HTTP $code."
+            }
+        }
+        if (error is SocketTimeoutException) {
+            return "The authentication server is taking longer than usual to wake up. Please wait a moment and try again."
         }
         if (error is IOException) {
-            return "Cannot reach MongoDB Auth server. Check your internet connection or AUTH_BACKEND_BASE_URL."
+            return "Cannot reach the authentication server. Check your internet connection or AUTH_BACKEND_BASE_URL."
+        }
+        if (error is FirebaseAuthException) {
+            return "Unable to complete Firebase sign-in with the session token. Verify the backend uses the same Firebase project."
         }
         return error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
     }

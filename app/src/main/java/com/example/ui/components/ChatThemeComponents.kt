@@ -58,6 +58,10 @@ import androidx.compose.ui.unit.dp
 import com.example.ui.theme.ChatAccentOption
 import com.example.ui.theme.ChatBackgroundOption
 import com.example.ui.theme.ChatCategoryTag
+import com.example.ui.theme.ChatIncomingWhite
+import com.example.ui.theme.ChatInkDark
+import com.example.ui.theme.ChatMutedSecondary
+import com.example.ui.theme.ChatOutgoingMint
 import com.example.ui.theme.ChatThemePreference
 import kotlin.math.sin
 
@@ -72,7 +76,9 @@ fun ChatThemedBackground(
 
     Box(modifier = modifier.background(baseBg)) {
         when (theme.background) {
-            ChatBackgroundOption.DEFAULT -> Unit
+            ChatBackgroundOption.DEFAULT -> {
+                WhatsAppDoodleWallpaper(modifier = Modifier.fillMaxSize())
+            }
             ChatBackgroundOption.SOFT_TINT -> {
                 Box(
                     modifier = Modifier
@@ -308,6 +314,13 @@ fun ChatThemeBottomSheet(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
+                    val previewUseClassicLight = draft.accent == ChatAccentOption.DEFAULT
+                    val previewIncomingBg = if (previewUseClassicLight) ChatIncomingWhite else MaterialTheme.colorScheme.surfaceVariant
+                    val previewIncomingText = if (previewUseClassicLight) ChatInkDark else MaterialTheme.colorScheme.onSurface
+                    val previewOutgoingBg = if (previewUseClassicLight) ChatOutgoingMint else previewAccent
+                    val previewOutgoingText = if (previewUseClassicLight) ChatInkDark else previewOnAccent
+                    val previewLabelColor = if (draft.background == ChatBackgroundOption.DEFAULT) ChatMutedSecondary else MaterialTheme.colorScheme.onSurfaceVariant
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,32 +329,34 @@ fun ChatThemeBottomSheet(
                         Text(
                             text = "Preview",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = previewLabelColor
                         )
                         ChatCategoryBadge(tag = draft.tag, accentColor = previewAccent)
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant
+                            shape = RoundedCornerShape(12.dp),
+                            color = previewIncomingBg,
+                            shadowElevation = 0.8.dp
                         ) {
                             Text(
                                 text = "Ready for today's update?",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = previewIncomingText,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
                         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = previewAccent
+                                shape = RoundedCornerShape(12.dp),
+                                color = previewOutgoingBg,
+                                shadowElevation = 0.8.dp
                             ) {
                                 Text(
                                     text = "On it — sending details now!",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = previewOnAccent,
+                                    color = previewOutgoingText,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }

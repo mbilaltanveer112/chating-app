@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.handleFirestoreError
+import com.example.data.model.AdminClaimsParser
 import com.example.data.model.BlockHistoryEvent
 import com.example.data.model.BlockedUserRecord
 import com.example.data.model.ChatLockConfig
@@ -26,11 +27,15 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
@@ -113,6 +118,65 @@ class SecurityRepository(
             handleFirestoreError(e, OperationType.GET, "key_bundles/$userId")
             null
         }
+    }
+
+    data class E2eeKeyBackup(
+        val activeFingerprint: String,
+        val materials: List<com.example.security.LocalE2eeKeyMaterial>
+    )
+
+    suspend fun getE2eeKeyBackup(userId: String): E2eeKeyBackup? {
+        if (userId.isBlank()) return null
+        return try {
+            val snap = db.collection("users").document(userId)
+                .collection("security").document("e2ee_key_backup")
+                .get().await()
+            if (!snap.exists()) return null
+            val activeFp = snap.getString("activeFingerprint").orEmpty()
+            val rawList = (snap.get("materials") as? List<*>)
+                .orEmpty()
+                .filterIsInstance<String>()
+            val decoded = rawList.mapNotNull { encoded ->
+                com.example.security.E2eeCryptoManager.decodeMaterialFromCloudBackup(encoded)
+                    ?.takeIf { it.userId == userId }
+            }
+            if (decoded.isEmpty()) null else E2eeKeyBackup(activeFp, decoded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Non-fatal fallback: keep working with local device keys if rules aren't deployed or offline
+            null
+        }
+    }
+
+    suspend fun saveE2eeKeyBackup(
+        activeFingerprint: String,
+        materials: List<com.example.security.LocalE2eeKeyMaterial>
+    ): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        val ownMaterials = materials
+            .filter { it.userId == uid }
+            .distinctBy { it.keyFingerprint }
+            .sortedByDescending { it.keyVersion }
+            .take(20)
+        require(ownMaterials.isNotEmpty()) { "No E2EE key material to back up" }
+        val encoded = ownMaterials.map {
+            com.example.security.E2eeCryptoManager.encodeMaterialForCloudBackup(it)
+        }.filter { it.length <= 4000 }
+        require(encoded.isNotEmpty()) { "Encoded E2EE key backup exceeds size limits" }
+        val resolvedActiveFp = activeFingerprint.ifBlank { ownMaterials.first().keyFingerprint }.take(64)
+        val ref = db.collection("users").document(uid)
+            .collection("security").document("e2ee_key_backup")
+        val payload = hashMapOf<String, Any>(
+            "docType" to "e2ee_key_backup",
+            "activeFingerprint" to resolvedActiveFp,
+            "materials" to encoded,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        upsertSecurityDoc(ref, payload)
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
     }
 
     // --- Block / Unblock & Block Audit History ---
@@ -475,22 +539,65 @@ class SecurityRepository(
 
     // --- Reports & Admin Review ---
 
+    private fun observeAuthClaims(userId: String): Flow<Map<String, Any?>> = callbackFlow {
+        suspend fun emitLatest() {
+            val user = auth.currentUser
+            if (user == null || user.uid != userId) {
+                trySend(emptyMap())
+                return
+            }
+            val claims = runCatching {
+                user.getIdToken(false).await()?.claims.orEmpty()
+            }.getOrElse { emptyMap() }
+            trySend(claims)
+        }
+
+        val listener = FirebaseAuth.IdTokenListener {
+            launch { emitLatest() }
+        }
+        auth.addIdTokenListener(listener)
+        launch { emitLatest() }
+        awaitClose { auth.removeIdTokenListener(listener) }
+    }
+
+    private data class AdminDocStatus(
+        val exists: Boolean = false,
+        val active: Boolean? = null,
+        val status: String? = null,
+        val role: String? = null
+    )
+
     fun observeIsAdmin(userId: String): Flow<Boolean> = flow {
         val path = "admins/$userId"
-        emitAll(
-            db.collection("admins").document(userId)
-                .snapshots()
-                .map { snapshot -> snapshot.exists() }
-                .catch { error ->
-                    val fsErr = unwrapFirestore(error)
-                    if (fsErr == null && error is CancellationException) throw error
-                    if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                        emit(false)
-                    } else {
-                        handleFirestoreError(fsErr ?: error, OperationType.GET, path)
-                        emit(false)
-                    }
+        val docFlow = db.collection("admins").document(userId)
+            .snapshots()
+            .map { snapshot ->
+                AdminDocStatus(
+                    exists = snapshot.exists(),
+                    active = snapshot.getBoolean("active"),
+                    status = snapshot.getString("status"),
+                    role = snapshot.getString("role")
+                )
+            }
+            .catch { error ->
+                val fsErr = unwrapFirestore(error)
+                if (fsErr == null && error is CancellationException) throw error
+                if (fsErr?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    handleFirestoreError(fsErr ?: error, OperationType.GET, path)
                 }
+                emit(AdminDocStatus())
+            }
+
+        emitAll(
+            combine(observeAuthClaims(userId), docFlow) { claims, doc ->
+                AdminClaimsParser.resolveEffectiveAdminRole(
+                    claims = claims,
+                    adminDocExists = doc.exists,
+                    adminDocActive = doc.active,
+                    adminDocStatus = doc.status,
+                    adminDocRole = doc.role
+                ) != null
+            }
         )
     }
 

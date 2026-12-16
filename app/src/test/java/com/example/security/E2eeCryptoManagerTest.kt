@@ -210,4 +210,58 @@ class E2eeCryptoManagerTest {
         assertEquals("", displayed[1].text)
         assertTrue(displayed[1].decryptionError.isNotBlank())
     }
+
+    @Test
+    fun cloudKeyBackup_roundTripsAndDecryptsOldMessagesAfterFreshDeviceRestore() = runBlocking {
+        val aliceV1 = E2eeCryptoManager.generateLocalKeyMaterial("alice_uid", keyVersion = 1)
+        val aliceV2 = E2eeCryptoManager.generateLocalKeyMaterial("alice_uid", keyVersion = 2)
+        val bob = E2eeCryptoManager.generateLocalKeyMaterial("bob_uid", keyVersion = 1)
+
+        // Alice encrypts an old message with v1 before rotating to v2 and losing local device storage
+        val env = E2eeCryptoManager.encryptForRecipients(
+            chatId = "dm_relogin",
+            messageId = "msg_old_1",
+            senderMaterial = aliceV1,
+            plaintextText = "Old encrypted message survives relogin!",
+            mediaData = "",
+            recipientBundles = listOf(aliceV1.toPublicKeyBundle(), bob.toPublicKeyBundle())
+        )
+        val oldMsg = ChatMessage(
+            id = "msg_old_1",
+            chatId = "dm_relogin",
+            senderId = "alice_uid",
+            senderName = "Alice",
+            memberUids = listOf("alice_uid", "bob_uid"),
+            type = "text",
+            text = "",
+            isEncrypted = true,
+            encryptionVersion = env.encryptionVersion,
+            encryptedPayload = env.encryptedPayload,
+            wrappedKeys = env.wrappedKeys
+        )
+
+        // Simulate saving backup to users/{uid}/security/e2ee_key_backup and restoring on a brand-new device
+        val encodedHistory = listOf(aliceV2, aliceV1).map {
+            E2eeCryptoManager.encodeMaterialForCloudBackup(it)
+        }
+        val restoredMaterials = encodedHistory
+            .mapNotNull { E2eeCryptoManager.decodeMaterialFromCloudBackup(it) }
+            .associateBy { it.keyFingerprint }
+
+        assertEquals(2, restoredMaterials.size)
+        assertEquals(aliceV1, restoredMaterials[aliceV1.keyFingerprint])
+        assertEquals(aliceV2, restoredMaterials[aliceV2.keyFingerprint])
+        assertNull(E2eeCryptoManager.decodeMaterialFromCloudBackup("invalid_format"))
+
+        val freshBridge = MessageSecurityBridge()
+        val displayed = freshBridge.decryptMessagesForDisplay(
+            messages = listOf(oldMsg),
+            currentUid = "alice_uid",
+            localMaterial = aliceV2,
+            keyBundles = mapOf("alice_uid" to aliceV2.toPublicKeyBundle()),
+            materialsByFingerprint = restoredMaterials
+        )
+        assertEquals("Old encrypted message survives relogin!", displayed[0].text)
+        assertEquals("", displayed[0].decryptionError)
+    }
 }

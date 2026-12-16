@@ -82,3 +82,40 @@ export function validatePasswordStrength(password = '') {
   if (!/[^a-zA-Z0-9\s]/.test(str)) return { valid: false, error: 'Include at least one special character.' };
   return { valid: true };
 }
+
+export const VALID_ADMIN_ROLES = new Set([
+  'super_admin',
+  'admin',
+  'moderator',
+  'support_agent'
+]);
+
+const ADMIN_USERNAME_REGEX = /^[a-z0-9._@-]{3,50}$/;
+
+export function validateAdminUsername(raw = '') {
+  const normalized = normalizeUsername(raw);
+  if (normalized.length < 3 || normalized.length > 50) {
+    return { valid: false, error: 'Admin username must be between 3 and 50 characters.', normalized };
+  }
+  if (!ADMIN_USERNAME_REGEX.test(normalized) || !/[a-z0-9]/.test(normalized)) {
+    return {
+      valid: false,
+      error: 'Use letters, numbers, dots, underscores, hyphens, or @ without spaces.',
+      normalized
+    };
+  }
+  return { valid: true, normalized };
+}
+
+export function validateAdminRole(raw = '') {
+  const normalized = String(raw || '').trim().toLowerCase();
+  if (!VALID_ADMIN_ROLES.has(normalized)) {
+    return {
+      valid: false,
+      error: 'Invalid admin role. Must be super_admin, admin, moderator, or support_agent.',
+      normalized
+    };
+  }
+  return { valid: true, normalized };
+}
+

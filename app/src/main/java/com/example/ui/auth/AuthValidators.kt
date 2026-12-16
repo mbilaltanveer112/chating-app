@@ -174,4 +174,32 @@ object AuthValidators {
             FieldValidationResult(true, normalizedValue = normalized)
         }
     }
+
+    private val ADMIN_IDENTIFIER_REGEX = Regex("^[a-z0-9._@-]{3,50}$")
+
+    fun validateLoginIdentifier(raw: String): FieldValidationResult {
+        val normalized = normalizeUsername(raw)
+        return when {
+            normalized.isEmpty() ->
+                FieldValidationResult(false, "Enter your username.", normalizedValue = normalized)
+            normalized.length < 3 || normalized.length > 50 ->
+                FieldValidationResult(false, "Username must be between 3 and 30 characters.", normalizedValue = normalized)
+            !ADMIN_IDENTIFIER_REGEX.matches(normalized) || !normalized.any { it.isLetterOrDigit() } ->
+                FieldValidationResult(false, "Enter a valid username.", normalizedValue = normalized)
+            else ->
+                FieldValidationResult(true, normalizedValue = normalized)
+        }
+    }
+
+    fun validateAdminIdentifier(raw: String): FieldValidationResult {
+        val normalized = raw.trim().lowercase()
+        return when {
+            normalized.length < 3 || normalized.length > 50 ->
+                FieldValidationResult(false, "Admin handle must be 3 to 50 characters.", normalizedValue = normalized)
+            !ADMIN_IDENTIFIER_REGEX.matches(normalized) ->
+                FieldValidationResult(false, "Use lowercase letters, numbers, dots, underscores, @, or hyphens.", normalizedValue = normalized)
+            else ->
+                FieldValidationResult(true, normalizedValue = normalized)
+        }
+    }
 }

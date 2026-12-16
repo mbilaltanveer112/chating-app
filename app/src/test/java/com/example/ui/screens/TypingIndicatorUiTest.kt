@@ -102,9 +102,9 @@ class TypingIndicatorUiTest {
         composeTestRule.onNodeWithTag("typing_indicator_bubble").assertIsDisplayed()
         composeTestRule.onNodeWithText("Alice is typing").assertIsDisplayed()
 
-        // Entering text and inserting a quick emoji notifies onComposerTextChanged
+        // Entering text and inserting an emoji via the picker notifies onComposerTextChanged
         composeTestRule.onNodeWithTag("message_input").performTextInput("Hello")
-        composeTestRule.onNodeWithContentDescription("Toggle emojis").performClick()
+        composeTestRule.onNodeWithContentDescription("Open emoji and sticker picker").performClick()
         composeTestRule.onNodeWithText("👍").performClick()
         composeTestRule.waitForIdle()
         assertTrue(composerEvents.any { it.first == "dm_me_alice" && it.second.contains("Hello") })
@@ -190,5 +190,64 @@ class TypingIndicatorUiTest {
         composeTestRule.onNodeWithTag("chat_list_typing_dm_1", useUnmergedTree = true).assertDoesNotExist()
         composeTestRule.onNodeWithText("Last saved message").assertIsDisplayed()
         composeTestRule.onNodeWithText("Group preview").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatDetailScreen_groupChatExcludesBlockedTypers_andShowsBubbleOnEmptyConversation() {
+        val now = Timestamp(Date())
+        val groupRoom = ChatRoom(
+            id = "grp_team",
+            type = "group",
+            title = "Team Sync",
+            memberUids = listOf("me", "alice", "bob"),
+            memberNames = mapOf("me" to "Me", "alice" to "Alice", "bob" to "Bob"),
+            typingUids = listOf("alice", "bob"),
+            typingTimestamps = mapOf("alice" to now, "bob" to now)
+        )
+        val users = mapOf(
+            "alice" to PublicProfile(userId = "alice", displayName = "Alice"),
+            "bob" to PublicProfile(userId = "bob", displayName = "Bob")
+        )
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                ChatDetailScreen(
+                    chatId = groupRoom.id,
+                    currentUserId = "me",
+                    chat = groupRoom,
+                    allChats = listOf(groupRoom),
+                    messagesState = UiState.Success(emptyList()),
+                    usersMap = users,
+                    replyingTo = null,
+                    forwardingMessage = null,
+                    blockedUserIds = setOf("bob"),
+                    e2eeEnabled = false,
+                    onBack = {},
+                    onSendText = { _, _ -> },
+                    onSendMedia = { _, _, _, _, _, _, _, _, _ -> },
+                    onSendBitmap = { _, _, _, _ -> },
+                    onComposerTextChanged = { _, _ -> },
+                    onStopTyping = {},
+                    onMarkMessagesRead = { _, _, _ -> },
+                    onSetReply = {},
+                    onSetForward = {},
+                    onConfirmForward = {},
+                    onToggleReaction = { _, _, _ -> },
+                    onDeleteMessage = { _, _ -> },
+                    onTogglePin = {},
+                    onToggleArchive = {},
+                    onDeleteChat = {},
+                    onOpenAiStudioWithBitmap = { _, _ -> },
+                    onNotify = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Even with 0 messages, typing bubble appears and blocked user ("Bob") is excluded
+        composeTestRule.onNodeWithTag("top_bar_typing_status").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Alice is typing...").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("typing_indicator_bubble").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Alice is typing").assertIsDisplayed()
     }
 }

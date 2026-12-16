@@ -1,13 +1,23 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import argon2 from 'argon2';
+import { FieldValue } from 'firebase-admin/firestore';
 import {
+  VALID_ADMIN_ROLES,
   normalizeUsername,
+  validateAdminUsername,
   validateDisplayName,
   validateEmail,
   validatePasswordStrength,
   validateUsername
 } from '../validators.js';
+
+function timingSafeMatch(expectedPlain, providedPlain) {
+  if (!expectedPlain || !providedPlain) return false;
+  const a = crypto.createHash('sha256').update(String(expectedPlain)).digest();
+  const b = crypto.createHash('sha256').update(String(providedPlain)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
@@ -39,7 +49,10 @@ export function createAuthRouter({
   hashPassword = defaultHashPassword,
   verifyPassword = defaultVerifyPassword,
   isSmtpConfigured = () => false,
-  allowDevResetPreview = false
+  allowDevResetPreview = false,
+  adminAccountsCol = null,
+  firestoreDb = null,
+  getBootstrapEnv = null
 }) {
   const router = express.Router();
 
@@ -163,67 +176,199 @@ export function createAuthRouter({
     }
   });
 
-  // POST /auth/login
+  // POST /auth/login (Unified login for PulseChat users & authorized administrators)
   router.post('/login', async (req, res) => {
     try {
-      const userCheck = validateUsername(req.body?.username);
-      if (!userCheck.valid) return res.status(400).json({ error: userCheck.error });
+      const idCheck = validateAdminUsername(req.body?.username);
+      if (!idCheck.valid) return res.status(400).json({ error: 'Enter a valid username.' });
 
       const password = String(req.body?.password || '');
       if (!password) return res.status(400).json({ error: 'Enter your password.' });
 
-      const normalizedUsername = userCheck.normalized;
+      const normalizedUsername = idCheck.normalized;
       const userDoc = await usersCol.findOne({ username: normalizedUsername });
-      if (!userDoc || !userDoc.passwordHash) {
-        return res.status(401).json({ error: 'Invalid username or password.' });
-      }
 
-      if (userDoc.lockedUntil && new Date(userDoc.lockedUntil).getTime() > Date.now()) {
-        return res.status(429).json({
-          error: 'Too many failed login attempts. Please wait 15 minutes and try again.'
-        });
-      }
-
-      const validPassword = await verifyPassword(userDoc.passwordHash, password).catch(() => false);
-      if (!validPassword) {
-        const nextFailed = (userDoc.failedAttempts || 0) + 1;
-        const updateDoc = {
-          failedAttempts: nextFailed,
-          updatedAt: new Date()
-        };
-        if (nextFailed >= MAX_FAILED_ATTEMPTS) {
-          updateDoc.lockedUntil = new Date(Date.now() + LOCKOUT_MS);
+      if (userDoc && userDoc.passwordHash) {
+        if (userDoc.lockedUntil && new Date(userDoc.lockedUntil).getTime() > Date.now()) {
+          return res.status(429).json({
+            error: 'Too many failed login attempts. Please wait 15 minutes and try again.'
+          });
         }
-        await usersCol.updateOne({ _id: userDoc._id }, { $set: updateDoc });
-        return res.status(401).json({ error: 'Invalid username or password.' });
-      }
 
-      await usersCol.updateOne(
-        { _id: userDoc._id },
-        { $set: { failedAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date() } }
-      );
+        const validPassword = await verifyPassword(userDoc.passwordHash, password).catch(() => false);
+        if (!validPassword) {
+          const nextFailed = (userDoc.failedAttempts || 0) + 1;
+          const updateDoc = {
+            failedAttempts: nextFailed,
+            updatedAt: new Date()
+          };
+          if (nextFailed >= MAX_FAILED_ATTEMPTS) {
+            updateDoc.lockedUntil = new Date(Date.now() + LOCKOUT_MS);
+          }
+          await usersCol.updateOne({ _id: userDoc._id }, { $set: updateDoc });
+          return res.status(401).json({ error: 'Invalid username or password.' });
+        }
 
-      try {
-        await firebaseAuth.getUser(userDoc.uid);
-      } catch {
-        await firebaseAuth.createUser({
+        await usersCol.updateOne(
+          { _id: userDoc._id },
+          { $set: { failedAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date() } }
+        );
+
+        let fbUser = null;
+        try {
+          fbUser = await firebaseAuth.getUser(userDoc.uid);
+        } catch {
+          fbUser = await firebaseAuth.createUser({
+            uid: userDoc.uid,
+            displayName: userDoc.displayName || normalizedUsername
+          });
+        }
+
+        const existingClaims = fbUser?.customClaims || {};
+        const tokenClaims = { username: normalizedUsername };
+        if (existingClaims.admin === true) {
+          tokenClaims.admin = true;
+        }
+        if (VALID_ADMIN_ROLES.has(existingClaims.adminRole)) {
+          tokenClaims.adminRole = existingClaims.adminRole;
+        }
+
+        const customToken = await firebaseAuth.createCustomToken(userDoc.uid, tokenClaims);
+
+        return res.json({
+          customToken,
           uid: userDoc.uid,
-          displayName: userDoc.displayName || normalizedUsername
+          username: normalizedUsername,
+          displayName: userDoc.displayName || normalizedUsername,
+          email: userDoc.recoveryEmail || '',
+          emailVerified: Boolean(userDoc.emailVerified)
         });
       }
 
-      const customToken = await firebaseAuth.createCustomToken(userDoc.uid, {
-        username: normalizedUsername
-      });
+      if (adminAccountsCol) {
+        let adminDoc = await adminAccountsCol.findOne({ username: normalizedUsername });
 
-      return res.json({
-        customToken,
-        uid: userDoc.uid,
-        username: normalizedUsername,
-        displayName: userDoc.displayName || normalizedUsername,
-        email: userDoc.recoveryEmail || '',
-        emailVerified: Boolean(userDoc.emailVerified)
-      });
+        if (!adminDoc && typeof getBootstrapEnv === 'function') {
+          const env = getBootstrapEnv();
+          const envCheck = env?.username ? validateAdminUsername(env.username) : { valid: false };
+          if (
+            envCheck.valid &&
+            envCheck.normalized === normalizedUsername &&
+            env.password &&
+            timingSafeMatch(env.password, password)
+          ) {
+            const uid = `adm_super_${crypto.createHash('sha256').update(normalizedUsername).digest('hex').slice(0, 14)}`;
+            const displayName = String(env.displayName || 'PulseChat Super Admin').trim().slice(0, 50) || 'PulseChat Super Admin';
+            const passwordHash = await hashPassword(password);
+            const now = new Date();
+            await adminAccountsCol.updateOne(
+              { username: normalizedUsername },
+              {
+                $setOnInsert: {
+                  uid,
+                  username: normalizedUsername,
+                  displayName,
+                  email: '',
+                  role: 'super_admin',
+                  status: 'active',
+                  passwordHash,
+                  failedAttempts: 0,
+                  lockedUntil: null,
+                  createdAt: now
+                },
+                $set: {
+                  lastLoginAt: now,
+                  updatedAt: now
+                }
+              },
+              { upsert: true }
+            );
+            adminDoc = await adminAccountsCol.findOne({ username: normalizedUsername });
+          }
+        }
+
+        if (adminDoc && adminDoc.passwordHash) {
+          if (adminDoc.status === 'suspended') {
+            return res.status(403).json({
+              error: 'This administrator account has been suspended.'
+            });
+          }
+
+          if (adminDoc.lockedUntil && new Date(adminDoc.lockedUntil).getTime() > Date.now()) {
+            return res.status(429).json({
+              error: 'Too many failed login attempts. Please wait 15 minutes and try again.'
+            });
+          }
+
+          const validAdminPw = await verifyPassword(adminDoc.passwordHash, password).catch(() => false);
+          if (!validAdminPw) {
+            const nextFailed = (adminDoc.failedAttempts || 0) + 1;
+            const updateDoc = {
+              failedAttempts: nextFailed,
+              updatedAt: new Date()
+            };
+            if (nextFailed >= MAX_FAILED_ATTEMPTS) {
+              updateDoc.lockedUntil = new Date(Date.now() + LOCKOUT_MS);
+            }
+            await adminAccountsCol.updateOne({ _id: adminDoc._id }, { $set: updateDoc });
+            return res.status(401).json({ error: 'Invalid username or password.' });
+          }
+
+          await adminAccountsCol.updateOne(
+            { _id: adminDoc._id },
+            { $set: { failedAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date() } }
+          );
+
+          const role = VALID_ADMIN_ROLES.has(adminDoc.role) ? adminDoc.role : 'admin';
+          const displayName = adminDoc.displayName || normalizedUsername;
+          try {
+            await firebaseAuth.getUser(adminDoc.uid);
+          } catch {
+            await firebaseAuth.createUser({ uid: adminDoc.uid, displayName });
+          }
+          if (typeof firebaseAuth.setCustomUserClaims === 'function') {
+            await firebaseAuth.setCustomUserClaims(adminDoc.uid, {
+              admin: true,
+              adminRole: role,
+              username: normalizedUsername
+            });
+          }
+          if (firestoreDb) {
+            const adminRef = firestoreDb.collection('admins').doc(adminDoc.uid);
+            const snap = await adminRef.get().catch(() => null);
+            const payload = {
+              uid: adminDoc.uid,
+              username: normalizedUsername,
+              displayName: String(displayName).slice(0, 50),
+              role,
+              active: true,
+              updatedAt: FieldValue.serverTimestamp()
+            };
+            if (snap && snap.exists) {
+              await adminRef.update(payload).catch(() => {});
+            } else {
+              await adminRef.set({ ...payload, createdAt: FieldValue.serverTimestamp() }).catch(() => {});
+            }
+          }
+
+          const customToken = await firebaseAuth.createCustomToken(adminDoc.uid, {
+            admin: true,
+            adminRole: role,
+            username: normalizedUsername
+          });
+
+          return res.json({
+            customToken,
+            uid: adminDoc.uid,
+            username: normalizedUsername,
+            displayName,
+            email: adminDoc.email || '',
+            emailVerified: true
+          });
+        }
+      }
+
+      return res.status(401).json({ error: 'Invalid username or password.' });
     } catch (err) {
       return res.status(500).json({ error: 'Unable to sign in right now.' });
     }

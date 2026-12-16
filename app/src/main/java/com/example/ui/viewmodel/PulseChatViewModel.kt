@@ -11,7 +11,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.call.CallActionType
 import com.example.call.CallCoordinator
 import com.example.data.auth.AuthSessionStore
-import com.example.data.auth.MongoAuthRepository
+import com.example.data.auth.PulseAuthFactory
 import com.example.data.auth.PulseAuthService
 import com.example.data.model.ActiveCallUiState
 import com.example.data.model.BlockHistoryEvent
@@ -36,7 +36,11 @@ import com.example.data.repository.AiImageRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.FirebaseAiImageRepository
+import com.example.data.auth.SendServerEncryptedMessageRequestDto
 import com.example.data.repository.SecurityRepository
+import com.example.data.repository.ServerMessageRepository
+import com.example.security.AppLockConfig
+import com.example.security.AppLockController
 import com.example.security.DeviceSecurityStore
 import com.example.security.E2eeCryptoManager
 import com.example.security.LocalE2eeKeyMaterial
@@ -48,6 +52,8 @@ import com.example.security.ScreenshotEventBus
 import com.example.security.SpamProtectionEngine
 import com.example.ui.theme.ChatThemePreference
 import com.example.util.MediaUtils
+import com.example.notifications.FcmTokenRepository
+import com.example.notifications.PushNotificationStateStore
 import com.example.util.NetworkConnectivityMonitor
 import com.example.util.NotificationHelper
 import com.google.firebase.Firebase
@@ -55,6 +61,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -70,6 +77,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -120,7 +128,9 @@ class PulseChatViewModel(
     private val deviceSecurityStore: DeviceSecurityStore,
     private val currentUserId: String,
     private val appContext: Context,
-    private val authService: PulseAuthService = MongoAuthRepository(appContext)
+    private val authService: PulseAuthService = PulseAuthFactory.create(appContext),
+    private val fcmTokenRepository: FcmTokenRepository = FcmTokenRepository(appContext),
+    private val serverMessageRepository: ServerMessageRepository = ServerMessageRepository()
 ) : ViewModel() {
 
     private val sessionStartedAt = Timestamp.now()
@@ -142,6 +152,34 @@ class PulseChatViewModel(
 
     private val spamProtectionEngine = SpamProtectionEngine()
     private val messageSecurityBridge = MessageSecurityBridge()
+    private val _serverDecryptRevision = MutableStateFlow(0)
+    private val inFlightServerDecryptIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun recordPrivacyConsent(
+        disclosureAccepted: Boolean = true,
+        migrationConsentStatus: String = ""
+    ) {
+        viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
+            updatePrivacySettings { current ->
+                current.copy(
+                    e2eeEnabled = false,
+                    encryptionPolicyVersion = ServerMessageRepository.MODE_SERVER_MANAGED_V1,
+                    adminAccessDisclosureAcceptedAtEpochMs = if (disclosureAccepted) nowMs else current.adminAccessDisclosureAcceptedAtEpochMs,
+                    migrationConsentStatus = migrationConsentStatus.ifBlank { current.migrationConsentStatus }
+                )
+            }
+            serverMessageRepository.recordPrivacyConsent(
+                disclosureAccepted = disclosureAccepted,
+                migrationConsentStatus = migrationConsentStatus
+            )
+            if (migrationConsentStatus == "accepted") {
+                _snackbarEvents.tryEmit("Consent saved. Legacy chats are now eligible for server-managed migration.")
+            } else if (migrationConsentStatus == "declined") {
+                _snackbarEvents.tryEmit("Preference saved. Existing legacy messages will remain untouched.")
+            }
+        }
+    }
 
     private val _selectedChatId = MutableStateFlow<String?>(null)
     val selectedChatId: StateFlow<String?> = _selectedChatId.asStateFlow()
@@ -190,6 +228,7 @@ class PulseChatViewModel(
     private val _localE2eeMaterial = MutableStateFlow<LocalE2eeKeyMaterial?>(null)
     val localE2eeMaterial: StateFlow<LocalE2eeKeyMaterial?> = _localE2eeMaterial.asStateFlow()
     private val _e2eeMaterialsByFp = MutableStateFlow<Map<String, LocalE2eeKeyMaterial>>(emptyMap())
+    val e2eeMaterialsByFp: StateFlow<Map<String, LocalE2eeKeyMaterial>> = _e2eeMaterialsByFp.asStateFlow()
 
     private val _sessionTwoStepVerified = MutableStateFlow(false)
     private val _lockedVaultUnlocked = MutableStateFlow(false)
@@ -343,11 +382,20 @@ class PulseChatViewModel(
             initialValue = emptyList()
         )
 
-    val isAdmin: StateFlow<Boolean> = securityRepository.observeIsAdmin(currentUserId)
+    val isAdminResolved: StateFlow<Boolean?> = securityRepository.observeIsAdmin(currentUserId)
+        .map<Boolean, Boolean?> { it }
         .catch { error ->
             if (error is CancellationException) throw error
             emit(false)
         }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = null
+        )
+
+    val isAdmin: StateFlow<Boolean> = isAdminResolved
+        .map { it == true }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -385,12 +433,17 @@ class PulseChatViewModel(
         initialValue = false
     )
 
+    val appLockConfig: StateFlow<AppLockConfig> = AppLockController.config
+    val isAppLocked: StateFlow<Boolean> = AppLockController.isLocked
+
     val shouldBlockScreenshots: StateFlow<Boolean> = combine(
         privacySettings,
         _sensitiveScreenActive,
-        requiresTwoStepChallenge
-    ) { settings, sensitive, twoStepGate ->
-        settings.screenshotModeEnum.wireValue == "block" || sensitive || twoStepGate
+        requiresTwoStepChallenge,
+        appLockConfig,
+        isAppLocked
+    ) { settings, sensitive, twoStepGate, lockCfg, locked ->
+        settings.screenshotModeEnum.wireValue == "block" || sensitive || twoStepGate || lockCfg.enabled || locked
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -435,17 +488,14 @@ class PulseChatViewModel(
             initialValue = UiState.Loading
         )
 
-    val activeChat: StateFlow<ChatRoom?> = _selectedChatId
-        .flatMapLatest { chatId ->
-            if (chatId.isNullOrBlank()) flowOf(null)
-            else chatRepository.observeChat(chatId)
-                .catch { error ->
-                    val fsErr = unwrapFirestoreException(error)
-                    if (fsErr == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing chat $chatId", fsErr ?: error)
-                    emit(null)
-                }
-        }
+    val activeChat: StateFlow<ChatRoom?> = combine(
+        _selectedChatId,
+        chats
+    ) { chatId, chatsState ->
+        if (chatId.isNullOrBlank()) null
+        else (chatsState as? UiState.Success)?.data?.firstOrNull { it.id == chatId }
+    }
+        .distinctUntilChanged()
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -508,11 +558,12 @@ class PulseChatViewModel(
                 flowOf(UiState.Success(emptyList()))
             } else {
                 combine(
-                    chatRepository.observeMessages(chatId, currentUserId),
+                    chatRepository.observeRecentMessages(chatId, currentUserId),
                     _localE2eeMaterial,
                     _e2eeMaterialsByFp,
-                    keyBundles
-                ) { rawMessages, localMaterial, materialsByFp, bundles ->
+                    keyBundles,
+                    _serverDecryptRevision
+                ) { rawMessages, localMaterial, materialsByFp, bundles, _ ->
                     val now = System.currentTimeMillis()
                     val expiredIds = rawMessages
                         .filter { it.id.isNotBlank() && it.isExpired(now) }
@@ -525,6 +576,48 @@ class PulseChatViewModel(
                     }
 
                     val liveMessages = rawMessages.filterNot { it.isExpired(now) }
+                    val pendingServerMsgs = if (serverMessageRepository.isConfigured()) {
+                        liveMessages.filter {
+                            !it.deleted &&
+                                it.isServerManagedEncrypted &&
+                                !messageSecurityBridge.hasCachedServerMessage(it) &&
+                                inFlightServerDecryptIds.add(it.id)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    if (pendingServerMsgs.isNotEmpty()) {
+                        viewModelScope.launch {
+                            try {
+                                val res = serverMessageRepository.decryptBatch(
+                                    chatId = chatId,
+                                    messageIds = pendingServerMsgs.map { it.id },
+                                    includeMedia = true
+                                )
+                                res.onSuccess { items ->
+                                    var updated = false
+                                    pendingServerMsgs.forEach { msg ->
+                                        val dec = items[msg.id]
+                                        if (dec != null && dec.ok) {
+                                            messageSecurityBridge.cacheServerDecryptedMessage(
+                                                message = msg,
+                                                text = dec.text,
+                                                mediaData = dec.mediaData.orEmpty(),
+                                                replyToPreview = dec.replyToPreview
+                                            )
+                                            updated = true
+                                        }
+                                    }
+                                    if (updated) {
+                                        _serverDecryptRevision.update { it + 1 }
+                                    }
+                                }
+                            } finally {
+                                pendingServerMsgs.forEach { inFlightServerDecryptIds.remove(it.id) }
+                            }
+                        }
+                    }
+
                     messageSecurityBridge.decryptMessagesForDisplay(
                         messages = liveMessages,
                         currentUid = currentUserId,
@@ -533,6 +626,7 @@ class PulseChatViewModel(
                         materialsByFingerprint = materialsByFp
                     )
                 }
+                    .flowOn(Dispatchers.Default)
                     .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
                     .catch { error ->
                         val fsErr = unwrapFirestoreException(error)
@@ -585,8 +679,15 @@ class PulseChatViewModel(
             isNotificationsEnabledProvider = { privateUser.value?.notificationsEnabled ?: true },
             openChatIdProvider = { _selectedChatId.value },
             blockedUserIdsProvider = { blockedUserIds.value },
+            pushDispatcher = fcmTokenRepository,
             onSnackbarMessage = { msg -> _snackbarEvents.tryEmit(msg) }
         )
+
+        viewModelScope.launch {
+            val savedLockCfg = deviceSecurityStore.loadAppLockConfig()
+            PushNotificationStateStore.saveAppLockConfig(appContext, savedLockCfg)
+            AppLockController.initFromPrefs(appContext)
+        }
 
         viewModelScope.launch {
             ensureLocalE2eeKeysReady()
@@ -599,6 +700,8 @@ class PulseChatViewModel(
         }
 
         viewModelScope.launch {
+            NotificationHelper.ensureChannel(appContext)
+            NotificationHelper.ensureCallChannels(appContext)
             val devId = deviceSecurityStore.getOrCreateDeviceId()
             _deviceId.value = devId
             val user = Firebase.auth.currentUser
@@ -615,8 +718,25 @@ class PulseChatViewModel(
                 ).onSuccess {
                     lastOnlinePingAtMs = System.currentTimeMillis()
                 }
+                if (PushNotificationStateStore.isNotificationsEnabled(appContext)) {
+                    fcmTokenRepository.syncCurrentDeviceToken(devId)
+                }
             }
             reconcilePresenceAndHeartbeat()
+        }
+
+        viewModelScope.launch {
+            privateUser.collect { priv ->
+                if (priv != null) {
+                    PushNotificationStateStore.setNotificationsEnabled(appContext, priv.notificationsEnabled)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            chatLockConfig.collect { lockCfg ->
+                PushNotificationStateStore.setLockedChatIds(appContext, lockCfg.lockedChatIds.toSet())
+            }
         }
 
         viewModelScope.launch {
@@ -636,23 +756,64 @@ class PulseChatViewModel(
         if (current != null && _e2eeMaterialsByFp.value.isNotEmpty()) {
             return@withLock current
         }
+        val localMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId)
+        val allMaterials = localMaterials.toMutableMap()
         val loaded = deviceSecurityStore.loadE2eeMaterial(currentUserId)
         val remote = securityRepository.getKeyBundle(currentUserId)
-        val material = loaded ?: E2eeCryptoManager.generateLocalKeyMaterial(
+        val cloudBackup = securityRepository.getE2eeKeyBackup(currentUserId)
+        val cloudFingerprints = cloudBackup?.materials?.map { it.keyFingerprint }?.toSet().orEmpty()
+
+        // Restore any missing keys from the owner-only cloud backup (handles relogin/reinstall/new device)
+        cloudBackup?.materials?.forEach { backupMat ->
+            if (!allMaterials.containsKey(backupMat.keyFingerprint)) {
+                allMaterials[backupMat.keyFingerprint] = backupMat
+                deviceSecurityStore.saveE2eeMaterial(backupMat)
+            }
+        }
+
+        val recoveredFromHistory = if (loaded == null && allMaterials.isNotEmpty()) {
+            cloudBackup?.activeFingerprint?.takeIf { it.isNotBlank() }?.let { fp -> allMaterials[fp] }
+                ?: remote?.keyFingerprint?.let { fp -> allMaterials[fp] }
+                ?: allMaterials.values.maxByOrNull { it.keyVersion }
+        } else {
+            null
+        }
+        val material = loaded ?: recoveredFromHistory ?: E2eeCryptoManager.generateLocalKeyMaterial(
             userId = currentUserId,
             keyVersion = ((remote?.keyVersion ?: 0) + 1).coerceAtLeast(1)
-        ).also {
-            deviceSecurityStore.saveE2eeMaterial(it)
+        )
+        if (loaded == null || !localMaterials.containsKey(material.keyFingerprint)) {
+            deviceSecurityStore.saveE2eeMaterial(material)
         }
-        val allMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId).toMutableMap()
         allMaterials[material.keyFingerprint] = material
         _e2eeMaterialsByFp.value = allMaterials
         _localE2eeMaterial.value = material
         if (remote == null || remote.keyFingerprint != material.keyFingerprint || remote.keyVersion != material.keyVersion) {
             securityRepository.publishKeyBundle(material.toPublicKeyBundle())
         }
+        val backupNeedsUpdate = cloudBackup == null ||
+            cloudBackup.activeFingerprint != material.keyFingerprint ||
+            allMaterials.keys.any { !cloudFingerprints.contains(it) }
+        if (backupNeedsUpdate) {
+            securityRepository.saveE2eeKeyBackup(
+                activeFingerprint = material.keyFingerprint,
+                materials = allMaterials.values.sortedByDescending { it.keyVersion }
+            )
+        }
         material
     }
+
+    suspend fun ensureE2eeKeysReady(): LocalE2eeKeyMaterial = ensureLocalE2eeKeysReady()
+
+    suspend fun getPeerKeyBundle(uid: String): UserKeyBundle? = securityRepository.getKeyBundle(uid)
+
+    fun saveSpamGuardState(state: SpamGuardState) {
+        viewModelScope.launch {
+            securityRepository.saveSpamGuardState(state)
+        }
+    }
+
+    fun currentDisplayNameValue(): String = currentDisplayName()
 
     private fun handleLocalScreenshotCaptured(timestampMs: Long) {
         val chat = activeChat.value ?: return
@@ -682,8 +843,13 @@ class PulseChatViewModel(
         val changed = _isAppForeground.value != isForeground
         _isAppForeground.value = isForeground
         callCoordinator.isAppInForeground = isForeground
+        PushNotificationStateStore.setAppForeground(isForeground)
         if (!isForeground) {
             stopTyping()
+        } else if (privateUser.value?.notificationsEnabled != false) {
+            viewModelScope.launch {
+                fcmTokenRepository.syncCurrentDeviceToken(resolveDeviceId())
+            }
         }
         if (changed || isForeground) {
             reconcilePresenceAndHeartbeat()
@@ -744,10 +910,13 @@ class PulseChatViewModel(
         withContext(NonCancellable) {
             _isAppForeground.value = false
             callCoordinator.isAppInForeground = false
+            PushNotificationStateStore.setAppForeground(false)
+            PushNotificationStateStore.setActiveChatId(null)
             presenceHeartbeatJob?.cancel()
             presenceHeartbeatJob = null
             clearLocalTypingTracking()
             withTimeoutOrNull(2_500L) {
+                fcmTokenRepository.unregisterCurrentDeviceToken(resolveDeviceId())
                 sendPresencePing(isOnline = false)
             }
         }
@@ -768,6 +937,8 @@ class PulseChatViewModel(
             inFlightReadChatId = chatId
         }
         _selectedChatId.value = chatId
+        PushNotificationStateStore.setActiveChatId(chatId)
+        NotificationHelper.cancelChatNotifications(appContext, chatId)
         _replyingTo.value = null
         viewModelScope.launch {
             chatRepository.markChatAsRead(chatId)
@@ -777,6 +948,7 @@ class PulseChatViewModel(
     fun closeChat() {
         val current = _selectedChatId.value
         _selectedChatId.value = null
+        PushNotificationStateStore.setActiveChatId(null)
         _replyingTo.value = null
         inFlightReadChatId = null
         inFlightReadMessageIds.clear()
@@ -1045,8 +1217,47 @@ class PulseChatViewModel(
             0L
         }
 
-        val useE2ee = privacySettings.value.e2eeEnabled
-        val result = if (useE2ee) {
+        val useServerManaged = serverMessageRepository.isConfigured()
+        val useE2ee = !useServerManaged && privacySettings.value.e2eeEnabled
+        val result = if (useServerManaged) {
+            val replyPreview = replyTo?.let { r ->
+                when (r.messageType) {
+                    MessageType.TEXT -> r.text.ifBlank { "Message" }
+                    MessageType.IMAGE -> if (r.text.isNotBlank()) "Photo: ${r.text}" else "Photo"
+                    MessageType.AI_IMAGE -> if (r.text.isNotBlank()) "AI Image: ${r.text}" else "AI Image"
+                    MessageType.VIDEO -> if (r.text.isNotBlank()) "Video: ${r.text}" else "Video"
+                    MessageType.VOICE -> "Voice note"
+                    MessageType.DOCUMENT -> if (r.mediaFileName.isNotBlank()) "Document: ${r.mediaFileName}" else "Document"
+                    MessageType.CALL -> r.text.ifBlank { "Call" }
+                    MessageType.SYSTEM -> r.text.ifBlank { "Security notice" }
+                }
+            }.orEmpty()
+            messageSecurityBridge.cacheSentMessage(
+                messageId = messageId,
+                text = plainText,
+                mediaData = mediaData.orEmpty(),
+                replyToPreview = replyPreview
+            )
+            serverMessageRepository.sendEncryptedMessage(
+                SendServerEncryptedMessageRequestDto(
+                    chatId = chat.id,
+                    messageId = messageId,
+                    senderName = currentDisplayName(),
+                    type = type.wireValue,
+                    text = plainText,
+                    mediaData = mediaData?.takeIf { it.isNotBlank() },
+                    mediaFileName = mediaFileName,
+                    mediaMimeType = mediaMimeType,
+                    mediaSizeBytes = mediaSizeBytes,
+                    durationMs = durationMs,
+                    waveform = waveform,
+                    replyToMessageId = replyTo?.id?.takeIf { it.isNotBlank() },
+                    replyToSenderName = replyTo?.senderName?.takeIf { it.isNotBlank() },
+                    replyToPreview = replyPreview.takeIf { it.isNotBlank() },
+                    expiresAtEpochMs = expiresAtEpochMs
+                )
+            )
+        } else if (useE2ee) {
             val myMaterial = _localE2eeMaterial.value
                 ?: runCatching { ensureLocalE2eeKeysReady() }.getOrNull()
             if (myMaterial == null) {
@@ -1144,7 +1355,19 @@ class PulseChatViewModel(
             )
         }
 
-        result.onFailure { e ->
+        result.onSuccess { persistedId ->
+            val sentAtMs = System.currentTimeMillis()
+            viewModelScope.launch {
+                fcmTokenRepository.notifyMessageSent(
+                    chatId = chat.id,
+                    messageId = persistedId,
+                    preview = plainText,
+                    messageType = type,
+                    isEncrypted = useE2ee || useServerManaged,
+                    sentAtEpochMs = sentAtMs
+                )
+            }
+        }.onFailure { e ->
             val fsErr = unwrapFirestoreException(e)
             val msg = if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                 "Message could not be sent. Recipient may be unavailable or blocked."
@@ -1464,6 +1687,17 @@ class PulseChatViewModel(
         }
     }
 
+    fun updateAppLockConfig(nextConfig: AppLockConfig) {
+        AppLockController.applyConfig(appContext, nextConfig)
+        viewModelScope.launch {
+            deviceSecurityStore.saveAppLockConfig(nextConfig)
+        }
+    }
+
+    fun lockAppNow() {
+        AppLockController.lockNow()
+    }
+
     fun verifyChatLockPin(pin: String): Boolean {
         val cfg = chatLockConfig.value
         if (cfg.lockPinHash.isNotBlank() && PinCryptoUtils.verifySecret(pin, cfg.lockPinHash, cfg.lockPinSalt)) {
@@ -1531,6 +1765,10 @@ class PulseChatViewModel(
                 _e2eeMaterialsByFp.value = allMaterials
                 _localE2eeMaterial.value = fresh
                 messageSecurityBridge.clearCache()
+                securityRepository.saveE2eeKeyBackup(
+                    activeFingerprint = fresh.keyFingerprint,
+                    materials = allMaterials.values.sortedByDescending { it.keyVersion }
+                )
                 securityRepository.publishKeyBundle(fresh.toPublicKeyBundle())
                     .onSuccess {
                         _snackbarEvents.tryEmit("Encryption keys rotated (v$nextVersion)")
@@ -1785,8 +2023,15 @@ class PulseChatViewModel(
     }
 
     fun toggleNotifications(enabled: Boolean) {
+        PushNotificationStateStore.setNotificationsEnabled(appContext, enabled)
         viewModelScope.launch {
             chatRepository.updatePreferences(notificationsEnabled = enabled)
+            val devId = resolveDeviceId()
+            if (enabled) {
+                fcmTokenRepository.syncCurrentDeviceToken(devId)
+            } else {
+                fcmTokenRepository.unregisterCurrentDeviceToken(devId)
+            }
         }
     }
 
@@ -1955,8 +2200,18 @@ class PulseChatViewModel(
             val lastNotified = notifiedMessageTimestamps[room.id] ?: 0L
             if (msgMillis > lastNotified) {
                 notifiedMessageTimestamps[room.id] = msgMillis
+                val dedupKey = "ts:${room.id}:$msgMillis"
+                if (!PushNotificationStateStore.tryMarkMessageNotified(appContext, dedupKey)) {
+                    continue
+                }
+                if (PushNotificationStateStore.wasChatRecentlyNotified(appContext, room.id, msgMillis)) {
+                    continue
+                }
                 val isLocked = lockedChatIds.contains(room.id)
-                val sender = room.memberNames[room.lastMessageSenderId] ?: room.displayTitleFor(currentUserId)
+                val senderProfile = peerProfilesMap.value[room.lastMessageSenderId]
+                val sender = senderProfile?.displayName?.takeIf { it.isNotBlank() }
+                    ?: room.memberNames[room.lastMessageSenderId]
+                    ?: room.displayTitleFor(currentUserId)
                 if (room.lastMessageType == MessageType.SYSTEM.wireValue &&
                     room.lastMessageText.contains("took a screenshot", ignoreCase = true)
                 ) {
@@ -1969,13 +2224,21 @@ class PulseChatViewModel(
                         isLockedChat = isLocked
                     )
                 } else {
+                    val showPreviews = PushNotificationStateStore.shouldShowMessagePreviews(appContext)
+                    val looksEncrypted = privacySettings.value.e2eeEnabled ||
+                        room.lastMessageText.startsWith("Encrypted", ignoreCase = true)
                     NotificationHelper.showIncomingMessageNotification(
                         context = appContext,
                         chatId = room.id,
                         senderName = sender,
                         preview = room.lastMessageText,
-                        isLockedChat = isLocked
+                        isLockedChat = isLocked,
+                        isEncrypted = looksEncrypted,
+                        showPreviews = showPreviews,
+                        senderAvatarBase64 = senderProfile?.avatarData.orEmpty(),
+                        sentAtEpochMs = msgMillis
                     )
+                    PushNotificationStateStore.recordChatNotifiedAt(appContext, room.id, msgMillis)
                 }
             }
         }

@@ -30,6 +30,41 @@ class MessageSecurityBridge {
             if (msg.deleted) {
                 return@map msg.copy(decryptionError = "")
             }
+            if (msg.isUnrecoverableLegacy) {
+                return@map msg.copy(
+                    isEncrypted = true,
+                    text = "",
+                    decryptionError = "Cannot decrypt: original encryption key is unavailable."
+                )
+            }
+            if (msg.isServerManagedEncrypted) {
+                val serverCacheKey = "srv|${msg.id}|${msg.serverKeyId}|${msg.serverEncryptedPayload.hashCode()}"
+                val cachedServer = decryptedCache[serverCacheKey]
+                if (cachedServer != null) {
+                    return@map msg.copy(
+                        isEncrypted = true,
+                        text = cachedServer.text,
+                        mediaData = cachedServer.mediaData.ifBlank { msg.mediaData },
+                        replyToPreview = cachedServer.replyToPreview.ifBlank { msg.replyToPreview },
+                        decryptionError = ""
+                    )
+                }
+                val sessionFallback = sentInSessionCache[msg.id]
+                if (sessionFallback != null) {
+                    return@map msg.copy(
+                        isEncrypted = true,
+                        text = sessionFallback.text,
+                        mediaData = sessionFallback.mediaData.ifBlank { msg.mediaData },
+                        replyToPreview = sessionFallback.replyToPreview.ifBlank { msg.replyToPreview },
+                        decryptionError = ""
+                    )
+                }
+                return@map msg.copy(
+                    isEncrypted = true,
+                    text = "",
+                    decryptionError = "Decrypting message..."
+                )
+            }
             val effectivelyEncrypted = msg.isEncrypted ||
                 (msg.encryptedPayload.isNotBlank() && msg.wrappedKeys.isNotEmpty())
             if (!effectivelyEncrypted) {
@@ -54,7 +89,7 @@ class MessageSecurityBridge {
                 return@map msg.copy(
                     isEncrypted = true,
                     text = "",
-                    decryptionError = "Initializing device encryption keys..."
+                    decryptionError = "Initializing legacy encryption keys..."
                 )
             }
 
@@ -87,6 +122,9 @@ class MessageSecurityBridge {
             }
 
             if (decrypted != null) {
+                if (decryptedCache.size > MAX_CACHE_ENTRIES) {
+                    decryptedCache.clear()
+                }
                 decryptedCache[cacheKey] = decrypted
                 msg.copy(
                     isEncrypted = true,
@@ -96,16 +134,74 @@ class MessageSecurityBridge {
                     decryptionError = ""
                 )
             } else {
-                msg.copy(
-                    isEncrypted = true,
-                    text = "",
-                    decryptionError = "Unable to decrypt message with your current device keys."
-                )
+                val sessionFallback = sentInSessionCache[msg.id]
+                if (sessionFallback != null) {
+                    msg.copy(
+                        isEncrypted = true,
+                        text = sessionFallback.text,
+                        mediaData = sessionFallback.mediaData.ifBlank { msg.mediaData },
+                        replyToPreview = sessionFallback.replyToPreview.ifBlank { msg.replyToPreview },
+                        decryptionError = ""
+                    )
+                } else {
+                    msg.copy(
+                        isEncrypted = true,
+                        text = "",
+                        decryptionError = "Encrypted on another device or previous session."
+                    )
+                }
             }
         }
     }
 
+    private val sentInSessionCache = ConcurrentHashMap<String, DecryptedMessageContent>()
+
+    fun cacheSentMessage(
+        messageId: String,
+        text: String,
+        mediaData: String = "",
+        replyToPreview: String = ""
+    ) {
+        if (messageId.isBlank()) return
+        if (sentInSessionCache.size > MAX_CACHE_ENTRIES) {
+            sentInSessionCache.clear()
+        }
+        sentInSessionCache[messageId] = DecryptedMessageContent(
+            text = text,
+            mediaData = mediaData,
+            replyToPreview = replyToPreview
+        )
+    }
+
+    fun cacheServerDecryptedMessage(
+        message: ChatMessage,
+        text: String,
+        mediaData: String = "",
+        replyToPreview: String = ""
+    ) {
+        if (message.id.isBlank()) return
+        if (decryptedCache.size > MAX_CACHE_ENTRIES) {
+            decryptedCache.clear()
+        }
+        val serverCacheKey = "srv|${message.id}|${message.serverKeyId}|${message.serverEncryptedPayload.hashCode()}"
+        decryptedCache[serverCacheKey] = DecryptedMessageContent(
+            text = text,
+            mediaData = mediaData,
+            replyToPreview = replyToPreview
+        )
+    }
+
+    fun hasCachedServerMessage(message: ChatMessage): Boolean {
+        val serverCacheKey = "srv|${message.id}|${message.serverKeyId}|${message.serverEncryptedPayload.hashCode()}"
+        return decryptedCache.containsKey(serverCacheKey) || sentInSessionCache.containsKey(message.id)
+    }
+
     fun clearCache() {
         decryptedCache.clear()
+        sentInSessionCache.clear()
+    }
+
+    private companion object {
+        const val MAX_CACHE_ENTRIES = 600
     }
 }

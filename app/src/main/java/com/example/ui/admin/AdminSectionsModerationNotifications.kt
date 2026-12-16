@@ -1,0 +1,704 @@
+package com.example.ui.admin
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AssignmentInd
+import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.model.AdminAccountRecord
+import com.example.data.model.AdminAnnouncement
+import com.example.data.model.AdminRole
+import com.example.data.model.ChatRoom
+import com.example.data.model.PublicProfile
+import com.example.data.model.ReportStatus
+import com.example.data.model.UserReport
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AdminReportsModerationSection(
+    currentAdminUid: String,
+    currentAdminName: String,
+    currentAdminRole: AdminRole,
+    reports: List<UserReport>,
+    adminAccounts: List<AdminAccountRecord>,
+    onUpdateReportModeration: (
+        report: UserReport,
+        nextStatus: ReportStatus,
+        reviewNotes: String,
+        internalNotes: String,
+        assignedToUid: String,
+        assignedToName: String,
+        actionTaken: String
+    ) -> Unit
+) {
+    var statusTab by remember { mutableStateOf("pending") } // pending | under_review | resolved | rejected | all
+    var activeReport by remember { mutableStateOf<UserReport?>(null) }
+    val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
+
+    val pendingCount = remember(reports) { reports.count { it.statusEnum == ReportStatus.PENDING } }
+    val reviewCount = remember(reports) { reports.count { it.statusEnum == ReportStatus.UNDER_REVIEW } }
+    val resolvedCount = remember(reports) { reports.count { it.statusEnum == ReportStatus.RESOLVED } }
+    val rejectedCount = remember(reports) {
+        reports.count { it.statusEnum == ReportStatus.REJECTED || it.statusEnum == ReportStatus.DISMISSED }
+    }
+
+    val filtered = remember(reports, statusTab) {
+        when (statusTab) {
+            "pending" -> reports.filter { it.statusEnum == ReportStatus.PENDING }
+            "under_review" -> reports.filter { it.statusEnum == ReportStatus.UNDER_REVIEW }
+            "resolved" -> reports.filter { it.statusEnum == ReportStatus.RESOLVED }
+            "rejected" -> reports.filter {
+                it.statusEnum == ReportStatus.REJECTED || it.statusEnum == ReportStatus.DISMISSED
+            }
+            else -> reports
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            AdminSectionHeader(
+                title = "Reports & Moderation",
+                subtitle = "Review submitted evidence, assign moderators, record internal notes, and log actions"
+            )
+        }
+
+        item {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "pending" to "Pending ($pendingCount)",
+                    "under_review" to "Under Review ($reviewCount)",
+                    "resolved" to "Resolved ($resolvedCount)",
+                    "rejected" to "Rejected ($rejectedCount)",
+                    "all" to "All (${reports.size})"
+                ).forEach { (key, label) ->
+                    FilterChip(
+                        selected = statusTab == key,
+                        onClick = { statusTab = key },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("admin_reports_filter_$key")
+                    )
+                }
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item {
+                AdminPanelCard {
+                    Text(
+                        text = "No reports in this moderation queue.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AdminTokens.TextMuted
+                    )
+                }
+            }
+        } else {
+            items(filtered, key = { it.id }) { report ->
+                val createdStr = report.createdAt?.toDate()?.let { dateFmt.format(it) } ?: "Pending"
+                AdminPanelCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${report.categoryEnum.label} • #${report.id.takeLast(6).uppercase(Locale.US)}",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = AdminTokens.TextPrimary
+                            )
+                            Text(
+                                text = "Reported: ${report.reportedUserName.ifBlank { report.reportedUserId }} • By ${report.reporterName.ifBlank { report.reporterId }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AdminTokens.TextSecondary
+                            )
+                        }
+                        AdminStatusPill(
+                            label = report.statusEnum.label,
+                            color = colorForReportStatus(report.statusEnum)
+                        )
+                    }
+
+                    if (report.description.isNotBlank()) {
+                        Text(
+                            text = report.description,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AdminTokens.TextPrimary
+                        )
+                    }
+
+                    if (report.messagePreview.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AdminTokens.BgElevated,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "Submitted Message Evidence",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AdminTokens.AccentCyan
+                                )
+                                Text(
+                                    text = "\"${report.messagePreview}\"",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AdminTokens.TextPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Assigned: ${report.assignedToName.ifBlank { "Unassigned" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AdminTokens.AccentIndigo
+                        )
+                        Text(
+                            text = createdStr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AdminTokens.TextMuted
+                        )
+                    }
+
+                    if (report.actionTaken.isNotBlank()) {
+                        Text(
+                            text = "Action Taken: ${report.actionTaken}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AdminTokens.Emerald
+                        )
+                    }
+                    if (report.internalNotes.isNotBlank()) {
+                        Text(
+                            text = "Internal Notes: ${report.internalNotes}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.Amber
+                        )
+                    }
+                    if (report.actionHistory.isNotEmpty()) {
+                        Text(
+                            text = "Latest History: ${report.actionHistory.last()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = AdminTokens.TextMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = { activeReport = report },
+                        colors = ButtonDefaults.buttonColors(containerColor = AdminTokens.AccentCyan),
+                        modifier = Modifier.testTag("admin_moderate_report_${report.id}")
+                    ) {
+                        Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Review & Moderate", color = AdminTokens.BgCanvas)
+                    }
+                }
+            }
+        }
+    }
+
+    activeReport?.let { report ->
+        ReportModerationDialog(
+            report = report,
+            currentAdminUid = currentAdminUid,
+            currentAdminName = currentAdminName,
+            currentAdminRole = currentAdminRole,
+            adminAccounts = adminAccounts,
+            onDismiss = { activeReport = null },
+            onSave = { nextStatus, reviewNotes, internalNotes, assigneeUid, assigneeName, actionTaken ->
+                onUpdateReportModeration(
+                    report,
+                    nextStatus,
+                    reviewNotes,
+                    internalNotes,
+                    assigneeUid,
+                    assigneeName,
+                    actionTaken
+                )
+                activeReport = null
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReportModerationDialog(
+    report: UserReport,
+    currentAdminUid: String,
+    currentAdminName: String,
+    currentAdminRole: AdminRole,
+    adminAccounts: List<AdminAccountRecord>,
+    onDismiss: () -> Unit,
+    onSave: (
+        nextStatus: ReportStatus,
+        reviewNotes: String,
+        internalNotes: String,
+        assignedToUid: String,
+        assignedToName: String,
+        actionTaken: String
+    ) -> Unit
+) {
+    var selectedStatus by remember(report.id) { mutableStateOf(report.statusEnum) }
+    var assignedUid by remember(report.id) { mutableStateOf(report.assignedToUid) }
+    var assignedName by remember(report.id) { mutableStateOf(report.assignedToName) }
+    var internalNotes by remember(report.id) { mutableStateOf(report.internalNotes) }
+    var reviewNotes by remember(report.id) { mutableStateOf(report.reviewNotes) }
+    var actionTaken by remember(report.id) { mutableStateOf(report.actionTaken) }
+
+    val availableStatuses = remember(currentAdminRole) {
+        if (currentAdminRole.canModerateReports) {
+            listOf(
+                ReportStatus.PENDING,
+                ReportStatus.UNDER_REVIEW,
+                ReportStatus.RESOLVED,
+                ReportStatus.REJECTED,
+                ReportStatus.DISMISSED
+            )
+        } else {
+            listOf(ReportStatus.PENDING, ReportStatus.UNDER_REVIEW)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Moderate Report #${report.id.takeLast(6).uppercase(Locale.US)}") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Reported User: ${report.reportedUserName.ifBlank { report.reportedUserId }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (report.messagePreview.isNotBlank()) {
+                    Text(
+                        text = "Evidence: \"${report.messagePreview}\"",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdminTokens.TextSecondary
+                    )
+                }
+
+                Text("Assign Moderator", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = assignedUid == currentAdminUid,
+                        onClick = {
+                            assignedUid = currentAdminUid
+                            assignedName = currentAdminName
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.AssignmentInd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Assign to Me") }
+                    )
+                    adminAccounts.filter { it.isAccountActive && it.resolvedUid != currentAdminUid }.take(4).forEach { mod ->
+                        FilterChip(
+                            selected = assignedUid == mod.resolvedUid,
+                            onClick = {
+                                assignedUid = mod.resolvedUid
+                                assignedName = mod.displayName.ifBlank { mod.username }
+                            },
+                            label = { Text(mod.displayName.ifBlank { mod.username }) }
+                        )
+                    }
+                }
+
+                Text("Moderation Status", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    availableStatuses.forEach { st ->
+                        FilterChip(
+                            selected = selectedStatus == st,
+                            onClick = { selectedStatus = st },
+                            label = { Text(st.label) }
+                        )
+                    }
+                }
+
+                Text("Moderation Action", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("Warning Issued", "User Suspended", "Group Removed", "No Violation").forEach { preset ->
+                        FilterChip(
+                            selected = actionTaken == preset,
+                            onClick = { actionTaken = preset },
+                            label = { Text(preset) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = actionTaken,
+                    onValueChange = { actionTaken = it },
+                    label = { Text("Action Taken (Custom or Preset)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = internalNotes,
+                    onValueChange = { internalNotes = it },
+                    label = { Text("Internal Moderation Notes (Admins Only)") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = reviewNotes,
+                    onValueChange = { reviewNotes = it },
+                    label = { Text("Reporter Decision Summary") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (report.actionHistory.isNotEmpty()) {
+                    HorizontalDivider(color = AdminTokens.BorderSubtle)
+                    Text("Audit History", style = MaterialTheme.typography.labelMedium)
+                    report.actionHistory.asReversed().take(5).forEach { entry ->
+                        Text(
+                            text = "• $entry",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AdminTokens.TextMuted
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(selectedStatus, reviewNotes, internalNotes, assignedUid, assignedName, actionTaken)
+                }
+            ) {
+                Text("Save Moderation")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AdminNotificationsSection(
+    currentAdminRole: AdminRole,
+    isBackendConfigured: Boolean,
+    announcements: List<AdminAnnouncement>,
+    chats: List<ChatRoom>,
+    profiles: List<PublicProfile>,
+    onSendAnnouncement: (
+        title: String,
+        body: String,
+        targetAudience: String,
+        targetGroupId: String,
+        targetUserIds: List<String>,
+        scheduledAtEpochMs: Long
+    ) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var body by remember { mutableStateOf("") }
+    var targetAudience by remember { mutableStateOf("all") } // all | online | group | selected
+    var selectedGroupId by remember { mutableStateOf("") }
+    val selectedUserIds = remember { mutableStateListOf<String>() }
+    var scheduleLater by remember { mutableStateOf(false) }
+    var scheduleOffsetHours by remember { mutableLongStateOf(1L) }
+
+    val groups = remember(chats) { chats.filter { it.isGroup } }
+    val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            AdminSectionHeader(
+                title = "Notifications",
+                subtitle = "Broadcast system announcements via FCM or schedule targeted alerts"
+            )
+        }
+
+        if (!currentAdminRole.canBroadcastNotifications) {
+            item {
+                AdminPanelCard(accentBorder = AdminTokens.Amber.copy(alpha = 0.5f)) {
+                    Text(
+                        text = "Role '${currentAdminRole.label}' has read-only access to notification history. Admin or Super Admin role is required to dispatch broadcasts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdminTokens.Amber
+                    )
+                }
+            }
+        } else {
+            item {
+                AdminPanelCard {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            tint = AdminTokens.AccentCyan
+                        )
+                        Text(
+                            text = "Compose System Announcement",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = AdminTokens.TextPrimary
+                        )
+                    }
+
+                    if (!isBackendConfigured) {
+                        Text(
+                            text = "Note: AUTH_BACKEND_BASE_URL is not configured. Announcements will be saved as drafts in Firestore until your Node.js FCM server is connected.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.Amber
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text("Notification Title") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("admin_announcement_title")
+                    )
+
+                    OutlinedTextField(
+                        value = body,
+                        onValueChange = { body = it },
+                        label = { Text("Announcement Message") },
+                        minLines = 3,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("admin_announcement_body")
+                    )
+
+                    Text("Target Audience", style = MaterialTheme.typography.labelMedium, color = AdminTokens.TextSecondary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "all" to "All Users",
+                            "online" to "Active Users (24h)",
+                            "group" to "Specific Group",
+                            "selected" to "Selected Users"
+                        ).forEach { (key, label) ->
+                            FilterChip(
+                                selected = targetAudience == key,
+                                onClick = { targetAudience = key },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+
+                    if (targetAudience == "group") {
+                        if (groups.isEmpty()) {
+                            Text("No groups available.", style = MaterialTheme.typography.bodySmall, color = AdminTokens.TextMuted)
+                        } else {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                groups.forEach { g ->
+                                    FilterChip(
+                                        selected = selectedGroupId == g.id,
+                                        onClick = { selectedGroupId = g.id },
+                                        label = { Text(g.title.ifBlank { g.id.take(10) }) }
+                                    )
+                                }
+                            }
+                        }
+                    } else if (targetAudience == "selected") {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            profiles.take(20).forEach { user ->
+                                val isSelected = selectedUserIds.contains(user.userId)
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        if (isSelected) selectedUserIds.remove(user.userId)
+                                        else selectedUserIds.add(user.userId)
+                                    },
+                                    label = { Text(user.displayName.ifBlank { user.handle.ifBlank { user.userId.take(8) } }) }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, tint = AdminTokens.TextSecondary)
+                            Text("Schedule for Later", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Switch(
+                            checked = scheduleLater,
+                            onCheckedChange = { scheduleLater = it }
+                        )
+                    }
+
+                    if (scheduleLater) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(1L to "+1 Hour", 6L to "+6 Hours", 24L to "+24 Hours").forEach { (hrs, label) ->
+                                FilterChip(
+                                    selected = scheduleOffsetHours == hrs,
+                                    onClick = { scheduleOffsetHours = hrs },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val scheduledMs = if (scheduleLater) {
+                                System.currentTimeMillis() + scheduleOffsetHours * 3_600_000L
+                            } else {
+                                0L
+                            }
+                            onSendAnnouncement(
+                                title,
+                                body,
+                                targetAudience,
+                                selectedGroupId,
+                                selectedUserIds.toList(),
+                                scheduledMs
+                            )
+                            title = ""
+                            body = ""
+                        },
+                        enabled = title.isNotBlank() && body.isNotBlank() &&
+                            (targetAudience != "group" || selectedGroupId.isNotBlank()) &&
+                            (targetAudience != "selected" || selectedUserIds.isNotEmpty()),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_send_announcement_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (scheduleLater) "Schedule Announcement" else "Dispatch Announcement Now")
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Announcement Delivery History (${announcements.size})",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = AdminTokens.TextPrimary
+            )
+        }
+
+        if (announcements.isEmpty()) {
+            item {
+                AdminPanelCard {
+                    Text("No announcements dispatched yet.", color = AdminTokens.TextMuted)
+                }
+            }
+        } else {
+            items(announcements, key = { it.id }) { ann ->
+                val statusColor = when (ann.status) {
+                    "sent" -> AdminTokens.Emerald
+                    "scheduled" -> AdminTokens.AccentCyan
+                    "failed" -> AdminTokens.Rose
+                    else -> AdminTokens.Amber
+                }
+                val ts = if (ann.scheduledAtEpochMs > 0L && ann.status == "scheduled") {
+                    "Scheduled: ${dateFmt.format(Date(ann.scheduledAtEpochMs))}"
+                } else {
+                    ann.createdAt?.toDate()?.let { dateFmt.format(it) } ?: "Pending"
+                }
+
+                AdminPanelCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = ann.title.ifBlank { "Announcement" },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = AdminTokens.TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        AdminStatusPill(label = ann.status.uppercase(Locale.US), color = statusColor)
+                    }
+                    Text(
+                        text = ann.body,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdminTokens.TextSecondary
+                    )
+                    Text(
+                        text = "Audience: ${ann.targetAudience} • Sent: ${ann.sentCount} • Failed: ${ann.failedCount} • By ${ann.createdByName.ifBlank { "Admin" }} • $ts",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AdminTokens.TextMuted
+                    )
+                }
+            }
+        }
+    }
+}

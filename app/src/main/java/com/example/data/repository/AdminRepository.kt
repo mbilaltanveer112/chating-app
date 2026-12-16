@@ -1,0 +1,1326 @@
+package com.example.data.repository
+
+import android.content.Context
+import com.example.BuildConfig
+import com.example.R
+import com.example.data.auth.AdminAuthApi
+import com.example.data.auth.AdminBootstrapRequestDto
+import com.example.data.auth.AdminBootstrapStatusDto
+import com.example.data.auth.AdminBroadcastRequestDto
+import com.example.data.auth.AdminCreateRoleRequestDto
+import com.example.data.auth.AdminLoginRequestDto
+import com.example.data.auth.AdminReviewBlockRequestDto
+import com.example.data.auth.AdminUpdateRoleRequestDto
+import com.example.data.auth.AdminUserStatusRequestDto
+import com.example.data.auth.ApiErrorDto
+import com.example.data.auth.MongoAuthRepository
+import com.example.data.model.AdminAccountRecord
+import com.example.data.model.AdminActivityLog
+import com.example.data.model.AdminAnnouncement
+import com.example.data.model.AdminAppSettings
+import com.example.data.model.AdminBlockHistoryEntry
+import com.example.data.model.AdminBlockedUserEntry
+import com.example.data.model.AdminBlockedUsersSnapshot
+import com.example.data.model.AdminBlockedUsersSummary
+import com.example.data.auth.AdminMigrateChatRequestDto
+import com.example.data.model.AdminChatListItem
+import com.example.data.model.AdminChatMessagesPage
+import com.example.data.model.AdminChatParticipantMeta
+import com.example.data.model.AdminChatSummary
+import com.example.data.model.AdminClaimsParser
+import com.example.data.model.AdminInspectedMedia
+import com.example.data.model.AdminInspectedMessage
+import com.example.data.model.AdminMigrationReport
+import com.example.data.model.AdminRole
+import com.example.data.model.SERVER_MANAGED_ADMIN_NOTICE
+import com.example.data.model.AdminUserBlockStat
+import com.example.data.model.CallSession
+import com.example.data.model.ChatRoom
+import com.example.data.model.DailyMessagePoint
+import com.example.data.model.E2EE_ADMIN_CONTENT_NOTICE
+import com.example.data.model.PublicProfile
+import com.example.data.model.ReportStatus
+import com.example.data.model.SecurityEventRecord
+import com.example.data.model.ServerAdminOverview
+import com.example.data.model.UserModerationRecord
+import com.example.data.model.UserReport
+import com.example.data.service.AdminActionType
+import com.example.data.service.AdminAuditService
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.snapshots
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import okhttp3.OkHttpClient
+import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.HttpException
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class AdminSessionAuthResult(
+    val uid: String,
+    val username: String,
+    val displayName: String,
+    val role: AdminRole
+)
+
+class AdminRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val baseUrl: String = BuildConfig.AUTH_BACKEND_BASE_URL,
+    private val apiOverride: AdminAuthApi? = null,
+    private val auditService: AdminAuditService = AdminAuditService(db = db, auth = auth)
+) {
+    constructor(context: Context) : this(
+        db = FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        ),
+        auth = Firebase.auth,
+        baseUrl = BuildConfig.AUTH_BACKEND_BASE_URL
+    )
+
+    private val moshi: Moshi by lazy {
+        Moshi.Builder()
+            .addLast(KotlinJsonAdapterFactory())
+            .build()
+    }
+
+    private val errorAdapter by lazy {
+        moshi.adapter(ApiErrorDto::class.java)
+    }
+
+    private val apiLazy: Result<AdminAuthApi> by lazy {
+        apiOverride?.let { return@lazy Result.success(it) }
+        val cleanUrl = MongoAuthRepository.normalizeBaseUrl(baseUrl)
+            ?: return@lazy Result.failure(
+                IllegalStateException(
+                    "Backend URL not configured. Set AUTH_BACKEND_BASE_URL in AI Studio Secrets."
+                )
+            )
+        val okHttp = OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(65, TimeUnit.SECONDS)
+            .callTimeout(75, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .apply {
+                if (BuildConfig.DEBUG) {
+                    addInterceptor(
+                        HttpLoggingInterceptor().apply {
+                            level = HttpLoggingInterceptor.Level.BASIC
+                        }
+                    )
+                }
+            }
+            .build()
+        val retrofit = Retrofit.Builder()
+            .baseUrl(cleanUrl)
+            .client(okHttp)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+        Result.success(retrofit.create(AdminAuthApi::class.java))
+    }
+
+    fun isBackendConfigured(): Boolean = apiLazy.isSuccess
+
+    private suspend fun requireBearer(): String {
+        val user = auth.currentUser
+            ?: throw IllegalStateException("Admin session is not signed in.")
+        val token = user.getIdToken(false).await().token
+            ?: throw IllegalStateException("Unable to verify admin ID token.")
+        return "Bearer $token"
+    }
+
+    // --- Admin Portal Authentication ---
+
+    suspend fun getBootstrapStatus(): Result<AdminBootstrapStatusDto> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            Result.success(api.getBootstrapStatus())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to check admin portal status.")))
+        }
+    }
+
+    suspend fun bootstrapFirstSuperAdmin(
+        username: String,
+        displayName: String,
+        password: String
+    ): Result<AdminSessionAuthResult> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val res = api.bootstrapSuperAdmin(
+                AdminBootstrapRequestDto(
+                    username = username.trim().lowercase(Locale.US),
+                    displayName = displayName.trim(),
+                    password = password
+                )
+            )
+            val customToken = res.customToken?.takeIf { it.isNotBlank() }
+                ?: return Result.failure(IllegalStateException("Missing custom token from server."))
+            val authRes = auth.signInWithCustomToken(customToken).await()
+            val uid = authRes.user?.uid ?: res.uid
+            val role = AdminRole.fromWire(res.role)
+            Result.success(
+                AdminSessionAuthResult(
+                    uid = uid,
+                    username = res.username,
+                    displayName = res.displayName,
+                    role = role
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to initialize Super Admin.")))
+        }
+    }
+
+    suspend fun loginAdmin(username: String, password: String): Result<AdminSessionAuthResult> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val res = api.login(
+                AdminLoginRequestDto(
+                    username = username.trim().lowercase(Locale.US),
+                    password = password
+                )
+            )
+            val customToken = res.customToken?.takeIf { it.isNotBlank() }
+                ?: return Result.failure(IllegalStateException("Missing custom token from server."))
+            val authRes = auth.signInWithCustomToken(customToken).await()
+            val uid = authRes.user?.uid ?: res.uid
+            val role = AdminRole.fromWire(res.role)
+            Result.success(
+                AdminSessionAuthResult(
+                    uid = uid,
+                    username = res.username,
+                    displayName = res.displayName,
+                    role = role
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Invalid admin credentials.")))
+        }
+    }
+
+    // --- Secure Admin Role Verification (Spark-plan compatible: no Cloud Functions) ---
+
+    suspend fun verifyAuthenticatedAdminRole(forceRefreshToken: Boolean = true): AdminRole? {
+        val user = auth.currentUser ?: return null
+        val claims = runCatching {
+            user.getIdToken(forceRefreshToken).await()?.claims.orEmpty()
+        }.getOrElse { emptyMap() }
+
+        // Fast-path: normal users without server-signed admin claims never call admin APIs.
+        if (AdminClaimsParser.resolveRoleFromClaims(claims) == null) {
+            return null
+        }
+
+        // Keep admin access disabled unless the Render backend confirms server-side authorization.
+        val api = apiLazy.getOrNull() ?: return null
+        val idToken = runCatching {
+            user.getIdToken(false).await()?.token
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+
+        val backendAuthorized = try {
+            api.getOverview("Bearer $idToken")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (!backendAuthorized) {
+            return null
+        }
+
+        val adminSnap = runCatching {
+            db.collection("admins").document(user.uid).get().await()
+        }.getOrNull()
+
+        return AdminClaimsParser.resolveEffectiveAdminRole(
+            claims = claims,
+            adminDocExists = adminSnap?.exists() == true,
+            adminDocActive = adminSnap?.getBoolean("active"),
+            adminDocStatus = adminSnap?.getString("status"),
+            adminDocRole = adminSnap?.getString("role")
+        )
+    }
+
+    private fun observeAuthClaims(userId: String): Flow<Map<String, Any?>> = callbackFlow {
+        suspend fun emitLatest() {
+            val user = auth.currentUser
+            if (user == null || user.uid != userId) {
+                trySend(emptyMap())
+                return
+            }
+            val claims = runCatching {
+                user.getIdToken(false).await()?.claims.orEmpty()
+            }.getOrElse { emptyMap() }
+            trySend(claims)
+        }
+
+        val listener = FirebaseAuth.IdTokenListener {
+            launch { emitLatest() }
+        }
+        auth.addIdTokenListener(listener)
+        launch { emitLatest() }
+        awaitClose { auth.removeIdTokenListener(listener) }
+    }
+
+    fun observeMyAdminRecord(userId: String): Flow<AdminAccountRecord?> = flow {
+        if (!isBackendConfigured()) {
+            emit(null)
+            return@flow
+        }
+        val docFlow = db.collection("admins").document(userId)
+            .snapshots()
+            .map<DocumentSnapshot, AdminAccountRecord?> { snap ->
+                if (!snap.exists()) null
+                else snap.toObject(
+                    AdminAccountRecord::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            }
+            .catch { error ->
+                val fsErr = unwrapFirestore(error)
+                if (fsErr == null && error is CancellationException) throw error
+                emit(null)
+            }
+
+        emitAll(
+            combine(docFlow, observeAuthClaims(userId)) { docRecord, claims ->
+                val effectiveRole = AdminClaimsParser.resolveEffectiveAdminRole(
+                    claims = claims,
+                    adminDocExists = docRecord != null,
+                    adminDocActive = docRecord?.active,
+                    adminDocStatus = docRecord?.status,
+                    adminDocRole = docRecord?.role
+                ) ?: return@combine null
+
+                if (docRecord != null) {
+                    docRecord
+                } else {
+                    val user = auth.currentUser
+                    val claimUsername = (claims["username"] as? String).orEmpty()
+                    AdminAccountRecord(
+                        id = userId,
+                        uid = userId,
+                        username = claimUsername,
+                        displayName = user?.displayName?.takeIf { it.isNotBlank() }
+                            ?: claimUsername.ifBlank { user?.email.orEmpty().ifBlank { "PulseChat Admin" } },
+                        email = user?.email.orEmpty(),
+                        role = effectiveRole.wireValue,
+                        status = "active",
+                        active = true
+                    )
+                }
+            }
+        )
+    }
+
+    fun observeAllProfiles(): Flow<List<PublicProfile>> = flow {
+        emitAll(
+            db.collection("public_profiles")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        PublicProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeAllUserModeration(): Flow<Map<String, UserModerationRecord>> = flow {
+        emitAll(
+            db.collection("user_moderation")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        UserModerationRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).associateBy { it.resolvedUid }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyMap())
+                }
+        )
+    }
+
+    fun observeUserModerationForSelf(userId: String): Flow<UserModerationRecord?> = flow {
+        emitAll(
+            db.collection("user_moderation").document(userId)
+                .snapshots()
+                .map { snap ->
+                    if (!snap.exists()) null
+                    else snap.toObject(
+                        UserModerationRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(null)
+                }
+        )
+    }
+
+    fun observeAllChatMetadata(): Flow<List<ChatRoom>> = flow {
+        emitAll(
+            db.collection("chats")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        ChatRoom::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.lastActivityEpochMs() }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeAllCallMetadata(): Flow<List<CallSession>> = flow {
+        emitAll(
+            db.collection("calls")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        CallSession::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeAllReports(): Flow<List<UserReport>> = flow {
+        emitAll(
+            db.collection("reports")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        UserReport::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeAdminSettings(): Flow<AdminAppSettings> = flow {
+        emitAll(
+            db.collection("admin_settings").document("app_config")
+                .snapshots()
+                .map { snap ->
+                    if (!snap.exists()) AdminAppSettings()
+                    else snap.toObject(
+                        AdminAppSettings::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: AdminAppSettings()
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(AdminAppSettings())
+                }
+        )
+    }
+
+    fun observeAnnouncements(): Flow<List<AdminAnnouncement>> = flow {
+        emitAll(
+            db.collection("admin_notifications")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        AdminAnnouncement::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeActivityLogs(): Flow<List<AdminActivityLog>> = flow {
+        val legacyFlow = db.collection("admin_activity_logs")
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(
+                    AdminActivityLog::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(emptyList())
+            }
+
+        emitAll(
+            combine(auditService.observeAdminLogs(), legacyFlow) { primaryLogs, legacyLogs ->
+                val merged = linkedMapOf<String, AdminActivityLog>()
+                legacyLogs.forEach { entry ->
+                    if (entry.id.isNotBlank()) merged[entry.id] = entry
+                }
+                primaryLogs.forEach { entry ->
+                    val mapped = entry.toActivityLog()
+                    if (mapped.id.isNotBlank()) merged[mapped.id] = mapped
+                }
+                merged.values.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            }
+        )
+    }
+
+    fun observeSecurityEvents(): Flow<List<SecurityEventRecord>> = flow {
+        emitAll(
+            db.collection("security_events")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        SecurityEventRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    fun observeFirestoreAdmins(): Flow<List<AdminAccountRecord>> = flow {
+        emitAll(
+            db.collection("admins")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        AdminAccountRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    // --- Server Overview Aggregates ---
+
+    suspend fun fetchServerOverview(): ServerAdminOverview {
+        val api = apiLazy.getOrElse { err ->
+            return ServerAdminOverview(
+                backendReachable = false,
+                backendMessage = err.message ?: "Admin backend URL not configured."
+            )
+        }
+        return try {
+            val bearer = requireBearer()
+            val dto = api.getOverview(bearer)
+            ServerAdminOverview(
+                backendReachable = true,
+                backendMessage = if (dto.messagesIndexReady) {
+                    "Live Firebase Admin metrics connected"
+                } else {
+                    "Connected • Deploy Firestore collectionGroup index for daily message counts"
+                },
+                totalAuthUsers = dto.totalAuthUsers,
+                disabledUsersCount = dto.disabledUsersCount,
+                totalMessages = dto.totalMessages,
+                messagesIndexReady = dto.messagesIndexReady,
+                indexError = dto.indexError,
+                dailyMessages = dto.dailyMessages.map { DailyMessagePoint(it.dateLabel, it.count) },
+                generatedAtEpochMs = dto.generatedAtEpochMs
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ServerAdminOverview(
+                backendReachable = false,
+                backendMessage = mapBackendError(e, "Backend overview offline")
+            )
+        }
+    }
+
+    // --- Admin Actions & Mutations ---
+
+    suspend fun setUserModerationStatus(
+        targetUid: String,
+        status: String,
+        reason: String,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        require(targetUid.isNotBlank() && targetUid != actor.resolvedUid) {
+            "Cannot modify your own account status."
+        }
+
+        // If backend is configured, update Firebase Auth disabled state & revoke refresh tokens first
+        val api = apiLazy.getOrNull()
+        if (api != null) {
+            val bearer = requireBearer()
+            api.updateUserStatus(
+                bearerToken = bearer,
+                uid = targetUid,
+                body = AdminUserStatusRequestDto(status = status, reason = reason)
+            )
+        } else {
+            // Direct Firestore moderation sync (works even without Node backend)
+            val ref = db.collection("user_moderation").document(targetUid)
+            val snap = ref.get().await()
+            val payload = hashMapOf<String, Any>(
+                "userId" to targetUid,
+                "status" to status,
+                "reason" to reason.trim().take(300),
+                "updatedByUid" to actor.resolvedUid,
+                "updatedByName" to actor.displayName.ifBlank { "Admin" }.take(60),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (snap.exists()) {
+                ref.update(payload).await()
+            } else {
+                payload["createdAt"] = FieldValue.serverTimestamp()
+                ref.set(payload).await()
+            }
+            val action = AdminAuditService.actionTypeForUserStatus(status).wireValue
+            auditService.recordUserModeration(
+                targetUserId = targetUid,
+                status = status,
+                reason = reason,
+                actor = actor
+            ).getOrThrow()
+            recordSecurityEvent(
+                actorUid = actor.resolvedUid,
+                eventType = action,
+                severity = if (status == "suspended") "warning" else "info",
+                targetUid = targetUid,
+                description = "${actor.displayName.ifBlank { "Admin" }} set $targetUid to $status: ${reason.ifBlank { "No reason provided" }}"
+            )
+        }
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to update user status."))
+    }
+
+    suspend fun removeGroup(
+        chatId: String,
+        groupTitle: String,
+        reason: String,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        val api = apiLazy.getOrNull()
+        if (api != null) {
+            val bearer = requireBearer()
+            api.deleteGroup(bearerToken = bearer, chatId = chatId, reason = reason)
+        } else {
+            db.collection("chats").document(chatId).delete().await()
+            auditService.recordGroupDeletion(
+                chatId = chatId,
+                groupTitle = groupTitle,
+                reason = reason,
+                actor = actor
+            ).getOrThrow()
+        }
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to delete group."))
+    }
+
+    suspend fun updateReportModeration(
+        report: UserReport,
+        nextStatus: ReportStatus,
+        reviewNotes: String,
+        internalNotes: String,
+        assignedToUid: String,
+        assignedToName: String,
+        actionTaken: String,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        val dateStamp = SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date())
+        val entry = "[$dateStamp] ${actor.displayName.ifBlank { "Admin" }} (${actor.roleEnum.label}): ${nextStatus.label}" +
+            (if (actionTaken.isNotBlank()) " • $actionTaken" else "")
+        val updatedHistory = (report.actionHistory + entry).takeLast(30)
+
+        db.collection("reports").document(report.id).update(
+            mapOf(
+                "status" to nextStatus.wireValue,
+                "reviewNotes" to reviewNotes.trim().take(500),
+                "internalNotes" to internalNotes.trim().take(1000),
+                "reviewedBy" to actor.resolvedUid,
+                "assignedToUid" to assignedToUid.trim().take(128),
+                "assignedToName" to assignedToName.trim().take(60),
+                "actionTaken" to actionTaken.trim().take(100),
+                "actionHistory" to updatedHistory,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+
+        auditService.recordReportResolution(
+            reportId = report.id,
+            status = nextStatus,
+            details = actionTaken.ifBlank { reviewNotes.ifBlank { "Updated report status to ${nextStatus.label}" } },
+            actor = actor
+        ).getOrThrow()
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to update report."))
+    }
+
+    suspend fun saveAppSettings(
+        settings: AdminAppSettings,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        db.collection("admin_settings").document("app_config").set(
+            mapOf(
+                "appName" to settings.appName.trim().ifBlank { "PulseChat" }.take(40),
+                "tagline" to settings.tagline.trim().take(120),
+                "maintenanceMode" to settings.maintenanceMode,
+                "maintenanceMessage" to settings.maintenanceMessage.trim().take(300),
+                "registrationEnabled" to settings.registrationEnabled,
+                "maxGroupSize" to settings.maxGroupSize.coerceIn(3, 200),
+                "defaultDisappearingSeconds" to settings.defaultDisappearingSeconds,
+                "communityGuidelines" to settings.communityGuidelines.trim().take(4000),
+                "privacyPolicy" to settings.privacyPolicy.trim().take(4000),
+                "termsOfService" to settings.termsOfService.trim().take(4000),
+                "updatedByUid" to actor.resolvedUid,
+                "updatedByName" to actor.displayName.ifBlank { "Admin" }.take(60),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+
+        recordActivityLog(
+            actor = actor,
+            action = "APP_SETTINGS_UPDATED",
+            targetType = "settings",
+            targetId = "app_config",
+            details = "maintenance=${settings.maintenanceMode}, registration=${settings.registrationEnabled}"
+        )
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to save app settings."))
+    }
+
+    suspend fun createOrBroadcastAnnouncement(
+        title: String,
+        body: String,
+        targetAudience: String,
+        targetGroupId: String,
+        targetUserIds: List<String>,
+        scheduledAtEpochMs: Long,
+        existingId: String? = null,
+        actor: AdminAccountRecord
+    ): Result<String> = runCatching {
+        val announcementId = existingId?.takeIf { it.isNotBlank() }
+            ?: "ann_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val api = apiLazy.getOrNull()
+        if (api != null) {
+            val bearer = requireBearer()
+            val res = api.broadcastNotification(
+                bearerToken = bearer,
+                body = AdminBroadcastRequestDto(
+                    announcementId = announcementId,
+                    title = title.trim(),
+                    body = body.trim(),
+                    targetAudience = targetAudience,
+                    targetGroupId = targetGroupId,
+                    targetUserIds = targetUserIds,
+                    scheduledAtEpochMs = scheduledAtEpochMs
+                )
+            )
+            if (res.status == "scheduled") {
+                "Announcement scheduled."
+            } else {
+                "Dispatched to ${res.sentCount} device(s) across ${res.recipientCount} recipient(s)."
+            }
+        } else {
+            val isScheduled = scheduledAtEpochMs > System.currentTimeMillis() + 30_000L
+            db.collection("admin_notifications").document(announcementId).set(
+                mapOf(
+                    "title" to title.trim().take(100),
+                    "body" to body.trim().take(500),
+                    "targetAudience" to targetAudience,
+                    "targetGroupId" to targetGroupId,
+                    "targetUserIds" to targetUserIds.take(100),
+                    "status" to if (isScheduled) "scheduled" else "draft",
+                    "scheduledAtEpochMs" to scheduledAtEpochMs.coerceAtLeast(0L),
+                    "sentCount" to 0,
+                    "failedCount" to 0,
+                    "recipientCount" to 0,
+                    "createdByUid" to actor.resolvedUid,
+                    "createdByName" to actor.displayName.ifBlank { "Admin" }.take(60),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordActivityLog(
+                actor = actor,
+                action = if (isScheduled) "NOTIFICATION_SCHEDULED" else "NOTIFICATION_DRAFT_SAVED",
+                targetType = "notification",
+                targetId = announcementId,
+                details = "$title (Saved locally; connect AUTH_BACKEND_BASE_URL for live FCM dispatch)"
+            )
+            if (isScheduled) {
+                "Scheduled announcement saved in Firestore."
+            } else {
+                "Announcement saved as draft (connect Node.js FCM backend for multicast push delivery)."
+            }
+        }
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to send announcement."))
+    }
+
+    suspend fun fetchAdminRolesFromBackend(): Result<List<AdminAccountRecord>> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val res = api.listAdminRoles(bearer)
+            Result.success(
+                res.admins.map { dto ->
+                    AdminAccountRecord(
+                        id = dto.uid,
+                        uid = dto.uid,
+                        username = dto.username,
+                        displayName = dto.displayName,
+                        email = dto.email,
+                        role = dto.role,
+                        status = dto.status,
+                        active = dto.status != "suspended",
+                        lastLoginAtEpochMs = dto.lastLoginAtEpochMs,
+                        createdAtEpochMs = dto.createdAtEpochMs
+                    )
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to load admin roles from server.")))
+        }
+    }
+
+    suspend fun createAdminAccount(
+        username: String,
+        displayName: String,
+        role: AdminRole,
+        password: String
+    ): Result<AdminAccountRecord> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val res = api.createAdminRole(
+                bearerToken = bearer,
+                body = AdminCreateRoleRequestDto(
+                    username = username.trim().lowercase(Locale.US),
+                    displayName = displayName.trim(),
+                    role = role.wireValue,
+                    password = password
+                )
+            )
+            val dto = res.admin ?: return Result.failure(IllegalStateException("Missing created admin record."))
+            Result.success(
+                AdminAccountRecord(
+                    id = dto.uid,
+                    uid = dto.uid,
+                    username = dto.username,
+                    displayName = dto.displayName,
+                    role = dto.role,
+                    status = dto.status,
+                    active = dto.status != "suspended",
+                    createdAtEpochMs = dto.createdAtEpochMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to create admin role.")))
+        }
+    }
+
+    suspend fun updateAdminRoleOrStatus(
+        targetUid: String,
+        role: AdminRole? = null,
+        status: String? = null,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        val api = apiLazy.getOrNull()
+        if (api != null) {
+            val bearer = requireBearer()
+            api.updateAdminRole(
+                bearerToken = bearer,
+                uid = targetUid,
+                body = AdminUpdateRoleRequestDto(role = role?.wireValue, status = status)
+            )
+        } else {
+            val updates = hashMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+            if (role != null) updates["role"] = role.wireValue
+            if (status != null) updates["active"] = status == "active"
+            db.collection("admins").document(targetUid).update(updates).await()
+            recordActivityLog(
+                actor = actor,
+                action = "ROLE_UPDATED",
+                targetType = "admin_role",
+                targetId = targetUid,
+                details = "role=${role?.wireValue ?: "unchanged"}, status=${status ?: "unchanged"}"
+            )
+        }
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to update admin role."))
+    }
+
+    suspend fun revokeAdminRole(
+        targetUid: String,
+        actor: AdminAccountRecord
+    ): Result<Unit> = runCatching {
+        require(targetUid != actor.resolvedUid) { "You cannot revoke your own Super Admin role." }
+        val api = apiLazy.getOrNull()
+        if (api != null) {
+            val bearer = requireBearer()
+            api.revokeAdminRole(bearer, targetUid)
+        } else {
+            db.collection("admins").document(targetUid).delete().await()
+            recordActivityLog(
+                actor = actor,
+                action = "ROLE_REVOKED",
+                targetType = "admin_role",
+                targetId = targetUid,
+                details = "Revoked Firestore admin privileges"
+            )
+        }
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to revoke admin access."))
+    }
+
+    // --- Blocked Users Oversight & Safe Chat Metadata Summary ---
+
+    suspend fun fetchBlockedUsersSnapshot(
+        search: String = "",
+        status: String = "all"
+    ): Result<AdminBlockedUsersSnapshot> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val dto = api.getBlockedUsers(
+                bearerToken = bearer,
+                search = search.trim(),
+                status = status.trim().lowercase(Locale.US).ifBlank { "all" }
+            )
+            Result.success(
+                AdminBlockedUsersSnapshot(
+                    activeBlocks = dto.activeBlocks.map { b ->
+                        AdminBlockedUserEntry(
+                            id = b.id,
+                            blockerUid = b.blockerUid,
+                            blockerUsername = b.blockerUsername,
+                            blockerDisplayName = b.blockerDisplayName,
+                            blockedUid = b.blockedUid,
+                            blockedUsername = b.blockedUsername,
+                            blockedDisplayName = b.blockedDisplayName,
+                            reason = b.reason,
+                            blockedAtEpochMs = b.blockedAtEpochMs,
+                            updatedAtEpochMs = b.updatedAtEpochMs,
+                            status = b.status
+                        )
+                    },
+                    historyEvents = dto.historyEvents.map { h ->
+                        AdminBlockHistoryEntry(
+                            id = h.id,
+                            blockerUid = h.blockerUid,
+                            blockerUsername = h.blockerUsername,
+                            blockerDisplayName = h.blockerDisplayName,
+                            targetUid = h.targetUid,
+                            targetUsername = h.targetUsername,
+                            targetDisplayName = h.targetDisplayName,
+                            action = h.action,
+                            reason = h.reason,
+                            createdAtEpochMs = h.createdAtEpochMs
+                        )
+                    },
+                    userBlockStats = dto.userBlockStats.map { s ->
+                        AdminUserBlockStat(
+                            uid = s.uid,
+                            username = s.username,
+                            displayName = s.displayName,
+                            activeBlocksCount = s.activeBlocksCount,
+                            activeTimesBlocked = s.activeTimesBlocked,
+                            totalBlockedByUser = s.totalBlockedByUser,
+                            totalTimesBlocked = s.totalTimesBlocked,
+                            totalUnblocksIssued = s.totalUnblocksIssued
+                        )
+                    },
+                    summary = AdminBlockedUsersSummary(
+                        totalActiveBlocks = dto.summary.totalActiveBlocks,
+                        totalHistoryEvents = dto.summary.totalHistoryEvents,
+                        totalUnblockedEvents = dto.summary.totalUnblockedEvents,
+                        uniqueBlockers = dto.summary.uniqueBlockers,
+                        uniqueBlockedUsers = dto.summary.uniqueBlockedUsers
+                    ),
+                    generatedAtEpochMs = dto.generatedAtEpochMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to load blocked users data.")))
+        }
+    }
+
+    suspend fun reviewBlockActivity(
+        blockerUid: String,
+        targetUid: String,
+        reviewNotes: String,
+        flagForSecurity: Boolean
+    ): Result<Unit> = runCatching {
+        val cleanNotes = reviewNotes.trim()
+        require(cleanNotes.length >= 3) { "Please enter brief review notes (at least 3 characters)." }
+        val api = apiLazy.getOrThrow()
+        val bearer = requireBearer()
+        api.reviewBlockActivity(
+            bearerToken = bearer,
+            body = AdminReviewBlockRequestDto(
+                blockerUid = blockerUid,
+                targetUid = targetUid,
+                reviewNotes = cleanNotes,
+                flagForSecurity = flagForSecurity
+            )
+        )
+        Unit
+    }.recoverCatching { err ->
+        if (err is CancellationException) throw err
+        throw Exception(mapBackendError(err, "Unable to record blocking activity review."))
+    }
+
+    suspend fun fetchChatSummary(chatRoom: ChatRoom): Result<AdminChatSummary> {
+        val api = apiLazy.getOrElse {
+            return Result.success(fallbackChatSummary(chatRoom))
+        }
+        return try {
+            val bearer = requireBearer()
+            val dto = api.getChatSummary(bearerToken = bearer, chatId = chatRoom.id)
+            Result.success(
+                AdminChatSummary(
+                    chatId = dto.chatId.ifBlank { chatRoom.id },
+                    type = dto.type.ifBlank { chatRoom.type },
+                    title = dto.title.ifBlank { if (chatRoom.isGroup) chatRoom.title.ifBlank { "Untitled Group" } else "Direct Conversation" },
+                    participantCount = dto.participantCount,
+                    participants = dto.participants.map { AdminChatParticipantMeta(it.uid, it.displayName) },
+                    messageCount = dto.messageCount,
+                    createdAtEpochMs = dto.createdAtEpochMs,
+                    lastActivityEpochMs = dto.lastActivityEpochMs,
+                    encryptionStatus = dto.encryptionStatus.ifBlank { "end_to_end_encrypted" },
+                    contentNotice = dto.contentNotice.ifBlank { E2EE_ADMIN_CONTENT_NOTICE }
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Fall back to safe in-memory metadata only (never exposes message content or ciphertext)
+            Result.success(fallbackChatSummary(chatRoom))
+        }
+    }
+
+    private fun fallbackChatSummary(chatRoom: ChatRoom): AdminChatSummary = AdminChatSummary(
+        chatId = chatRoom.id,
+        type = if (chatRoom.isGroup) "group" else "direct",
+        title = if (chatRoom.isGroup) chatRoom.title.ifBlank { "Untitled Group" } else "Direct Conversation",
+        participantCount = chatRoom.memberUids.size,
+        participants = chatRoom.memberUids.map { uid ->
+            AdminChatParticipantMeta(
+                uid = uid,
+                displayName = chatRoom.memberNames[uid]?.takeIf { it.isNotBlank() } ?: uid.take(12)
+            )
+        },
+        messageCount = null,
+        createdAtEpochMs = chatRoom.createdAt?.toDate()?.time ?: 0L,
+        lastActivityEpochMs = chatRoom.lastActivityEpochMs(),
+        encryptionStatus = "server_managed_encryption",
+        contentNotice = SERVER_MANAGED_ADMIN_NOTICE
+    )
+
+    suspend fun fetchSuperAdminChats(
+        search: String = "",
+        typeFilter: String = "all",
+        limit: Int = 50
+    ): Result<List<AdminChatListItem>> {
+        val service = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val dto = service.listSuperAdminChats(bearer, search.trim(), typeFilter.trim(), limit)
+            Result.success(
+                dto.chats.map { c ->
+                    AdminChatListItem(
+                        chatId = c.chatId,
+                        type = c.type,
+                        title = c.title,
+                        participantCount = c.participantCount,
+                        participants = c.participants.map {
+                            AdminChatParticipantMeta(uid = it.uid, username = it.username, displayName = it.displayName)
+                        },
+                        messageCount = c.messageCount,
+                        lastMessageType = c.lastMessageType,
+                        lastActivityEpochMs = c.lastActivityEpochMs,
+                        createdAtEpochMs = c.createdAtEpochMs,
+                        encryptionStatus = c.encryptionStatus
+                    )
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapBackendError(e, "Unable to load Super Admin conversations.")))
+        }
+    }
+
+    suspend fun fetchSuperAdminChatMessages(
+        chatId: String,
+        reason: String,
+        cursor: String? = null,
+        limit: Int = 30
+    ): Result<AdminChatMessagesPage> {
+        val service = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val dto = service.getSuperAdminChatMessages(
+                bearerToken = bearer,
+                chatId = chatId,
+                reason = reason.trim(),
+                cursor = cursor?.takeIf { it.isNotBlank() },
+                limit = limit
+            )
+            Result.success(
+                AdminChatMessagesPage(
+                    chatId = dto.chatId,
+                    type = dto.type,
+                    title = dto.title,
+                    participants = dto.participants.map {
+                        AdminChatParticipantMeta(uid = it.uid, username = it.username, displayName = it.displayName)
+                    },
+                    totalMessageCount = dto.totalMessageCount,
+                    returnedCount = dto.returnedCount,
+                    hasMore = dto.hasMore,
+                    nextCursor = dto.nextCursor,
+                    encryptionPolicy = dto.encryptionPolicy,
+                    messages = dto.messages.map { m ->
+                        AdminInspectedMessage(
+                            messageId = m.messageId,
+                            senderId = m.senderId,
+                            senderName = m.senderName,
+                            senderUsername = m.senderUsername,
+                            type = m.type,
+                            text = m.text,
+                            replyToSenderName = m.replyToSenderName,
+                            replyToPreview = m.replyToPreview,
+                            createdAtEpochMs = m.createdAtEpochMs,
+                            deleted = m.deleted,
+                            encryptionMode = m.encryptionMode,
+                            decryptionStatus = m.decryptionStatus,
+                            migratedFromLegacy = m.migratedFromLegacy,
+                            hasMedia = m.hasMedia,
+                            mediaUrl = m.mediaUrl,
+                            mediaFileName = m.mediaFileName,
+                            mediaMimeType = m.mediaMimeType,
+                            mediaSizeBytes = m.mediaSizeBytes,
+                            durationMs = m.durationMs
+                        )
+                    }
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapBackendError(e, "Unable to inspect conversation messages.")))
+        }
+    }
+
+    suspend fun fetchSuperAdminMessageMedia(
+        chatId: String,
+        messageId: String,
+        reason: String
+    ): Result<AdminInspectedMedia> {
+        val service = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val dto = service.getSuperAdminMessageMedia(bearer, chatId, messageId, reason.trim())
+            Result.success(
+                AdminInspectedMedia(
+                    chatId = dto.chatId,
+                    messageId = dto.messageId,
+                    type = dto.type,
+                    mediaData = dto.mediaData,
+                    mediaUrl = dto.mediaUrl,
+                    mediaFileName = dto.mediaFileName,
+                    mediaMimeType = dto.mediaMimeType,
+                    durationMs = dto.durationMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapBackendError(e, "Unable to load decrypted media.")))
+        }
+    }
+
+    suspend fun migrateLegacyChat(
+        chatId: String,
+        dryRun: Boolean,
+        reason: String = ""
+    ): Result<AdminMigrationReport> {
+        val service = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val dto = service.migrateLegacyChat(
+                bearerToken = bearer,
+                chatId = chatId,
+                body = AdminMigrateChatRequestDto(dryRun = dryRun, reason = reason.trim())
+            )
+            Result.success(
+                AdminMigrationReport(
+                    chatId = dto.chatId,
+                    dryRun = dto.dryRun,
+                    allParticipantsConsented = dto.allParticipantsConsented,
+                    consentSummary = dto.consentSummary,
+                    keyBackupOwnersFound = dto.keyBackupOwnersFound,
+                    totalScanned = dto.totalScanned,
+                    alreadyServerManagedCount = dto.alreadyServerManagedCount,
+                    plaintextCount = dto.plaintextCount,
+                    recoverableCount = dto.recoverableCount,
+                    migratedCount = dto.migratedCount,
+                    unrecoverableCount = dto.unrecoverableCount
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapBackendError(e, "Unable to migrate legacy messages.")))
+        }
+    }
+
+    suspend fun logAdminSignOut(actor: AdminAccountRecord) {
+        runCatching {
+            auditService.recordAdminSignOut(actor)
+        }
+    }
+
+    private suspend fun recordActivityLog(
+        actor: AdminAccountRecord,
+        action: String,
+        targetType: String,
+        targetId: String,
+        details: String
+    ) {
+        val targetCollection = when (targetType.trim().lowercase(Locale.US)) {
+            "settings" -> "admin_settings"
+            "notification" -> "admin_notifications"
+            "admin_role", "session" -> "admins"
+            "report" -> "reports"
+            "group" -> "chats"
+            "user" -> "user_moderation"
+            else -> targetType
+        }
+        auditService.recordAction(
+            actionType = action,
+            targetDocumentId = targetId,
+            targetCollection = targetCollection,
+            actor = actor,
+            details = details
+        ).getOrThrow()
+    }
+
+    private suspend fun recordSecurityEvent(
+        actorUid: String,
+        eventType: String,
+        severity: String,
+        targetUid: String,
+        description: String
+    ) {
+        val eventId = "sec_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        db.collection("security_events").document(eventId).set(
+            mapOf(
+                "eventType" to eventType.take(64),
+                "severity" to severity,
+                "actorUid" to actorUid.take(128),
+                "targetUid" to targetUid.take(128),
+                "description" to description.take(500),
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+    }
+
+    private fun mapBackendError(error: Throwable, fallback: String): String {
+        if (error is HttpException) {
+            val code = error.code()
+            val bodyStr = runCatching { error.response()?.errorBody()?.string() }.getOrNull()
+            if (!bodyStr.isNullOrBlank()) {
+                val parsed = runCatching { errorAdapter.fromJson(bodyStr) }.getOrNull()
+                val msg = parsed?.error?.takeIf { it.isNotBlank() }
+                    ?: parsed?.message?.takeIf { it.isNotBlank() }
+                if (!msg.isNullOrBlank()) return msg
+            }
+            return when (code) {
+                502, 503, 504 ->
+                    "Admin backend server is waking up or temporarily unavailable. Please try again in a few seconds."
+                else -> "Server returned HTTP $code."
+            }
+        }
+        if (error is java.net.SocketTimeoutException) {
+            return "Admin backend server is taking longer than usual to wake up. Please try again shortly."
+        }
+        if (error is IOException) {
+            return "Cannot reach Admin backend server. Check internet connection or AUTH_BACKEND_BASE_URL."
+        }
+        return error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    private fun unwrapFirestore(error: Throwable): FirebaseFirestoreException? =
+        generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+}

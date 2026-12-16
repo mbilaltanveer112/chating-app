@@ -108,8 +108,31 @@ class DeviceSecurityStore(private val context: Context) {
         }
     }
 
+    suspend fun loadAppLockConfig(): AppLockConfig {
+        val prefs = appContext.securityDataStore.data.first()
+        val enabled = prefs[KEY_APP_LOCK_ENABLED] ?: false
+        val timeout = AppLockTimeout.fromWire(prefs[KEY_APP_LOCK_TIMEOUT])
+        val showPreviews = prefs[KEY_SHOW_NOTIFICATION_PREVIEWS] ?: false
+        return AppLockConfig(
+            enabled = enabled,
+            timeout = timeout,
+            showNotificationPreviews = showPreviews
+        )
+    }
+
+    suspend fun saveAppLockConfig(config: AppLockConfig) {
+        appContext.securityDataStore.edit { prefs ->
+            prefs[KEY_APP_LOCK_ENABLED] = config.enabled
+            prefs[KEY_APP_LOCK_TIMEOUT] = config.timeout.wireValue
+            prefs[KEY_SHOW_NOTIFICATION_PREVIEWS] = config.showNotificationPreviews
+        }
+    }
+
     companion object {
         private val KEY_DEVICE_ID = stringPreferencesKey("device_installation_id")
+        private val KEY_APP_LOCK_ENABLED = androidx.datastore.preferences.core.booleanPreferencesKey("app_lock_enabled")
+        private val KEY_APP_LOCK_TIMEOUT = stringPreferencesKey("app_lock_timeout")
+        private val KEY_SHOW_NOTIFICATION_PREVIEWS = androidx.datastore.preferences.core.booleanPreferencesKey("show_notification_previews")
         private const val MAX_RETAINED_KEY_VERSIONS = 20
     }
 }

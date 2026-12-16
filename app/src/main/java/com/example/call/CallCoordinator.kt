@@ -12,6 +12,9 @@ import com.example.data.model.PublicProfile
 import com.example.data.model.formatCallDuration
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
+import com.example.notifications.NoOpPushNotificationDispatcher
+import com.example.notifications.PushNotificationDispatcher
+import com.example.notifications.PushNotificationStateStore
 import com.example.util.NotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +44,7 @@ class CallCoordinator(
     private val isNotificationsEnabledProvider: () -> Boolean,
     private val openChatIdProvider: () -> String?,
     private val blockedUserIdsProvider: () -> Set<String> = { emptySet() },
+    private val pushDispatcher: PushNotificationDispatcher = NoOpPushNotificationDispatcher,
     private val onSnackbarMessage: (String) -> Unit
 ) {
 
@@ -157,7 +161,9 @@ class CallCoordinator(
                     teardownLocalMediaAndObservers()
                 }
                 if (isNotificationsEnabledProvider() && !blockedUids.contains(call.callerId)) {
-                    NotificationHelper.showMissedCallNotification(appContext, call)
+                    if (PushNotificationStateStore.tryMarkCallNotified(appContext, call.id, "missed")) {
+                        NotificationHelper.showMissedCallNotification(appContext, call)
+                    }
                 }
             }
         }
@@ -190,7 +196,9 @@ class CallCoordinator(
 
         val chatIsOpenInForeground = isAppInForeground && openChatIdProvider() == call.chatId
         if (!chatIsOpenInForeground && isNotificationsEnabledProvider()) {
-            NotificationHelper.showIncomingCallNotification(appContext, call)
+            if (PushNotificationStateStore.tryMarkCallNotified(appContext, call.id, "incoming")) {
+                NotificationHelper.showIncomingCallNotification(appContext, call)
+            }
         }
 
         observeSessionAndCandidates(call.id, isCaller = false)
@@ -316,6 +324,16 @@ class CallCoordinator(
                     isVideo = callType == CallType.VIDEO,
                     statusText = "Calling..."
                 )
+
+                scope.launch {
+                    pushDispatcher.notifyCallEvent(
+                        callId = callId,
+                        chatId = chatRoom.id,
+                        calleeId = peerProfile.userId,
+                        eventType = "incoming_call",
+                        isVideo = callType == CallType.VIDEO
+                    )
+                }
 
                 observeSessionAndCandidates(callId, isCaller = true)
                 startRingTimeout(callId)
@@ -462,6 +480,18 @@ class CallCoordinator(
                 durationSeconds = elapsed
             )
             if (session != null) {
+                if (session.isCaller(currentUserId) &&
+                    (currentStatus == CallStatus.CALLING || currentStatus == CallStatus.RINGING)
+                ) {
+                    val pushEvent = if (endReason == "no_answer") "missed_call" else "call_cancelled"
+                    pushDispatcher.notifyCallEvent(
+                        callId = callId,
+                        chatId = session.chatId,
+                        calleeId = session.calleeId,
+                        eventType = pushEvent,
+                        isVideo = session.isVideo
+                    )
+                }
                 logCallMessageToChat(
                     session.copy(
                         status = finalStatus.wireValue,

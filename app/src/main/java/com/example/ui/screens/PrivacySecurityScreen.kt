@@ -88,8 +88,10 @@ import com.example.data.model.SpamGuardState
 import com.example.data.model.SpamProtectionLevel
 import com.example.data.model.TwoStepSecurityConfig
 import com.example.data.model.UserReport
+import com.example.security.AppLockConfig
 import com.example.security.LocalE2eeKeyMaterial
 import com.example.security.PinCryptoUtils
+import com.example.ui.components.AppLockSettingsSheet
 import com.example.ui.components.DisappearingTimerDialog
 import com.example.ui.components.ReportDialog
 import com.example.ui.components.SafetyNumberDialog
@@ -120,9 +122,12 @@ fun PrivacySecurityScreen(
     adminReports: List<UserReport>,
     lockedVaultUnlocked: Boolean,
     hasAnySecurityPin: Boolean,
+    appLockConfig: AppLockConfig = AppLockConfig(),
     initialSection: String? = null,
     onSensitiveScreenChanged: (Boolean) -> Unit,
     onUpdatePrivacySettings: ((PrivacySettings) -> PrivacySettings) -> Unit,
+    onUpdateAppLockConfig: (AppLockConfig) -> Unit = {},
+    onLockAppNow: () -> Unit = {},
     onEnableTwoStep: (String, String, (String) -> Unit) -> Unit,
     onDisableTwoStep: (String, (Boolean) -> Unit) -> Unit,
     onSetChatLockPin: (String) -> Unit,
@@ -159,6 +164,7 @@ fun PrivacySecurityScreen(
     var visibilityTarget by remember { mutableStateOf<VisibilityTarget?>(null) }
     var showScreenshotSheet by remember { mutableStateOf(false) }
     var showSpamSheet by remember { mutableStateOf(false) }
+    var showAppLockSheet by remember { mutableStateOf(false) }
     var reviewingReport by remember { mutableStateOf<UserReport?>(null) }
 
     val lockedChats = remember(allChats, chatLockConfig.lockedChatIds) {
@@ -187,7 +193,7 @@ fun PrivacySecurityScreen(
                     Column {
                         Text("Privacy & Security", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "End-to-end encryption, locks & protection",
+                            text = "Server-managed encryption, locks & protection",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -230,7 +236,7 @@ fun PrivacySecurityScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (privacySettings.e2eeEnabled) "Security Shield Active" else "Custom Privacy Profile",
+                            text = "Server-Managed Encryption Active",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -243,24 +249,84 @@ fun PrivacySecurityScreen(
                 }
             }
 
-            // 1. End-to-End Encryption
-            SecuritySectionCard(title = "Encryption & Keys") {
-                SecurityToggleRow(
-                    icon = Icons.Rounded.EnhancedEncryption,
-                    title = "End-to-End Encryption",
-                    subtitle = "ECDH P-256 + HKDF-SHA256 + AES-256-GCM for private texts & media",
-                    checked = privacySettings.e2eeEnabled,
-                    onCheckedChange = { enabled ->
-                        onUpdatePrivacySettings { it.copy(e2eeEnabled = enabled) }
-                    },
-                    testTag = "toggle_e2ee"
-                )
+            // 1. Encryption & Admin Access (Honest Disclosure)
+            SecuritySectionCard(title = "Encryption & Admin Access") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EnhancedEncryption,
+                            contentDescription = "Server-managed encryption",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Server-Managed Encryption (Not E2EE)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = "Messages are encrypted in transit (HTTPS/TLS) and at rest (AES-256-GCM with per-message keys wrapped by a server-managed master key). " +
+                            "This is NOT end-to-end encryption: verified Super Admins can inspect message content for moderation and security, and every inspection is audit logged.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val consentLabel = when (privacySettings.migrationConsentStatus) {
+                        "accepted" -> "Accepted — legacy messages eligible for migration"
+                        "declined" -> "Declined — legacy messages remain untouched"
+                        else -> "Pending your decision"
+                    }
+                    Text(
+                        text = "Legacy message migration consent: $consentLabel",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                onUpdatePrivacySettings {
+                                    it.copy(
+                                        e2eeEnabled = false,
+                                        encryptionPolicyVersion = "server_managed_v1",
+                                        migrationConsentStatus = "declined"
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("btn_decline_migration_consent")
+                        ) {
+                            Text("Keep Legacy Untouched")
+                        }
+                        androidx.compose.material3.Button(
+                            onClick = {
+                                onUpdatePrivacySettings {
+                                    it.copy(
+                                        e2eeEnabled = false,
+                                        encryptionPolicyVersion = "server_managed_v1",
+                                        adminAccessDisclosureAcceptedAtEpochMs = System.currentTimeMillis(),
+                                        migrationConsentStatus = "accepted"
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("btn_accept_migration_consent")
+                        ) {
+                            Text("Consent & Migrate")
+                        }
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SecurityNavRow(
                     icon = Icons.Rounded.Key,
-                    title = "Encryption Key & Safety Info",
+                    title = "Legacy Encryption Key Backup Info",
                     subtitle = localE2eeMaterial?.let {
-                        "Key v${it.keyVersion} • ${it.keyFingerprint}"
+                        "Legacy Key v${it.keyVersion} • ${it.keyFingerprint}"
                     } ?: "Initializing keystore...",
                     onClick = { showE2eeDialog = true },
                     testTag = "row_e2ee_details"
@@ -302,8 +368,20 @@ fun PrivacySecurityScreen(
                 )
             }
 
-            // 3. Chat Lock & Two-Step Verification
+            // 3. App Lock, Chat Lock & Two-Step Verification
             SecuritySectionCard(title = "Locks & Account Security") {
+                SecurityNavRow(
+                    icon = Icons.Rounded.Fingerprint,
+                    title = "App Lock",
+                    subtitle = if (appLockConfig.enabled) {
+                        "Enabled • ${appLockConfig.timeout.label} • Locks on screen off"
+                    } else {
+                        "Off • Lock PulseChat with fingerprint or device PIN"
+                    },
+                    onClick = { showAppLockSheet = true },
+                    testTag = "row_app_lock"
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SecurityNavRow(
                     icon = Icons.Rounded.Lock,
                     title = "Locked Chats",
@@ -456,6 +534,17 @@ fun PrivacySecurityScreen(
                 onUpdatePrivacySettings { it.copy(spamProtectionLevel = level.wireValue) }
             },
             onDismiss = { showSpamSheet = false }
+        )
+    }
+
+    if (showAppLockSheet) {
+        AppLockSettingsSheet(
+            config = appLockConfig,
+            hasFallbackPin = hasAnySecurityPin,
+            onVerifyFallbackPin = onVerifyChatLockPin,
+            onUpdateConfig = onUpdateAppLockConfig,
+            onLockNow = onLockAppNow,
+            onDismiss = { showAppLockSheet = false }
         )
     }
 
@@ -1420,7 +1509,12 @@ private fun AdminReviewDialog(
                 }
                 Text("Decision status", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(ReportStatus.UNDER_REVIEW, ReportStatus.RESOLVED, ReportStatus.DISMISSED).forEach { st ->
+                    listOf(
+                        ReportStatus.UNDER_REVIEW,
+                        ReportStatus.RESOLVED,
+                        ReportStatus.REJECTED,
+                        ReportStatus.DISMISSED
+                    ).forEach { st ->
                         FilterChip(
                             selected = selectedStatus == st,
                             onClick = { selectedStatus = st },

@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import admin from 'firebase-admin';
+import { getFirestore } from 'firebase-admin/firestore';
+
+export const DEFAULT_FIRESTORE_DATABASE_ID =
+  'ai-studio-android-pulsecha-7ae01177-62f7-47f4-a11e-83df8983dbad';
 
 export function initFirebaseAdmin() {
   if (admin.apps.length > 0) {
@@ -30,3 +34,10 @@ export function initFirebaseAdmin() {
     'Firebase Admin credentials missing. Set FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS.'
   );
 }
+
+export function getFirestoreDb() {
+  const app = initFirebaseAdmin();
+  const databaseId = (process.env.FIREBASE_DATABASE_ID || DEFAULT_FIRESTORE_DATABASE_ID).trim();
+  return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+}
+

@@ -337,6 +337,7 @@ fun UsernameSignUpCard(
     usernameHint: String,
     isLoading: Boolean,
     errorMessage: String?,
+    infoMessage: String? = null,
     onFullNameChange: (String) -> Unit,
     onUsernameChange: (String) -> Unit,
     onRecoveryEmailChange: (String) -> Unit,
@@ -579,14 +580,47 @@ fun UsernameSignUpCard(
             )
 
             AuthBannerMessage(
+                message = infoMessage,
+                isError = false,
+                tag = "auth_info_banner"
+            )
+
+            AuthBannerMessage(
                 message = errorMessage,
                 isError = true,
                 tag = "auth_error_banner"
             )
 
+            var encryptionDisclosureAccepted by remember { mutableStateOf(false) }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    androidx.compose.material3.Checkbox(
+                        checked = encryptionDisclosureAccepted,
+                        onCheckedChange = { encryptionDisclosureAccepted = it },
+                        enabled = !isLoading,
+                        modifier = Modifier.testTag("signup_disclosure_checkbox")
+                    )
+                    Text(
+                        text = "I understand PulseChat uses server-managed encryption (TLS in transit and AES-256-GCM at rest), not end-to-end encryption, and authorized Super Admins can access message content for moderation and security.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp, end = 6.dp)
+                    )
+                }
+            }
+
             Button(
                 onClick = onSubmitSignUp,
-                enabled = !isLoading,
+                enabled = !isLoading && encryptionDisclosureAccepted,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,

@@ -29,7 +29,7 @@ import com.example.data.model.CallSession
 
 object NotificationHelper {
 
-    private const val CHANNEL_ID = "pulsechat_messages"
+    const val CHANNEL_ID = "pulsechat_messages"
     private const val CHANNEL_NAME = "Messages"
 
     const val CHANNEL_INCOMING_CALLS = "pulsechat_incoming_calls"
@@ -38,22 +38,41 @@ object NotificationHelper {
     const val CHANNEL_ONGOING_CALLS = "pulsechat_ongoing_calls"
     private const val CHANNEL_ONGOING_CALLS_NAME = "Active Calls"
 
+    const val CHANNEL_MISSED_CALLS = "pulsechat_missed_calls"
+    private const val CHANNEL_MISSED_CALLS_NAME = "Missed Calls"
+
     const val EXTRA_CHAT_ID = "chatId"
+    const val EXTRA_MESSAGE_ID = "messageId"
     const val EXTRA_CALL_ID = "callId"
     const val EXTRA_CALL_ACTION = "callAction"
 
     const val ONGOING_CALL_NOTIFICATION_ID = 42001
 
+    private val MESSAGE_VIBRATION_PATTERN = longArrayOf(0L, 180L, 120L, 180L)
+    private val CALL_VIBRATION_PATTERN = longArrayOf(0L, 500L, 350L, 500L, 350L, 500L)
+
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val audioAttributes = AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .build()
                 val channel = NotificationChannel(
                     CHANNEL_ID,
                     CHANNEL_NAME,
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = "Real-time incoming chat message alerts"
+                    enableVibration(true)
+                    vibrationPattern = MESSAGE_VIBRATION_PATTERN
+                    enableLights(true)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                    if (soundUri != null) {
+                        setSound(soundUri, audioAttributes)
+                    }
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -77,6 +96,8 @@ object NotificationHelper {
                 ).apply {
                     description = "Incoming voice and video calls"
                     enableVibration(true)
+                    vibrationPattern = CALL_VIBRATION_PATTERN
+                    enableLights(true)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
                     if (ringtoneUri != null) {
                         setSound(ringtoneUri, audioAttributes)
@@ -97,6 +118,29 @@ object NotificationHelper {
                 }
                 manager.createNotificationChannel(ongoingChannel)
             }
+
+            if (manager.getNotificationChannel(CHANNEL_MISSED_CALLS) == null) {
+                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val audioAttributes = AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .build()
+                val missedChannel = NotificationChannel(
+                    CHANNEL_MISSED_CALLS,
+                    CHANNEL_MISSED_CALLS_NAME,
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Missed voice and video call alerts"
+                    enableVibration(true)
+                    vibrationPattern = MESSAGE_VIBRATION_PATTERN
+                    enableLights(true)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                    if (soundUri != null) {
+                        setSound(soundUri, audioAttributes)
+                    }
+                }
+                manager.createNotificationChannel(missedChannel)
+            }
         }
     }
 
@@ -113,42 +157,143 @@ object NotificationHelper {
         chatId: String,
         senderName: String,
         preview: String,
-        isLockedChat: Boolean = false
+        isLockedChat: Boolean = false,
+        isEncrypted: Boolean = false,
+        showPreviews: Boolean = false,
+        messageId: String = "",
+        senderAvatarBitmap: Bitmap? = null,
+        senderAvatarBase64: String = "",
+        sentAtEpochMs: Long = System.currentTimeMillis()
     ) {
         if (!hasNotificationPermission(context)) return
 
         ensureChannel(context)
 
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = "com.example.action.OPEN_CHAT_$chatId"
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_CHAT_ID, chatId)
+            if (messageId.isNotBlank()) {
+                putExtra(EXTRA_MESSAGE_ID, messageId)
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            chatId.hashCode(),
+            chatNotificationId(chatId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val hidePreview = isLockedChat || !showPreviews
         val title = if (isLockedChat) "Locked Chat" else senderName.ifBlank { "New Message" }
-        val body = if (isLockedChat) "New private message" else preview.ifBlank { "Sent you a message" }
+        val body = when {
+            isLockedChat -> "New private message"
+            hidePreview && isEncrypted -> "New encrypted message"
+            hidePreview -> "New message"
+            else -> preview.ifBlank { "Sent you a message" }
+        }
+        val timestampMs = if (sentAtEpochMs > 0L) sentAtEpochMs else System.currentTimeMillis()
+
+        val circularAvatar = if (!isLockedChat) {
+            val rawBitmap = senderAvatarBitmap ?: senderAvatarBase64
+                .takeIf { it.isNotBlank() }
+                ?.let { MediaUtils.decodeBase64ToBitmap(it) }
+            rawBitmap?.let { toCircularBitmap(it) }
+        } else {
+            null
+        }
+
+        val senderPersonBuilder = Person.Builder()
+            .setName(title)
+            .setImportant(true)
+        if (circularAvatar != null) {
+            senderPersonBuilder.setIcon(IconCompat.createWithBitmap(circularAvatar))
+        }
+        val senderPerson = senderPersonBuilder.build()
+
+        val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
+            .addMessage(body, timestampMs, senderPerson)
+
+        // Redacted lock-screen notification prevents decrypted E2EE text or sender info leaks.
+        val publicNotification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle("PulseChat")
+            .setContentText(
+                when {
+                    isLockedChat -> "New private message"
+                    isEncrypted -> "New encrypted message"
+                    else -> "New message"
+                }
+            )
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(pendingIntent)
+            .build()
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(messagingStyle)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setWhen(timestampMs)
+            .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
+            .setPublicVersion(publicNotification)
+            .setVisibility(
+                if (isLockedChat) NotificationCompat.VISIBILITY_SECRET
+                else NotificationCompat.VISIBILITY_PRIVATE
+            )
 
-        if (isLockedChat) {
-            builder.setVisibility(NotificationCompat.VISIBILITY_SECRET)
+        if (circularAvatar != null) {
+            builder.setLargeIcon(circularAvatar)
         }
 
         try {
-            NotificationManagerCompat.from(context).notify(chatId.hashCode(), builder.build())
+            NotificationManagerCompat.from(context).notify(chatNotificationId(chatId), builder.build())
         } catch (_: SecurityException) {
             // Permission revoked
+        }
+    }
+
+    fun cancelChatNotifications(context: Context, chatId: String) {
+        if (chatId.isBlank()) return
+        NotificationManagerCompat.from(context).cancel(chatNotificationId(chatId))
+    }
+
+    fun chatNotificationId(chatId: String): Int = chatId.hashCode()
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            ?: return true
+        return powerManager.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    /**
+     * Opens Android's standard Battery Optimization Settings screen (Google Play–compliant;
+     * avoids restricted REQUEST_IGNORE_BATTERY_OPTIMIZATIONS permission).
+     */
+    fun openBatteryOptimizationSettings(context: Context): Boolean {
+        val primary = Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(primary)
+            true
+        }.getOrElse {
+            val fallback = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching {
+                context.startActivity(fallback)
+                true
+            }.getOrDefault(false)
         }
     }
 
@@ -180,11 +325,21 @@ object NotificationHelper {
             "$actorName took a screenshot ($formattedTime)"
         }
 
+        val publicNotification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle("PulseChat")
+            .setContentText("Security alert")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(pendingIntent)
+            .build()
+
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setPublicVersion(publicNotification)
             .setVisibility(
                 if (isLockedChat) NotificationCompat.VISIBILITY_SECRET
                 else NotificationCompat.VISIBILITY_PRIVATE
@@ -333,13 +488,15 @@ object NotificationHelper {
         call: CallSession
     ) {
         if (!hasNotificationPermission(context)) return
-        ensureChannel(context)
+        ensureCallChannels(context)
 
         val callerName = call.callerName.ifBlank { "Contact" }
         val callLabel = if (call.isVideo) "Missed video call" else "Missed voice call"
 
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (call.chatId.isNotBlank()) {
                 putExtra(EXTRA_CHAT_ID, call.chatId)
             }
@@ -351,12 +508,24 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val publicNotification = NotificationCompat.Builder(context, CHANNEL_MISSED_CALLS)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle("PulseChat")
+            .setContentText(callLabel)
+            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_MISSED_CALLS)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(callLabel)
             .setContentText(callerName)
             .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setPublicVersion(publicNotification)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()

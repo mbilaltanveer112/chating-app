@@ -31,9 +31,58 @@ service cloud.firestore {
              (lst.size() == 0 || lst[0] is string);
     }
 
-    function isAdmin() {
+    function isValidAdminRoleName(r) {
+      return r in ['super_admin', 'admin', 'moderator', 'support_agent'];
+    }
+
+    function hasAdminClaim() {
+      return isSignedIn() && (
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        ('adminRole' in request.auth.token && isValidAdminRoleName(request.auth.token.adminRole))
+      );
+    }
+
+    function isAdminClaimNotRevoked() {
+      return !('admin' in request.auth.token) || request.auth.token.admin != false;
+    }
+
+    function hasAdminDoc() {
       return isSignedIn() &&
              exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isAdminRecordActive() {
+      return !hasAdminDoc() || (
+        (!('active' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true) &&
+        (!('status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status != 'suspended')
+      );
+    }
+
+    function resolvedAdminRole() {
+      return (hasAdminDoc() &&
+              'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+              isValidAdminRoleName(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role))
+        ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role
+        : (('adminRole' in request.auth.token && isValidAdminRoleName(request.auth.token.adminRole))
+            ? request.auth.token.adminRole
+            : 'admin');
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+             isAdminClaimNotRevoked() &&
+             hasAdminClaim() &&
+             isAdminRecordActive();
+    }
+
+    function isAdminRoleIn(allowedRoles) {
+      return isAdmin() && resolvedAdminRole() in allowedRoles;
+    }
+
+    function isSuperAdmin() {
+      return isAdminRoleIn(['super_admin']);
     }
 
     function isBlockedBetween(uidA, uidB) {
@@ -162,14 +211,18 @@ service cloud.firestore {
                 data.keys().hasOnly([
                   'docType', 'lastSeenVisibility', 'onlineVisibility', 'screenshotMode',
                   'defaultDisappearingSeconds', 'spamProtectionLevel', 'e2eeEnabled',
-                  'createdAt', 'updatedAt'
+                  'adminAccessDisclosureAcceptedAtEpochMs', 'migrationConsentStatus',
+                  'encryptionPolicyVersion', 'createdAt', 'updatedAt'
                 ]) &&
                 isValidVisibility(data.lastSeenVisibility) &&
                 isValidOnlineVisibility(data.onlineVisibility) &&
                 data.screenshotMode in ['allow', 'block'] &&
                 data.defaultDisappearingSeconds in [0, 86400, 604800, 2592000] &&
                 data.spamProtectionLevel in ['off', 'standard', 'strict'] &&
-                data.e2eeEnabled is bool)
+                data.e2eeEnabled is bool &&
+                (!('adminAccessDisclosureAcceptedAtEpochMs' in data) || (data.adminAccessDisclosureAcceptedAtEpochMs is int && data.adminAccessDisclosureAcceptedAtEpochMs >= 0)) &&
+                (!('migrationConsentStatus' in data) || data.migrationConsentStatus in ['pending', 'accepted', 'declined']) &&
+                (!('encryptionPolicyVersion' in data) || (data.encryptionPolicyVersion is string && data.encryptionPolicyVersion.size() <= 40)))
                ||
                (docId == 'spam_guard' &&
                 data.keys().hasOnly([
@@ -179,6 +232,17 @@ service cloud.firestore {
                 data.restrictedUntilEpochMs is int && data.restrictedUntilEpochMs >= 0 &&
                 data.violationCount is int && data.violationCount >= 0 && data.violationCount <= 10000 &&
                 (!('lastViolationReason' in data) || (data.lastViolationReason is string && data.lastViolationReason.size() <= 200)))
+               ||
+               (docId == 'e2ee_key_backup' &&
+                data.keys().hasOnly([
+                  'docType', 'activeFingerprint', 'materials', 'createdAt', 'updatedAt'
+                ]) &&
+                data.activeFingerprint is string && data.activeFingerprint.size() >= 1 && data.activeFingerprint.size() <= 64 &&
+                data.materials is list &&
+                data.materials.size() >= 1 &&
+                data.materials.size() <= 20 &&
+                data.materials[0] is string &&
+                data.materials[0].size() <= 4000)
              );
     }
 
@@ -187,7 +251,7 @@ service cloud.firestore {
     }
 
     function isValidReportStatus(s) {
-      return s in ['pending', 'under_review', 'resolved', 'dismissed'];
+      return s in ['pending', 'under_review', 'resolved', 'dismissed', 'rejected'];
     }
 
     function isValidReport(data) {
@@ -204,7 +268,115 @@ service cloud.firestore {
              (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
              (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 500)) &&
              (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128)) &&
+             (!('assignedToUid' in data) || (data.assignedToUid is string && data.assignedToUid.size() <= 128)) &&
+             (!('assignedToName' in data) || (data.assignedToName is string && data.assignedToName.size() <= 60)) &&
+             (!('internalNotes' in data) || (data.internalNotes is string && data.internalNotes.size() <= 1000)) &&
+             (!('actionTaken' in data) || (data.actionTaken is string && data.actionTaken.size() <= 100)) &&
+             (!('actionHistory' in data) || isBoundedStringList(data.actionHistory, 0, 30)) &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidAdminDoc(userId, data) {
+      return isValidAdminRoleName(data.role) &&
+             (!('uid' in data) || data.uid == userId) &&
+             (!('username' in data) || (data.username is string && data.username.size() <= 50)) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 50)) &&
+             (!('active' in data) || data.active is bool) &&
+             (!('createdAt' in data) || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidAdminWhitelistDoc(data) {
+      return isValidAdminRoleName(data.role) &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             (!('lastSyncedAt' in data) || (data.lastSyncedAt is timestamp && data.lastSyncedAt <= request.time)) &&
+             (!('uid' in data) || (data.uid is string && data.uid.size() <= 128 && (data.uid == '' || isValidId(data.uid)))) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200 && data.email == data.email.lower())) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 50)) &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+             (!('addedByUid' in data) || (data.addedByUid is string && data.addedByUid.size() <= 128)) &&
+             (!('lastSyncedUid' in data) || (data.lastSyncedUid is string && data.lastSyncedUid.size() <= 128)) &&
+             (
+               ('uid' in data && data.uid is string && data.uid.size() >= 1) ||
+               ('email' in data && data.email is string && data.email.size() >= 3 && data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'))
+             );
+    }
+
+    function isValidUserModeration(userId, data) {
+      return data.userId == userId &&
+             data.status in ['active', 'suspended', 'flagged'] &&
+             data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 300)) &&
+             (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 60)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidAdminAppSettings(data) {
+      return data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 40 &&
+             data.maintenanceMode is bool &&
+             data.registrationEnabled is bool &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 120)) &&
+             (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300)) &&
+             (!('maxGroupSize' in data) || (data.maxGroupSize is int && data.maxGroupSize >= 3 && data.maxGroupSize <= 200)) &&
+             (!('defaultDisappearingSeconds' in data) || (data.defaultDisappearingSeconds is int && data.defaultDisappearingSeconds in [0, 86400, 604800, 2592000])) &&
+             (!('communityGuidelines' in data) || (data.communityGuidelines is string && data.communityGuidelines.size() <= 4000)) &&
+             (!('privacyPolicy' in data) || (data.privacyPolicy is string && data.privacyPolicy.size() <= 4000)) &&
+             (!('termsOfService' in data) || (data.termsOfService is string && data.termsOfService.size() <= 4000)) &&
+             (!('updatedByUid' in data) || (data.updatedByUid is string && data.updatedByUid.size() <= 128)) &&
+             (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 60));
+    }
+
+    function isValidAdminAnnouncement(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+             data.targetAudience in ['all', 'online', 'group', 'selected'] &&
+             data.status in ['draft', 'scheduled', 'sent', 'failed'] &&
+             data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('targetGroupId' in data) || (data.targetGroupId is string && data.targetGroupId.size() <= 128)) &&
+             (!('targetUserIds' in data) || isBoundedStringList(data.targetUserIds, 0, 100)) &&
+             (!('scheduledAtEpochMs' in data) || (data.scheduledAtEpochMs is int && data.scheduledAtEpochMs >= 0)) &&
+             (!('sentCount' in data) || (data.sentCount is int && data.sentCount >= 0)) &&
+             (!('failedCount' in data) || (data.failedCount is int && data.failedCount >= 0)) &&
+             (!('recipientCount' in data) || (data.recipientCount is int && data.recipientCount >= 0)) &&
+             (!('sentAtEpochMs' in data) || (data.sentAtEpochMs is int && data.sentAtEpochMs >= 0)) &&
+             (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 60)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidAdminActivityLog(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+             data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 60 &&
+             isValidAdminRoleName(data.adminRole) &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+             data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 40 &&
+             data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('details' in data) || (data.details is string && data.details.size() <= 500));
+    }
+
+    function isValidAdminLog(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+             data.actionType is string && data.actionType.size() >= 1 && data.actionType.size() <= 64 &&
+             data.timestamp is timestamp && data.timestamp <= request.time &&
+             data.targetDocumentId is string && data.targetDocumentId.size() >= 1 && data.targetDocumentId.size() <= 128 &&
+             (!('targetCollection' in data) || (data.targetCollection is string && data.targetCollection.size() <= 64)) &&
+             (!('adminName' in data) || (data.adminName is string && data.adminName.size() <= 60)) &&
+             (!('adminRole' in data) || isValidAdminRoleName(data.adminRole)) &&
+             (!('details' in data) || (data.details is string && data.details.size() <= 500));
+    }
+
+    function isValidSecurityEvent(data) {
+      return data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 64 &&
+             data.severity in ['info', 'warning', 'critical'] &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('actorUid' in data) || (data.actorUid is string && data.actorUid.size() <= 128)) &&
+             (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128));
     }
 
     function isValidMessageType(t) {
@@ -243,6 +415,8 @@ service cloud.firestore {
              data.text is string && data.text.size() <= 4000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              (!('mediaData' in data) || (data.mediaData is string && data.mediaData.size() <= 450000)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2048)) &&
+             (!('mediaStoragePath' in data) || (data.mediaStoragePath is string && data.mediaStoragePath.size() <= 300)) &&
              (!('mediaFileName' in data) || (data.mediaFileName is string && data.mediaFileName.size() <= 200)) &&
              (!('mediaMimeType' in data) || (data.mediaMimeType is string && data.mediaMimeType.size() <= 100)) &&
              (!('mediaSizeBytes' in data) || (data.mediaSizeBytes is int && data.mediaSizeBytes >= 0)) &&
@@ -263,6 +437,13 @@ service cloud.firestore {
              (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 16000)) &&
              (!('encryptedMediaData' in data) || (data.encryptedMediaData is string && data.encryptedMediaData.size() <= 650000)) &&
              (!('wrappedKeys' in data) || (data.wrappedKeys is map && data.wrappedKeys.size() <= 20)) &&
+             (!('encryptionMode' in data) || data.encryptionMode in ['server_managed_v1', 'legacy_e2ee_v1', 'unrecoverable_legacy_e2ee', 'plaintext']) &&
+             (!('serverKeyId' in data) || (data.serverKeyId is string && data.serverKeyId.size() <= 32)) &&
+             (!('serverEncryptedPayload' in data) || (data.serverEncryptedPayload is string && data.serverEncryptedPayload.size() <= 20000)) &&
+             (!('serverEncryptedMedia' in data) || (data.serverEncryptedMedia is string && data.serverEncryptedMedia.size() <= 900000)) &&
+             (!('serverWrappedDek' in data) || (data.serverWrappedDek is string && data.serverWrappedDek.size() <= 512)) &&
+             (!('migratedFromLegacy' in data) || data.migratedFromLegacy is bool) &&
+             (!('migratedAt' in data) || (data.migratedAt is timestamp && data.migratedAt <= request.time)) &&
              (!('expiresAtEpochMs' in data) || (data.expiresAtEpochMs is int && data.expiresAtEpochMs >= 0)) &&
              (!('systemEventType' in data) || (data.systemEventType is string && data.systemEventType.size() <= 40)) &&
              (!('screenshotActorId' in data) || (data.screenshotActorId is string && data.screenshotActorId.size() <= 128)) &&
@@ -312,6 +493,23 @@ service cloud.firestore {
              data.sdpMLineIndex is int && data.sdpMLineIndex >= 0 && data.sdpMLineIndex <= 32 &&
              data.sdp is string && data.sdp.size() >= 1 && data.sdp.size() <= 2048 &&
              data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidStatusUpdate(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 50 &&
+             data.type in ['text', 'image'] &&
+             data.text is string && data.text.size() <= 500 &&
+             (data.type != 'text' || data.text.size() >= 1) &&
+             isBoundedStringList(data.viewedByUids, 0, 500) &&
+             data.expiresAtEpochMs is int && data.expiresAtEpochMs > 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('userAvatarData' in data) || (data.userAvatarData is string && data.userAvatarData.size() <= 300000)) &&
+             (!('userPhotoUrl' in data) || (data.userPhotoUrl is string && data.userPhotoUrl.size() <= 500)) &&
+             (!('backgroundColorHex' in data) || (data.backgroundColorHex is string && data.backgroundColorHex.size() <= 16)) &&
+             (!('mediaData' in data) || (data.mediaData is string && data.mediaData.size() <= 450000)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2048)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
 
     // --- Collection Rules ---
@@ -437,37 +635,81 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(eventId) && request.auth.uid == userId;
       }
 
-      // 1c. Security Configuration Docs (2FA, Chat Lock, Privacy Settings, Spam Guard)
+      // 1c. Security Configuration Docs (2FA, Chat Lock, Privacy Settings, Spam Guard, E2EE Key Backup)
       match /security/{docId} {
         allow get: if isSignedIn() && isValidId(userId) &&
-                      docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard'] &&
+                      docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard', 'e2ee_key_backup'] &&
                       request.auth.uid == userId;
         allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
         allow create: if isSignedIn() &&
                          isValidId(userId) &&
-                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard'] &&
+                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard', 'e2ee_key_backup'] &&
                          request.auth.uid == userId &&
                          isValidSecurityDoc(docId, incoming());
 
         allow update: if isSignedIn() &&
                          isValidId(userId) &&
-                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard'] &&
+                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard', 'e2ee_key_backup'] &&
                          request.auth.uid == userId &&
                          incoming().docType == existing().docType &&
                          incoming().createdAt == existing().createdAt &&
                          isValidSecurityDoc(docId, incoming());
 
         allow delete: if isSignedIn() && isValidId(userId) &&
-                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard'] &&
+                         docId in ['two_step', 'chat_lock', 'privacy_settings', 'spam_guard', 'e2ee_key_backup'] &&
                          request.auth.uid == userId;
+      }
+
+      // 1d. Per-Device FCM Push Tokens (Owner-only client management; Admin SDK reads for push delivery)
+      match /fcm_tokens/{deviceId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(deviceId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(deviceId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['userId', 'deviceId', 'token', 'platform', 'createdAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'deviceId', 'token', 'platform', 'appVersion', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().userId == userId &&
+                         incoming().deviceId == deviceId &&
+                         incoming().token is string &&
+                         incoming().token.size() >= 20 &&
+                         incoming().token.size() <= 4096 &&
+                         incoming().platform in ['android', 'ios', 'web'] &&
+                         (!('appVersion' in incoming()) || (incoming().appVersion is string && incoming().appVersion.size() <= 32)) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         (!('updatedAt' in incoming()) || (incoming().updatedAt is timestamp && incoming().updatedAt <= request.time));
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(deviceId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == existing().userId &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'token', 'platform', 'appVersion', 'updatedAt'
+                         ]) &&
+                         incoming().token is string &&
+                         incoming().token.size() >= 20 &&
+                         incoming().token.size() <= 4096 &&
+                         incoming().platform in ['android', 'ios', 'web'] &&
+                         (!('appVersion' in incoming()) || (incoming().appVersion is string && incoming().appVersion.size() <= 32)) &&
+                         (!('updatedAt' in incoming()) || (incoming().updatedAt is timestamp && incoming().updatedAt <= request.time));
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(deviceId) && request.auth.uid == userId;
       }
     }
 
     // 2. Public Directory Profiles (Non-PII discovery & presence)
     match /public_profiles/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn() && resource.data.discoverable == true;
+      allow list: if isSignedIn() && (resource.data.discoverable == true || isAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(userId) &&
@@ -538,13 +780,59 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
-    // 2b. Moderation Admins (Server/Console-provisioned only)
+    // 2b. Moderation Admins (Granular RBAC — Only super_admin may mutate role docs)
     match /admins/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-      allow list, create, update, delete: if false;
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isSuperAdmin() &&
+                       isValidAdminDoc(userId, incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isSuperAdmin() &&
+                       isValidAdminDoc(userId, incoming()) &&
+                       (request.auth.uid != userId || (incoming().role == 'super_admin' && (!('active' in incoming()) || incoming().active == true)));
+
+      allow delete: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isSuperAdmin() &&
+                       request.auth.uid != userId;
     }
 
-    // 2c. User, Message & Problem Reports with Admin Review Queue
+    // 2b-1. Admin Whitelist (Super Admin only; synced to Auth custom claims by Cloud Functions)
+    match /admin_whitelist/{entryId} {
+      allow get, list: if isSignedIn() && isSuperAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(entryId) &&
+                       isSuperAdmin() &&
+                       incoming().keys().hasAll(['role', 'active', 'createdAt']) &&
+                       incoming().keys().hasOnly([
+                         'uid', 'email', 'role', 'active', 'displayName',
+                         'notes', 'addedByUid', 'lastSyncedUid', 'lastSyncedAt',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAdminWhitelistDoc(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(entryId) &&
+                       isSuperAdmin() &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keys().hasAll(['role', 'active', 'createdAt']) &&
+                       incoming().keys().hasOnly([
+                         'uid', 'email', 'role', 'active', 'displayName',
+                         'notes', 'addedByUid', 'lastSyncedUid', 'lastSyncedAt',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAdminWhitelistDoc(incoming());
+
+      allow delete: if isSignedIn() && isValidId(entryId) && isSuperAdmin();
+    }
+
+    // 2c. User, Message & Problem Reports with Admin Review Queue & Moderation Notes
     match /reports/{reportId} {
       allow get: if isSignedIn() && isValidId(reportId) &&
                     ((resource != null && existing().reporterId == request.auth.uid) || isAdmin());
@@ -557,6 +845,11 @@ service cloud.firestore {
                        incoming().status == 'pending' &&
                        !('reviewedBy' in incoming()) &&
                        !('reviewNotes' in incoming()) &&
+                       !('assignedToUid' in incoming()) &&
+                       !('assignedToName' in incoming()) &&
+                       !('internalNotes' in incoming()) &&
+                       !('actionTaken' in incoming()) &&
+                       !('actionHistory' in incoming()) &&
                        incoming().keys().hasAll([
                          'reporterId', 'reporterName', 'reportedUserId', 'category', 'status', 'createdAt'
                        ]) &&
@@ -575,19 +868,26 @@ service cloud.firestore {
                        incoming().category == existing().category &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'status', 'reviewNotes', 'reviewedBy', 'updatedAt'
+                         'status', 'reviewNotes', 'reviewedBy', 'assignedToUid',
+                         'assignedToName', 'internalNotes', 'actionTaken', 'actionHistory', 'updatedAt'
                        ]) &&
+                       (
+                         resolvedAdminRole() in ['super_admin', 'admin', 'moderator'] ||
+                         incoming().status in ['pending', 'under_review']
+                       ) &&
                        isValidReport(incoming());
 
       allow delete: if isSignedIn() &&
                        isValidId(reportId) &&
-                       (isAdmin() || (existing().reporterId == request.auth.uid && existing().status == 'pending'));
+                       (isAdminRoleIn(['super_admin', 'admin', 'moderator']) || (existing().reporterId == request.auth.uid && existing().status == 'pending'));
     }
 
-    // 3. Conversations (Scoped to memberUids)
+    // 3. Conversations Metadata (Admins read metadata & remove abusive groups; /messages remains strictly E2EE member-only)
     match /chats/{chatId} {
-      allow get: if isSignedIn() && isValidId(chatId) && resource != null && request.auth.uid in existing().memberUids;
-      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+      allow get: if isSignedIn() && isValidId(chatId) && resource != null &&
+                    (request.auth.uid in existing().memberUids || isAdmin());
+      allow list: if isSignedIn() &&
+                     (request.auth.uid in resource.data.memberUids || isAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(chatId) &&
@@ -632,7 +932,11 @@ service cloud.firestore {
                          ])
                        );
 
-      allow delete: if isSignedIn() && isValidId(chatId) && request.auth.uid in existing().memberUids;
+      allow delete: if isSignedIn() && isValidId(chatId) &&
+                       (
+                         request.auth.uid in existing().memberUids ||
+                         (isAdminRoleIn(['super_admin', 'admin', 'moderator']) && existing().type == 'group')
+                       );
 
       // 4. Messages Subcollection (Denormalized memberUids + Parent Gate + Block Gate on create)
       match /messages/{messageId} {
@@ -656,12 +960,14 @@ service cloud.firestore {
                          ]) &&
                          incoming().keys().hasOnly([
                            'chatId', 'senderId', 'senderName', 'memberUids', 'type', 'text',
-                           'mediaData', 'mediaFileName', 'mediaMimeType', 'mediaSizeBytes',
+                           'mediaData', 'mediaUrl', 'mediaStoragePath', 'mediaFileName', 'mediaMimeType', 'mediaSizeBytes',
                            'durationMs', 'waveform', 'replyToMessageId', 'replyToSenderName',
                            'replyToPreview', 'forwardedFrom', 'deliveredByUids', 'deliveredTimestamps',
                            'readByUids', 'readTimestamps', 'reactions',
                            'deleted', 'isEncrypted', 'encryptionVersion', 'encryptedPayload',
-                           'encryptedMediaData', 'wrappedKeys', 'expiresAtEpochMs',
+                           'encryptedMediaData', 'wrappedKeys', 'encryptionMode', 'serverKeyId',
+                           'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
+                           'migratedFromLegacy', 'migratedAt', 'expiresAtEpochMs',
                            'systemEventType', 'screenshotActorId',
                            'createdAt', 'updatedAt'
                          ]) &&
@@ -680,7 +986,7 @@ service cloud.firestore {
                          (
                            (request.auth.uid == existing().senderId &&
                             incoming().diff(existing()).affectedKeys().hasOnly([
-                              'text', 'deleted', 'mediaData', 'encryptedPayload',
+                              'text', 'deleted', 'mediaData', 'mediaUrl', 'mediaStoragePath', 'encryptedPayload',
                               'encryptedMediaData', 'wrappedKeys', 'updatedAt'
                             ])) ||
                            incoming().diff(existing()).affectedKeys().hasOnly([
@@ -701,10 +1007,12 @@ service cloud.firestore {
       }
     }
 
-    // 5. Real-Time WebRTC Call Signaling & Call History (Enforces block check on create)
+    // 5. Real-Time WebRTC Call Signaling & Call History Metadata (Admin read metadata only; ICE candidates participant-only)
     match /calls/{callId} {
-      allow get: if isSignedIn() && isValidId(callId) && resource != null && request.auth.uid in existing().participantUids;
-      allow list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+      allow get: if isSignedIn() && isValidId(callId) && resource != null &&
+                    (request.auth.uid in existing().participantUids || isAdmin());
+      allow list: if isSignedIn() &&
+                     (request.auth.uid in resource.data.participantUids || isAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(callId) &&
@@ -826,6 +1134,140 @@ service cloud.firestore {
 
     match /auth_rate_limits/{bucketId} {
       allow read, write: if false;
+    }
+
+    // 7. Ephemeral 24-Hour Status Updates (Authenticated feed; owner create/delete; self-view update only)
+    match /statuses/{statusId} {
+      allow get: if isSignedIn() && isValidId(statusId);
+      allow list: if isSignedIn();
+
+      allow create: if isSignedIn() &&
+                       isValidId(statusId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'userName', 'type', 'text', 'viewedByUids', 'expiresAtEpochMs', 'createdAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'userName', 'userAvatarData', 'userPhotoUrl', 'type', 'text',
+                         'backgroundColorHex', 'mediaData', 'mediaUrl', 'viewedByUids',
+                         'expiresAtEpochMs', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().viewedByUids.size() == 0 &&
+                       isValidStatusUpdate(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(statusId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().userName == existing().userName &&
+                       incoming().type == existing().type &&
+                       incoming().text == existing().text &&
+                       incoming().expiresAtEpochMs == existing().expiresAtEpochMs &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['viewedByUids', 'updatedAt']) &&
+                       request.auth.uid in incoming().viewedByUids &&
+                       incoming().viewedByUids.size() >= existing().viewedByUids.size() &&
+                       incoming().viewedByUids.size() <= existing().viewedByUids.size() + 1 &&
+                       isValidStatusUpdate(incoming());
+
+      allow delete: if isSignedIn() &&
+                       isValidId(statusId) &&
+                       existing().userId == request.auth.uid;
+    }
+
+    // 8. Admin Moderation, App Settings, Announcements & Immutable Audit/Security Logs
+    match /user_moderation/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       userId != request.auth.uid &&
+                       isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       isValidUserModeration(userId, incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       userId != request.auth.uid &&
+                       isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       isValidUserModeration(userId, incoming());
+
+      allow delete: if isSignedIn() && isValidId(userId) && isSuperAdmin() && userId != request.auth.uid;
+    }
+
+    match /admin_settings/{docId} {
+      allow get: if isSignedIn() && docId == 'app_config';
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create, update: if isSignedIn() &&
+                               docId == 'app_config' &&
+                               isAdminRoleIn(['super_admin', 'admin']) &&
+                               isValidAdminAppSettings(incoming());
+
+      allow delete: if false;
+    }
+
+    match /admin_notifications/{announcementId} {
+      allow get, list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(announcementId) &&
+                       isAdminRoleIn(['super_admin', 'admin']) &&
+                       incoming().createdByUid == request.auth.uid &&
+                       isValidAdminAnnouncement(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(announcementId) &&
+                       isAdminRoleIn(['super_admin', 'admin']) &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidAdminAnnouncement(incoming());
+
+      allow delete: if isSignedIn() && isValidId(announcementId) && isAdminRoleIn(['super_admin', 'admin']);
+    }
+
+    match /admin_activity_logs/{logId} {
+      allow get, list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(logId) &&
+                       isAdmin() &&
+                       incoming().adminUid == request.auth.uid &&
+                       isValidAdminActivityLog(incoming());
+
+      allow update, delete: if false;
+    }
+
+    match /admin_logs/{logId} {
+      allow get, list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(logId) &&
+                       isAdmin() &&
+                       incoming().adminUid == request.auth.uid &&
+                       incoming().keys().hasAll(['adminUid', 'actionType', 'timestamp', 'targetDocumentId']) &&
+                       incoming().keys().hasOnly([
+                         'adminUid', 'actionType', 'timestamp', 'targetDocumentId',
+                         'targetCollection', 'adminName', 'adminRole', 'details'
+                       ]) &&
+                       isValidAdminLog(incoming());
+
+      allow update, delete: if false;
+    }
+
+    match /security_events/{eventId} {
+      allow get, list: if isSignedIn() && isAdminRoleIn(['super_admin', 'admin']);
+
+      allow create: if isSignedIn() &&
+                       isValidId(eventId) &&
+                       isAdmin() &&
+                       incoming().actorUid == request.auth.uid &&
+                       isValidSecurityEvent(incoming());
+
+      allow update, delete: if false;
     }
   }
 }

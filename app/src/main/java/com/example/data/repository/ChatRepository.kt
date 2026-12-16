@@ -13,24 +13,28 @@ import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import android.util.Log
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.util.Date
 import java.util.UUID
 
 class ChatRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
-) {
+) : ChatMessageDataSource {
     constructor(context: Context) : this(
         db = FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -593,7 +597,7 @@ class ChatRepository(
         )
     }
 
-    fun observeChat(chatId: String): Flow<ChatRoom?> = flow {
+    override fun observeChat(chatId: String): Flow<ChatRoom?> = flow {
         val uid = requireUserId()
         val path = "chats/$chatId"
         emitAll(
@@ -605,6 +609,7 @@ class ChatRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     )
                 }
+                .distinctUntilChanged()
                 .catch { error ->
                     val firestoreError = unwrapFirestore(error)
                     if (firestoreError == null && error is CancellationException) throw error
@@ -774,7 +779,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats")
     }
 
-    suspend fun markChatAsDelivered(chatId: String): Result<Unit> = runCatching {
+    override suspend fun markChatAsDelivered(chatId: String): Result<Unit> = runCatching {
         val uid = requireUserId()
         db.collection("chats").document(chatId).update(
             mapOf(
@@ -788,7 +793,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
     }
 
-    suspend fun markChatAsRead(chatId: String): Result<Unit> = runCatching {
+    override suspend fun markChatAsRead(chatId: String): Result<Unit> = runCatching {
         val uid = requireUserId()
         db.collection("chats").document(chatId).update(
             mapOf(
@@ -803,7 +808,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
     }
 
-    suspend fun setTyping(chatId: String, isTyping: Boolean): Result<Unit> = runCatching {
+    override suspend fun setTyping(chatId: String, isTyping: Boolean): Result<Unit> = runCatching {
         val uid = requireUserId()
         val updates = if (isTyping) {
             mapOf(
@@ -834,32 +839,145 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.DELETE, "chats/$chatId")
     }
 
-    // --- Messages ---
+    // --- Messages (Paginated: latest 30 first, older chunks on scroll up) ---
 
-    fun observeMessages(chatId: String, userId: String): Flow<List<ChatMessage>> = flow {
+    override fun observeMessages(chatId: String, userId: String): Flow<List<ChatMessage>> =
+        observeRecentMessages(
+            chatId = chatId,
+            userId = userId,
+            limitCount = ChatMessageDataSource.DEFAULT_PAGE_SIZE
+        )
+
+    override fun observeRecentMessages(
+        chatId: String,
+        userId: String,
+        limitCount: Int
+    ): Flow<List<ChatMessage>> = flow {
+        val safeLimit = limitCount.coerceIn(1, 200)
         val path = "chats/$chatId/messages"
-        emitAll(
-            db.collection("chats").document(chatId).collection("messages")
-                .whereArrayContains("memberUids", userId)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        ChatMessage::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedBy { it.createdAt ?: Timestamp(0, 0) }
+        val collectionRef = db.collection("chats").document(chatId).collection("messages")
+
+        val fallbackFlow: Flow<List<ChatMessage>> = collectionRef
+            .whereArrayContains("memberUids", userId)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(
+                    ChatMessage::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                    .sortedBy { it.createdAt ?: Timestamp(0, 0) }
+                    .takeLast(safeLimit)
+            }
+            .distinctUntilChanged()
+            .catch { error ->
+                val firestoreError = unwrapFirestore(error)
+                if (firestoreError == null && error is CancellationException) throw error
+                if (auth.currentUser?.uid == userId) {
+                    handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
                 }
-                .catch { error ->
-                    val firestoreError = unwrapFirestore(error)
-                    if (firestoreError == null && error is CancellationException) throw error
+                throw error
+            }
+
+        if (messagesCompositeIndexMissing) {
+            emitAll(fallbackFlow)
+            return@flow
+        }
+
+        val indexedFlow: Flow<List<ChatMessage>> = collectionRef
+            .whereArrayContains("memberUids", userId)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(safeLimit.toLong())
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(
+                    ChatMessage::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).sortedBy { it.createdAt ?: Timestamp(0, 0) }
+            }
+            .distinctUntilChanged()
+            .catch { error ->
+                val firestoreError = unwrapFirestore(error)
+                if (firestoreError == null && error is CancellationException) throw error
+                if (firestoreError?.code == FirebaseFirestoreException.Code.FAILED_PRECONDITION) {
+                    if (!messagesCompositeIndexMissing) {
+                        messagesCompositeIndexMissing = true
+                        Log.w(
+                            TAG,
+                            "Composite index missing for paginated messages query; deploy firestore.indexes.json for server-side pagination. Falling back to client-sorted slice."
+                        )
+                    }
+                    emitAll(fallbackFlow)
+                } else {
                     if (auth.currentUser?.uid == userId) {
                         handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
                     }
                     throw error
                 }
-        )
+            }
+
+        emitAll(indexedFlow)
     }
 
-    suspend fun updateDisappearingTimer(
+    override suspend fun loadOlderMessages(
+        chatId: String,
+        userId: String,
+        beforeTimestampMillis: Long,
+        limitCount: Int
+    ): Result<List<ChatMessage>> = runCatching {
+        val safeLimit = limitCount.coerceIn(1, 100)
+        val cutoff = Timestamp(Date(beforeTimestampMillis.coerceAtLeast(1L)))
+        val collectionRef = db.collection("chats").document(chatId).collection("messages")
+
+        if (!messagesCompositeIndexMissing) {
+            try {
+                return@runCatching collectionRef
+                    .whereArrayContains("memberUids", userId)
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .startAfter(cutoff)
+                    .limit(safeLimit.toLong())
+                    .get()
+                    .await()
+                    .toObjects(
+                        ChatMessage::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    .sortedBy { it.createdAt ?: Timestamp(0, 0) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val fsErr = unwrapFirestore(e)
+                if (fsErr?.code == FirebaseFirestoreException.Code.FAILED_PRECONDITION) {
+                    messagesCompositeIndexMissing = true
+                    Log.w(
+                        TAG,
+                        "Composite index missing for loadOlderMessages; deploy firestore.indexes.json for server-side pagination."
+                    )
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        collectionRef
+            .whereArrayContains("memberUids", userId)
+            .get()
+            .await()
+            .toObjects(
+                ChatMessage::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            .filter { msg ->
+                val ts = msg.createdAt?.toDate()?.time ?: Long.MAX_VALUE
+                ts < beforeTimestampMillis
+            }
+            .sortedBy { it.createdAt ?: Timestamp(0, 0) }
+            .takeLast(safeLimit)
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.LIST, "chats/$chatId/messages")
+    }
+
+    override suspend fun updateDisappearingTimer(
         chatId: String,
         memberUids: List<String>,
         actorName: String,
@@ -923,7 +1041,7 @@ class ChatRepository(
         )
     }
 
-    suspend fun purgeExpiredMessages(chatId: String, expiredMessageIds: List<String>): Result<Unit> = runCatching {
+    override suspend fun purgeExpiredMessages(chatId: String, expiredMessageIds: List<String>): Result<Unit> = runCatching {
         requireUserId()
         val ids = expiredMessageIds.filter { it.isNotBlank() }.distinct()
         if (ids.isEmpty()) return@runCatching Unit
@@ -941,30 +1059,32 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.DELETE, "chats/$chatId/messages")
     }
 
-    suspend fun sendMessage(
+    override suspend fun sendMessage(
         chatId: String,
         memberUids: List<String>,
         senderName: String,
         type: MessageType,
-        text: String = "",
-        mediaData: String? = null,
-        mediaFileName: String? = null,
-        mediaMimeType: String? = null,
-        mediaSizeBytes: Long? = null,
-        durationMs: Long? = null,
-        waveform: List<Int>? = null,
-        replyTo: ChatMessage? = null,
-        forwardedFrom: String? = null,
-        messageIdOverride: String? = null,
-        isEncrypted: Boolean = false,
-        encryptionVersion: Int = 0,
-        encryptedPayload: String? = null,
-        encryptedMediaData: String? = null,
-        wrappedKeys: Map<String, Map<String, String>>? = null,
-        expiresAtEpochMs: Long = 0L,
-        systemEventType: String? = null,
-        screenshotActorId: String? = null,
-        chatPreviewOverride: String? = null
+        text: String,
+        mediaData: String?,
+        mediaUrl: String?,
+        mediaStoragePath: String?,
+        mediaFileName: String?,
+        mediaMimeType: String?,
+        mediaSizeBytes: Long?,
+        durationMs: Long?,
+        waveform: List<Int>?,
+        replyTo: ChatMessage?,
+        forwardedFrom: String?,
+        messageIdOverride: String?,
+        isEncrypted: Boolean,
+        encryptionVersion: Int,
+        encryptedPayload: String?,
+        encryptedMediaData: String?,
+        wrappedKeys: Map<String, Map<String, String>>?,
+        expiresAtEpochMs: Long,
+        systemEventType: String?,
+        screenshotActorId: String?,
+        chatPreviewOverride: String?
     ): Result<String> = runCatching {
         val uid = requireUserId()
         val messageId = messageIdOverride?.takeIf { it.isNotBlank() }
@@ -987,6 +1107,12 @@ class ChatRepository(
         )
         mediaData?.takeIf { it.isNotBlank() && it.length <= 450000 }?.let {
             payload["mediaData"] = it
+        }
+        mediaUrl?.takeIf { it.isNotBlank() && it.length <= 2048 }?.let {
+            payload["mediaUrl"] = it
+        }
+        mediaStoragePath?.takeIf { it.isNotBlank() && it.length <= 300 }?.let {
+            payload["mediaStoragePath"] = it
         }
         mediaFileName?.takeIf { it.isNotBlank() }?.let {
             payload["mediaFileName"] = it.take(200)
@@ -1061,7 +1187,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.CREATE, "chats/$chatId/messages")
     }
 
-    suspend fun markMessagesDelivered(chatId: String, messageIds: List<String>): Result<Unit> = runCatching {
+    override suspend fun markMessagesDelivered(chatId: String, messageIds: List<String>): Result<Unit> = runCatching {
         val uid = requireUserId()
         val uniqueIds = messageIds.filter { it.isNotBlank() }.distinct()
         if (uniqueIds.isEmpty()) return@runCatching Unit
@@ -1121,10 +1247,10 @@ class ChatRepository(
     suspend fun markMessageRead(chatId: String, messageId: String): Result<Unit> =
         markMessagesRead(chatId, listOf(messageId))
 
-    suspend fun markMessagesRead(
+    override suspend fun markMessagesRead(
         chatId: String,
         messageIds: List<String>,
-        alsoRecordDeliveredTimestampIds: Set<String> = emptySet()
+        alsoRecordDeliveredTimestampIds: Set<String>
     ): Result<Unit> = runCatching {
         val uid = requireUserId()
         val uniqueIds = messageIds.filter { it.isNotBlank() }.distinct()
@@ -1153,7 +1279,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages")
     }
 
-    suspend fun toggleReaction(
+    override suspend fun toggleReaction(
         chatId: String,
         message: ChatMessage,
         emoji: String
@@ -1179,7 +1305,7 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/${message.id}")
     }
 
-    suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> = runCatching {
+    override suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> = runCatching {
         requireUserId()
         db.collection("chats").document(chatId)
             .collection("messages").document(messageId)
@@ -1188,6 +1314,8 @@ class ChatRepository(
                     "text" to "This message was deleted",
                     "deleted" to true,
                     "mediaData" to "",
+                    "mediaUrl" to "",
+                    "mediaStoragePath" to "",
                     "encryptedPayload" to "",
                     "encryptedMediaData" to "",
                     "wrappedKeys" to emptyMap<String, Any>(),
@@ -1224,7 +1352,11 @@ class ChatRepository(
     private fun buildPreviewText(type: MessageType, text: String, fileName: String): String {
         return when (type) {
             MessageType.TEXT -> text.ifBlank { "Message" }
-            MessageType.IMAGE -> if (text.isNotBlank()) "Photo: $text" else "Photo"
+            MessageType.IMAGE -> when {
+                fileName.startsWith("sticker_") -> if (text.isNotBlank()) "Sticker: $text" else "Sticker"
+                text.isNotBlank() -> "Photo: $text"
+                else -> "Photo"
+            }
             MessageType.AI_IMAGE -> if (text.isNotBlank()) "AI Image: $text" else "AI Image"
             MessageType.VIDEO -> if (text.isNotBlank()) "Video: $text" else "Video"
             MessageType.VOICE -> "Voice note"
@@ -1238,4 +1370,10 @@ class ChatRepository(
         generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
+
+    companion object {
+        private const val TAG = "ChatRepository"
+        @Volatile
+        private var messagesCompositeIndexMissing = false
+    }
 }

@@ -276,10 +276,15 @@
         "description": { "type": "string" },
         "status": {
           "type": "string",
-          "enum": ["pending", "under_review", "resolved", "dismissed"]
+          "enum": ["pending", "under_review", "resolved", "dismissed", "rejected"]
         },
         "reviewNotes": { "type": "string" },
         "reviewedBy": { "type": "string" },
+        "assignedToUid": { "type": "string" },
+        "assignedToName": { "type": "string" },
+        "internalNotes": { "type": "string" },
+        "actionTaken": { "type": "string" },
+        "actionHistory": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -287,13 +292,106 @@
     },
     "AdminRole": {
       "title": "AdminRole",
-      "description": "Server-provisioned moderation admin marker document.",
+      "description": "Server-provisioned or Super Admin managed moderation and admin RBAC record.",
       "type": "object",
       "properties": {
-        "role": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "uid": { "type": "string" },
+        "username": { "type": "string" },
+        "displayName": { "type": "string" },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "moderator", "support_agent"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["role"]
+    },
+    "UserModeration": {
+      "title": "UserModeration",
+      "description": "Account moderation status (active, suspended, flagged) managed by authorized admins.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "suspended", "flagged"] },
+        "reason": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "status", "updatedByUid", "createdAt"]
+    },
+    "AdminAppSettings": {
+      "title": "AdminAppSettings",
+      "description": "PulseChat global application settings, branding, registration toggle, maintenance mode, and policy texts.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string" },
+        "tagline": { "type": "string" },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "registrationEnabled": { "type": "boolean" },
+        "maxGroupSize": { "type": "integer" },
+        "defaultDisappearingSeconds": { "type": "integer" },
+        "communityGuidelines": { "type": "string" },
+        "privacyPolicy": { "type": "string" },
+        "termsOfService": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appName", "maintenanceMode", "registrationEnabled", "updatedAt"]
+    },
+    "AdminAnnouncement": {
+      "title": "AdminAnnouncement",
+      "description": "Admin push notification broadcast and schedule record with delivery stats.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "targetAudience": { "type": "string", "enum": ["all", "online", "group", "selected"] },
+        "targetGroupId": { "type": "string" },
+        "targetUserIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "scheduled", "sent", "failed"] },
+        "scheduledAtEpochMs": { "type": "integer" },
+        "sentCount": { "type": "integer" },
+        "failedCount": { "type": "integer" },
+        "recipientCount": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "targetAudience", "status", "createdByUid", "createdAt"]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Immutable admin audit log recording admin UID, action, timestamp, and affected record ID.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "adminName": { "type": "string" },
+        "adminRole": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "adminName", "adminRole", "action", "targetType", "targetId", "createdAt"]
+    },
+    "SecurityEvent": {
+      "title": "SecurityEvent",
+      "description": "Immutable platform security and moderation event feed for admin monitoring.",
+      "type": "object",
+      "properties": {
+        "eventType": { "type": "string" },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "actorUid": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "description": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventType", "severity", "description", "createdAt"]
     },
     "ChatRoom": {
       "title": "ChatRoom",
@@ -522,6 +620,62 @@
         "updatedAtEpochMs": { "type": "integer" }
       },
       "required": ["count", "windowStartEpochMs", "lockedUntilEpochMs"]
+    },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "Ephemeral 24-hour text or photo status update visible to authenticated users, tracking viewers for Recent vs Viewed partitioning.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userAvatarData": { "type": "string" },
+        "userPhotoUrl": { "type": "string" },
+        "type": { "type": "string", "enum": ["text", "image"] },
+        "text": { "type": "string" },
+        "backgroundColorHex": { "type": "string" },
+        "mediaData": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "viewedByUids": { "type": "array" },
+        "expiresAtEpochMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userName", "type", "text", "viewedByUids", "expiresAtEpochMs", "createdAt"]
+    },
+    "AdminWhitelistEntry": {
+      "title": "AdminWhitelistEntry",
+      "description": "Super-admin-managed RBAC whitelist entry synced to Firebase Auth custom claims ('admin', 'adminRole') by Cloud Functions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "moderator", "support_agent"] },
+        "active": { "type": "boolean" },
+        "displayName": { "type": "string" },
+        "notes": { "type": "string" },
+        "addedByUid": { "type": "string" },
+        "lastSyncedUid": { "type": "string" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "active", "createdAt"]
+    },
+    "AdminLogEntry": {
+      "title": "AdminLogEntry",
+      "description": "Immutable admin audit log entry recorded whenever an admin performs an action such as user suspension or report resolution.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "actionType": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "targetDocumentId": { "type": "string" },
+        "targetCollection": { "type": "string" },
+        "adminName": { "type": "string" },
+        "adminRole": { "type": "string", "enum": ["super_admin", "admin", "moderator", "support_agent"] },
+        "details": { "type": "string" }
+      },
+      "required": ["adminUid", "actionType", "timestamp", "targetDocumentId"]
     }
   },
   "firestore": {
@@ -557,6 +711,10 @@
       "schema": { "$ref": "#/entities/AdminRole" },
       "description": "Provisioned moderation administrators for safety report review."
     },
+    "/admin_whitelist/{entryId}": {
+      "schema": { "$ref": "#/entities/AdminWhitelistEntry" },
+      "description": "Super-admin-only RBAC whitelist synchronized to Firebase Auth custom claims via Cloud Functions."
+    },
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/UserReport" },
       "description": "User, message, and problem safety reports with reporter read access and admin review moderation."
@@ -588,6 +746,34 @@
     "/auth_rate_limits/{bucketId}": {
       "schema": { "$ref": "#/entities/AuthRateLimitBucket" },
       "description": "Server-only rate-limit state. Client read/write is unconditionally denied."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "24-hour ephemeral user status updates with owner creation/deletion and authenticated viewer tracking."
+    },
+    "/user_moderation/{userId}": {
+      "schema": { "$ref": "#/entities/UserModeration" },
+      "description": "User account moderation state (active, suspended, flagged)."
+    },
+    "/admin_settings/{docId}": {
+      "schema": { "$ref": "#/entities/AdminAppSettings" },
+      "description": "Global PulseChat app settings, maintenance mode, and policy texts."
+    },
+    "/admin_notifications/{announcementId}": {
+      "schema": { "$ref": "#/entities/AdminAnnouncement" },
+      "description": "Admin push notification broadcasts and scheduled announcements."
+    },
+    "/admin_activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminActivityLog" },
+      "description": "Legacy immutable admin action audit log mirror."
+    },
+    "/admin_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminLogEntry" },
+      "description": "Canonical immutable admin action audit trail storing adminUid, actionType, timestamp, and targetDocumentId."
+    },
+    "/security_events/{eventId}": {
+      "schema": { "$ref": "#/entities/SecurityEvent" },
+      "description": "Immutable platform security and suspicious activity event log."
     }
   }
 }

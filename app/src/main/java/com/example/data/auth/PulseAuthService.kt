@@ -1,5 +1,8 @@
 package com.example.data.auth
 
+import android.content.Context
+import com.example.BuildConfig
+
 data class UsernameAvailabilityResult(
     val available: Boolean,
     val valid: Boolean,
@@ -40,4 +43,16 @@ interface PulseAuthService {
         password: String,
         recoveryEmail: String
     ): Result<SparkAuthResult>
+}
+
+object PulseAuthFactory {
+    fun create(context: Context): PulseAuthService {
+        val cleanUrl = MongoAuthRepository.normalizeBaseUrl(BuildConfig.AUTH_BACKEND_BASE_URL)
+        val appContext = context.applicationContext
+        return if (cleanUrl != null) {
+            MongoAuthRepository(appContext)
+        } else {
+            SparkAuthRepository(appContext)
+        }
+    }
 }

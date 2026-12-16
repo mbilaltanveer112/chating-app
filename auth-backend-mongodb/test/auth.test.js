@@ -250,3 +250,133 @@ test('register, duplicate rejection, login custom token, link username, change &
     ctx.server.close();
   }
 });
+
+test('unified /auth/login authenticates both promoted users and adminAccountsCol with custom claims', async () => {
+  const usersCol = createMemoryCollection(['username', 'uid', 'recoveryEmail']);
+  const resetsCol = createMemoryCollection(['username']);
+  const adminAccountsCol = createMemoryCollection(['username', 'uid']);
+  const claimedTokens = [];
+  const customClaimsByUid = new Map();
+
+  const usersMap = new Map();
+  const firebaseAuth = {
+    async createUser({ uid, displayName }) {
+      usersMap.set(uid, { uid, displayName, customClaims: {} });
+      return usersMap.get(uid);
+    },
+    async getUser(uid) {
+      if (!usersMap.has(uid)) throw new Error('Not found');
+      return usersMap.get(uid);
+    },
+    async setCustomUserClaims(uid, claims) {
+      customClaimsByUid.set(uid, claims);
+      const u = usersMap.get(uid) || { uid };
+      u.customClaims = claims;
+      usersMap.set(uid, u);
+    },
+    async createCustomToken(uid, claims) {
+      claimedTokens.push({ uid, claims });
+      return `token_${uid}`;
+    },
+    async verifyIdToken() {
+      throw new Error('unused');
+    }
+  };
+
+  const hashPassword = async (pw) => `hashed:${crypto.createHash('sha256').update(pw).digest('hex')}`;
+  const verifyPassword = async (hash, pw) => hash === (await hashPassword(pw));
+
+  await usersCol.insertOne({
+    uid: 'pc_promoted_user',
+    username: 'promoted_user',
+    displayName: 'Promoted User',
+    recoveryEmail: 'promo@example.com',
+    passwordHash: await hashPassword('Strong#Pass2026')
+  });
+  usersMap.set('pc_promoted_user', {
+    uid: 'pc_promoted_user',
+    displayName: 'Promoted User',
+    customClaims: { admin: true, adminRole: 'super_admin' }
+  });
+
+  await usersCol.insertOne({
+    uid: 'pc_regular_user',
+    username: 'regular_user',
+    displayName: 'Regular User',
+    recoveryEmail: 'regular@example.com',
+    passwordHash: await hashPassword('Strong#Pass2026')
+  });
+  usersMap.set('pc_regular_user', {
+    uid: 'pc_regular_user',
+    displayName: 'Regular User',
+    customClaims: {}
+  });
+
+  await adminAccountsCol.insertOne({
+    uid: 'adm_ops_1',
+    username: 'ops@admin',
+    displayName: 'Ops Moderator',
+    role: 'moderator',
+    status: 'active',
+    passwordHash: await hashPassword('ModPass#2026')
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/auth',
+    createAuthRouter({
+      usersCol,
+      resetsCol,
+      firebaseAuth,
+      sendResetEmail: async () => {},
+      hashPassword,
+      verifyPassword,
+      adminAccountsCol
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const regularRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'regular_user', password: 'Strong#Pass2026' })
+    });
+    assert.equal(regularRes.status, 200);
+    const regularJson = await regularRes.json();
+    assert.equal(regularJson.uid, 'pc_regular_user');
+    const regularToken = claimedTokens.find((t) => t.uid === 'pc_regular_user');
+    assert.equal(Boolean(regularToken.claims?.admin), false);
+    assert.equal(regularToken.claims?.adminRole, undefined);
+
+    const promotedRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'promoted_user', password: 'Strong#Pass2026' })
+    });
+    assert.equal(promotedRes.status, 200);
+    const lastClaim1 = claimedTokens.find((t) => t.uid === 'pc_promoted_user');
+    assert.equal(lastClaim1.claims.admin, true);
+    assert.equal(lastClaim1.claims.adminRole, 'super_admin');
+
+    const adminRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ops@admin', password: 'ModPass#2026' })
+    });
+    assert.equal(adminRes.status, 200);
+    const adminJson = await adminRes.json();
+    assert.equal(adminJson.uid, 'adm_ops_1');
+    assert.deepEqual(customClaimsByUid.get('adm_ops_1'), {
+      admin: true,
+      adminRole: 'moderator',
+      username: 'ops@admin'
+    });
+  } finally {
+    server.close();
+  }
+});
+

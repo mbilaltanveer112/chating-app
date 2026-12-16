@@ -20,6 +20,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URL
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -76,12 +77,42 @@ object MediaUtils {
         }
     }
 
-    suspend fun uriToBitmap(context: Context, uri: Uri, maxDimension: Int = 1024): Bitmap? =
+    fun compressBitmapToJpegBytes(
+        bitmap: Bitmap,
+        maxDimension: Int = 1440,
+        quality: Int = 84,
+        maxBytes: Int = 1_500_000
+    ): ByteArray {
+        val scaled = scaleBitmap(bitmap, maxDimension)
+        var currentQuality = quality
+        var bytes: ByteArray
+        do {
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, currentQuality, baos)
+            bytes = baos.toByteArray()
+            currentQuality -= 8
+        } while (bytes.size > maxBytes && currentQuality >= 35)
+        return bytes
+    }
+
+    suspend fun uriToBitmap(context: Context, uri: Uri, maxDimension: Int = 1440): Bitmap? =
         withContext(Dispatchers.IO) {
             try {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     val decoded = BitmapFactory.decodeStream(stream) ?: return@withContext null
                     scaleBitmap(decoded, maxDimension)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    suspend fun downloadUrlToBitmap(url: String): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (url.isBlank()) return@withContext null
+            try {
+                URL(url).openStream().use { stream ->
+                    BitmapFactory.decodeStream(stream)
                 }
             } catch (_: Exception) {
                 null

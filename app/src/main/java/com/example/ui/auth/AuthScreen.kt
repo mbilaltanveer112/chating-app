@@ -58,10 +58,13 @@ import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.data.auth.AuthSessionStore
 import com.example.data.auth.MongoAuthRepository
+import com.example.data.auth.PulseAuthFactory
 import com.example.data.auth.PulseAuthService
+import com.example.data.repository.AdminRepository
 import com.example.data.repository.ChatRepository
 import com.example.util.MediaUtils
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.auth.auth
@@ -102,14 +105,16 @@ fun AuthScreen(
     authService: PulseAuthService? = null,
     enableAutoGoogleSignIn: Boolean = true,
     onHoldAuthNavigation: (Boolean) -> Unit = {},
+    onAdminPortalAuthenticated: () -> Unit = {},
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val chatRepositoryLazy = remember(context) { lazy { ChatRepository(context) } }
+    val adminRepoLazy = remember(context) { lazy { AdminRepository(context) } }
     val sessionStore = remember(context) { AuthSessionStore(context) }
-    val sparkAuth = remember(authService, context) { authService ?: MongoAuthRepository(context) }
+    val sparkAuth = remember(authService, context) { authService ?: PulseAuthFactory.create(context) }
     val rateLimiter = remember { OtpRateLimiter() }
 
     var authStep by remember(initialProfileSetupUid) {
@@ -140,6 +145,7 @@ fun AuthScreen(
     var rememberMe by remember { mutableStateOf(true) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var showColdStartHint by remember { mutableStateOf(false) }
 
     // Sign Up state
     var signUpFullName by remember { mutableStateOf("") }
@@ -159,6 +165,8 @@ fun AuthScreen(
     var forgotCodeSent by remember { mutableStateOf(false) }
     var forgotInfoMessage by remember { mutableStateOf<String?>(null) }
 
+    var shouldOpenAdminAfterSuccess by remember { mutableStateOf(false) }
+
     // Phone auth state
     var selectedCountry by remember { mutableStateOf(SupportedCountries.defaultCountry) }
     var showCountryPicker by remember { mutableStateOf(false) }
@@ -166,6 +174,37 @@ fun AuthScreen(
     var otpCode by remember { mutableStateOf("") }
     var cooldownRemainingSec by remember { mutableIntStateOf(0) }
     var isOtpExpired by remember { mutableStateOf(false) }
+
+    suspend fun completeSignInRouting(
+        successTitle: String,
+        userSubtitle: String,
+        showVerifiedCard: Boolean = true
+    ) {
+        AuthSessionStore.markSessionActiveInProcess()
+        val adminRole = if (FirebaseApp.getApps(context).isNotEmpty()) {
+            adminRepoLazy.value.verifyAuthenticatedAdminRole(forceRefreshToken = true)
+        } else {
+            null
+        }
+        val isAuthorizedAdmin = adminRole != null
+        shouldOpenAdminAfterSuccess = isAuthorizedAdmin
+        if (showVerifiedCard) {
+            authStep = AuthStep.VerifiedSuccess(
+                title = successTitle,
+                subtitle = if (isAuthorizedAdmin) {
+                    "Verified ${adminRole.label}. Opening PulseChat Admin Dashboard..."
+                } else {
+                    userSubtitle
+                }
+            )
+        } else {
+            onHoldAuthNavigation(false)
+            if (isAuthorizedAdmin) {
+                onAdminPortalAuthenticated()
+            }
+            onAuthSuccess()
+        }
+    }
 
     LaunchedEffect(initialProfileSetupUid) {
         if (initialProfileSetupUid.isNullOrBlank()) {
@@ -187,10 +226,14 @@ fun AuthScreen(
                     context = context,
                     credentialManager = credentialManager,
                     onAuthSuccess = {
-                        AuthSessionStore.markSessionActiveInProcess()
-                        isCheckingAutoSignIn = false
-                        onHoldAuthNavigation(false)
-                        onAuthSuccess()
+                        scope.launch {
+                            isCheckingAutoSignIn = false
+                            completeSignInRouting(
+                                successTitle = "Welcome back!",
+                                userSubtitle = "",
+                                showVerifiedCard = false
+                            )
+                        }
                     },
                     onUnauthenticated = {
                         isCheckingAutoSignIn = false
@@ -233,9 +276,22 @@ fun AuthScreen(
                 usernameAvailability = UsernameAvailabilityState.Taken
                 usernameHint = status.reason.ifBlank { "This username is already taken." }
             }
-        }.onFailure {
+        }.onFailure { err ->
             usernameAvailability = UsernameAvailabilityState.Idle
-            usernameHint = ""
+            usernameHint = if (err.message?.contains("waking up", ignoreCase = true) == true) {
+                "Server is waking up — you can still submit."
+            } else {
+                "Could not verify availability right now."
+            }
+        }
+    }
+
+    LaunchedEffect(isUsernameAuthLoading) {
+        if (isUsernameAuthLoading) {
+            delay(4000L)
+            showColdStartHint = true
+        } else {
+            showColdStartHint = false
         }
     }
 
@@ -259,6 +315,9 @@ fun AuthScreen(
         if (authStep is AuthStep.VerifiedSuccess) {
             delay(950L)
             onHoldAuthNavigation(false)
+            if (shouldOpenAdminAfterSuccess) {
+                onAdminPortalAuthenticated()
+            }
             onAuthSuccess()
         }
     }
@@ -268,9 +327,9 @@ fun AuthScreen(
         val profileExists = chatRepositoryLazy.value.doesUserProfileExist(uid)
         if (profileExists) {
             chatRepositoryLazy.value.syncExistingPhoneUser(phoneNumber)
-            authStep = AuthStep.VerifiedSuccess(
-                title = "Welcome back!",
-                subtitle = "Phone number verified. Restoring your chats and contacts..."
+            completeSignInRouting(
+                successTitle = "Welcome back!",
+                userSubtitle = "Phone number verified. Restoring your chats and contacts..."
             )
         } else {
             authStep = AuthStep.ProfileSetup(uid = uid, e164Phone = phoneNumber)
@@ -280,34 +339,29 @@ fun AuthScreen(
     fun submitUsernameLogin() {
         errorMessage = null
         infoMessage = null
-        val normalized = AuthValidators.normalizeUsername(loginUsername)
-        if (normalized.isEmpty()) {
-            errorMessage = "Enter your username."
+        val formatCheck = AuthValidators.validateLoginIdentifier(loginUsername)
+        if (!formatCheck.valid) {
+            errorMessage = formatCheck.error
             return
         }
         if (loginPassword.isEmpty()) {
             errorMessage = "Enter your password."
             return
         }
-        val formatCheck = AuthValidators.validateUsername(normalized)
-        if (!formatCheck.valid) {
-            errorMessage = formatCheck.error
-            return
-        }
 
+        val normalized = formatCheck.normalizedValue
         isUsernameAuthLoading = true
         onHoldAuthNavigation(true)
         scope.launch {
             sparkAuth.loginWithUsername(normalized, loginPassword).fold(
                 onSuccess = { res ->
-                    AuthSessionStore.markSessionActiveInProcess()
                     sessionStore.saveLoginPreference(rememberMe, res.username)
                     loginPassword = ""
-                    isUsernameAuthLoading = false
-                    authStep = AuthStep.VerifiedSuccess(
-                        title = "Welcome back, ${res.displayName}!",
-                        subtitle = "Signed in as @${res.username}. Opening your encrypted chats..."
+                    completeSignInRouting(
+                        successTitle = "Welcome back, ${res.displayName}!",
+                        userSubtitle = "Signed in as @${res.username}. Opening your encrypted chats..."
                     )
+                    isUsernameAuthLoading = false
                 },
                 onFailure = { err ->
                     AuthSessionStore.clearInProcessSession()
@@ -361,15 +415,14 @@ fun AuthScreen(
                 recoveryEmail = emailCheck.normalizedValue
             ).fold(
                 onSuccess = { regRes ->
-                    AuthSessionStore.markSessionActiveInProcess()
                     sessionStore.saveLoginPreference(rememberMe, regRes.username)
                     signUpPassword = ""
                     signUpConfirmPassword = ""
-                    isUsernameAuthLoading = false
-                    authStep = AuthStep.VerifiedSuccess(
-                        title = "Account Created!",
-                        subtitle = "Welcome to PulseChat, ${regRes.displayName} (@${regRes.username})."
+                    completeSignInRouting(
+                        successTitle = "Account Created!",
+                        userSubtitle = "Welcome to PulseChat, ${regRes.displayName} (@${regRes.username})."
                     )
+                    isUsernameAuthLoading = false
                 },
                 onFailure = { err ->
                     AuthSessionStore.clearInProcessSession()
@@ -402,7 +455,7 @@ fun AuthScreen(
             ).fold(
                 onSuccess = { msg ->
                     isUsernameAuthLoading = false
-                    forgotCodeSent = true
+                    forgotCodeSent = sparkAuth !is com.example.data.auth.SparkAuthRepository
                     forgotInfoMessage = msg
                 },
                 onFailure = { err ->
@@ -666,7 +719,7 @@ fun AuthScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "End-to-End Encrypted Messaging",
+                            text = "Server-Managed Encrypted Messaging",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold
@@ -689,7 +742,11 @@ fun AuthScreen(
                                 rememberMe = rememberMe,
                                 isLoading = isUsernameAuthLoading,
                                 errorMessage = errorMessage,
-                                infoMessage = infoMessage,
+                                infoMessage = infoMessage ?: if (showColdStartHint) {
+                                    "Waking up the authentication server. First request can take up to a minute..."
+                                } else {
+                                    null
+                                },
                                 onUsernameChange = {
                                     loginUsername = it
                                     errorMessage = null
@@ -763,21 +820,28 @@ fun AuthScreen(
                                     onClick = {
                                         errorMessage = null
                                         isGoogleLoading = true
+                                        onHoldAuthNavigation(true)
                                         onGoogleSignInClicked(
                                             context = context,
                                             credentialManager = credentialManager,
                                             onAuthSuccess = {
-                                                AuthSessionStore.markSessionActiveInProcess()
-                                                isGoogleLoading = false
-                                                onHoldAuthNavigation(false)
-                                                onAuthSuccess()
+                                                scope.launch {
+                                                    isGoogleLoading = false
+                                                    completeSignInRouting(
+                                                        successTitle = "Welcome back!",
+                                                        userSubtitle = "",
+                                                        showVerifiedCard = false
+                                                    )
+                                                }
                                             },
                                             onAuthError = { msg ->
+                                                onHoldAuthNavigation(false)
                                                 isGoogleLoading = false
                                                 errorMessage = msg
                                             },
                                             scope = scope,
                                             onAuthCancelled = {
+                                                onHoldAuthNavigation(false)
                                                 isGoogleLoading = false
                                             }
                                         )
@@ -820,6 +884,11 @@ fun AuthScreen(
                             usernameHint = usernameHint,
                             isLoading = isUsernameAuthLoading,
                             errorMessage = errorMessage,
+                            infoMessage = if (showColdStartHint) {
+                                "Waking up the authentication server. First request can take up to a minute..."
+                            } else {
+                                null
+                            },
                             onFullNameChange = {
                                 signUpFullName = it
                                 errorMessage = null

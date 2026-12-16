@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.example.data.auth.PulseAuthService
 import com.example.data.auth.SparkAuthResult
 import com.example.data.auth.UsernameAvailabilityResult
@@ -178,7 +179,7 @@ class UsernameAuthUiTest {
         composeTestRule.onNodeWithText("Reset Password").assertIsDisplayed()
 
         // Verify Spark verified recovery email reset flow
-        composeTestRule.onNodeWithTag("forgot_username_input").performScrollTo().performTextInput("new_user_1")
+        composeTestRule.onNodeWithTag("forgot_username_input").performScrollTo().performTextReplacement("new_user_1")
         composeTestRule.onNodeWithTag("forgot_email_input").performScrollTo().performTextInput("user@example.com")
         composeTestRule.onNodeWithTag("forgot_send_reset_email_button").performScrollTo().performClick()
 
@@ -230,5 +231,31 @@ class UsernameAuthUiTest {
 
         composeTestRule.onNodeWithTag("open_link_username_dialog").performClick()
         assertTrue(clickedLink)
+    }
+
+    @Test
+    fun loginScreen_adminStyleUsernameWithoutClaims_routesToChatHomeNotAdmin() {
+        var adminOpened = false
+        composeTestRule.setContent {
+            PulseAuthTheme(darkTheme = true) {
+                AuthScreen(
+                    authService = fakeAuth,
+                    enableAutoGoogleSignIn = false,
+                    onAuthSuccess = { loginSucceeded = true },
+                    onAdminPortalAuthenticated = { adminOpened = true }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("login_username_input").performScrollTo().performTextInput("RizwaBilal@12")
+        composeTestRule.onNodeWithTag("login_password_input").performScrollTo().performTextInput("Strong#Pass2026")
+        composeTestRule.onNodeWithTag("login_submit_button").performScrollTo().performClick()
+
+        composeTestRule.waitUntil(timeoutMillis = 5000) {
+            loginSucceeded
+        }
+        assertEquals("rizwabilal@12", fakeAuth.lastLoginUsername)
+        assertTrue(loginSucceeded)
+        org.junit.Assert.assertFalse(adminOpened)
     }
 }

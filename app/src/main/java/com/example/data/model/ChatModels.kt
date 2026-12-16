@@ -138,9 +138,11 @@ data class ChatRoom(
     fun activeTypingUids(
         currentUid: String,
         nowMillis: Long = System.currentTimeMillis(),
-        maxAgeMs: Long = TYPING_TTL_MS
+        maxAgeMs: Long = TYPING_TTL_MS,
+        excludedUids: Set<String> = emptySet()
     ): List<String> = typingUids.filter { uid ->
         if (uid == currentUid) return@filter false
+        if (excludedUids.contains(uid)) return@filter false
         if (memberUids.isNotEmpty() && !memberUids.contains(uid)) return@filter false
         val ts = typingTimestamps[uid] ?: return@filter true
         (nowMillis - ts.toDate().time) <= maxAgeMs
@@ -150,8 +152,9 @@ data class ChatRoom(
         currentUid: String,
         usersMap: Map<String, PublicProfile> = emptyMap(),
         nowMillis: Long = System.currentTimeMillis(),
-        maxAgeMs: Long = TYPING_TTL_MS
-    ): List<String> = activeTypingUids(currentUid, nowMillis, maxAgeMs).map { uid ->
+        maxAgeMs: Long = TYPING_TTL_MS,
+        excludedUids: Set<String> = emptySet()
+    ): List<String> = activeTypingUids(currentUid, nowMillis, maxAgeMs, excludedUids).map { uid ->
         usersMap[uid]?.displayName?.takeIf { it.isNotBlank() }
             ?: memberNames[uid]?.takeIf { it.isNotBlank() }
             ?: "Someone"
@@ -161,9 +164,10 @@ data class ChatRoom(
         currentUid: String,
         usersMap: Map<String, PublicProfile> = emptyMap(),
         nowMillis: Long = System.currentTimeMillis(),
-        maxAgeMs: Long = TYPING_TTL_MS
+        maxAgeMs: Long = TYPING_TTL_MS,
+        excludedUids: Set<String> = emptySet()
     ): String {
-        val names = activeTypingNames(currentUid, usersMap, nowMillis, maxAgeMs)
+        val names = activeTypingNames(currentUid, usersMap, nowMillis, maxAgeMs, excludedUids)
         return when (names.size) {
             0 -> ""
             1 -> "${names[0]} is typing"
@@ -198,6 +202,8 @@ data class ChatMessage(
     val type: String = "text",
     val text: String = "",
     val mediaData: String = "",
+    val mediaUrl: String = "",
+    val mediaStoragePath: String = "",
     val mediaFileName: String = "",
     val mediaMimeType: String = "",
     val mediaSizeBytes: Long = 0L,
@@ -220,6 +226,12 @@ data class ChatMessage(
     val encryptedPayload: String = "",
     val encryptedMediaData: String = "",
     val wrappedKeys: Map<String, Map<String, String>> = emptyMap(),
+    val encryptionMode: String = "",
+    val serverKeyId: String = "",
+    val serverEncryptedPayload: String = "",
+    val serverEncryptedMedia: String = "",
+    val serverWrappedDek: String = "",
+    val migratedFromLegacy: Boolean = false,
     val expiresAtEpochMs: Long = 0L,
     val systemEventType: String = "",
     val screenshotActorId: String = "",
@@ -228,6 +240,26 @@ data class ChatMessage(
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     val messageType: MessageType get() = MessageType.fromWire(type)
+
+    @get:Exclude
+    val isServerManagedEncrypted: Boolean
+        get() = encryptionMode == "server_managed_v1" || serverWrappedDek.isNotBlank()
+
+    @get:Exclude
+    val isUnrecoverableLegacy: Boolean
+        get() = encryptionMode == "unrecoverable_legacy_e2ee"
+
+    /** True when this image message carries a PulseChat sticker payload. */
+    @get:Exclude
+    val isStickerMessage: Boolean
+        get() = messageType == MessageType.IMAGE && mediaFileName.startsWith(STICKER_FILE_PREFIX)
+
+    /** Extracts the normalized sticker identifier from mediaFileName (e.g. "romantic_kiss"). */
+    @get:Exclude
+    val stickerKey: String
+        get() = if (!isStickerMessage) "" else mediaFileName
+            .removePrefix(STICKER_FILE_PREFIX)
+            .substringBeforeLast('.')
 
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         expiresAtEpochMs > 0L && nowMillis >= expiresAtEpochMs
