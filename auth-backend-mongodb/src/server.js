@@ -49,6 +49,14 @@ async function start() {
     message: { error: 'Too many admin requests. Please try again later.' }
   });
 
+  const bootstrapLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many bootstrap activation attempts. Please wait 15 minutes.' }
+  });
+
   const notificationsLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 120,
@@ -97,6 +105,8 @@ async function start() {
     })
   );
 
+  app.use('/admin/bootstrap/activate', bootstrapLimiter);
+
   app.use(
     '/admin',
     adminLimiter,
@@ -104,6 +114,7 @@ async function start() {
       adminAccountsCol: db.collection('admin_accounts'),
       fcmTokensCol: db.collection('fcm_tokens'),
       userConsentsCol: db.collection('user_consents'),
+      bootstrapStateCol: db.collection('admin_bootstrap_state'),
       firebaseAuth: admin.auth(),
       firebaseMessaging: admin.messaging(),
       firestoreDb

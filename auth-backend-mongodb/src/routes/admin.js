@@ -74,6 +74,7 @@ export function createAdminRouter({
   adminAccountsCol,
   fcmTokensCol,
   userConsentsCol = null,
+  bootstrapStateCol = null,
   firebaseAuth,
   firebaseMessaging = null,
   firestoreDb = null,
@@ -85,6 +86,12 @@ export function createAdminRouter({
     username: process.env.ADMIN_BOOTSTRAP_USERNAME || '',
     password: process.env.ADMIN_BOOTSTRAP_PASSWORD || '',
     displayName: process.env.ADMIN_BOOTSTRAP_DISPLAY_NAME || 'PulseChat Super Admin'
+  }),
+  getActivationConfig = () => ({
+    enabled: String(process.env.SUPER_ADMIN_BOOTSTRAP_ENABLED || '').trim().toLowerCase() === 'true',
+    uid: String(process.env.SUPER_ADMIN_BOOTSTRAP_UID || '').trim(),
+    secret: String(process.env.SUPER_ADMIN_BOOTSTRAP_SECRET || ''),
+    requireHttps: process.env.NODE_ENV === 'production'
   }),
   serverTimestamp = () => FieldValue.serverTimestamp(),
   timestampFromDate = (d) => Timestamp.fromDate(d)
@@ -308,9 +315,27 @@ export function createAdminRouter({
   });
 
   // POST /admin/bootstrap-super-admin
-  // Available ONLY on first run when no super_admin exists and ADMIN_BOOTSTRAP_PASSWORD is unset.
+  // Available ONLY on first run when no super_admin exists and neither env bootstrap mode is configured.
   router.post('/bootstrap-super-admin', async (req, res) => {
     try {
+      const activationCfg = getActivationConfig();
+      if (activationCfg.enabled) {
+        return res.status(409).json({
+          error: 'First-run setup is disabled while secure UID-bound bootstrap activation is enabled.'
+        });
+      }
+      if (bootstrapStateCol) {
+        const existingState = await bootstrapStateCol.findOne(
+          { key: 'initial_super_admin' },
+          { projection: { status: 1 } }
+        );
+        if (existingState && (existingState.status === 'completed' || existingState.status === 'in_progress')) {
+          return res.status(409).json({
+            error: 'A Super Admin activation is already completed or in progress.'
+          });
+        }
+      }
+
       const env = getBootstrapEnv();
       if (env.username?.trim() && env.password) {
         return res.status(409).json({
@@ -400,6 +425,451 @@ export function createAdminRouter({
         return res.status(409).json({ error: 'Super Admin username already exists.' });
       }
       return res.status(500).json({ error: 'Unable to initialize Super Admin.' });
+    }
+  });
+
+  // POST /admin/bootstrap/activate
+  // Env-gated, one-time, UID-bound, revocation-checked Super Admin activation for an existing Firebase Auth user.
+  const BOOTSTRAP_STATE_KEY = 'initial_super_admin';
+  const BOOTSTRAP_LEASE_MS = 60 * 1000;
+  const MIN_BOOTSTRAP_SECRET_LENGTH = 24;
+
+  function isLocalHostRequest(req) {
+    const host = String(req.hostname || '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  }
+
+  function isFirestoreAdminDocActive(data) {
+    if (!data) return false;
+    return data.active !== false && String(data.status || '').toLowerCase() !== 'suspended';
+  }
+
+  router.post('/bootstrap/activate', async (req, res) => {
+    const cfg = getActivationConfig();
+    if (!cfg.enabled) {
+      return res.status(404).json({ error: 'Super Admin bootstrap activation endpoint is disabled.' });
+    }
+    if (!SAFE_ID_REGEX.test(cfg.uid || '') || !cfg.secret || cfg.secret.length < MIN_BOOTSTRAP_SECRET_LENGTH) {
+      return res.status(503).json({
+        error: 'Bootstrap activation is enabled but missing valid SUPER_ADMIN_BOOTSTRAP_UID or SUPER_ADMIN_BOOTSTRAP_SECRET (min 24 chars).'
+      });
+    }
+    if (cfg.requireHttps && !req.secure && !isLocalHostRequest(req)) {
+      return res.status(403).json({ error: 'HTTPS is required for Super Admin bootstrap activation.' });
+    }
+    if (!bootstrapStateCol) {
+      return res.status(503).json({ error: 'Bootstrap state storage is not configured.' });
+    }
+    if (!firestoreDb) {
+      return res.status(503).json({ error: 'Firestore Admin SDK is not configured.' });
+    }
+
+    // Never allow bootstrap secrets in URL/query parameters.
+    const forbiddenQueryKeys = ['secret', 'bootstrapSecret', 'bootstrap_secret', 'token', 'password'];
+    if (forbiddenQueryKeys.some((k) => req.query && Object.prototype.hasOwnProperty.call(req.query, k))) {
+      return res.status(400).json({
+        error: 'Secrets and credentials must not be passed in URL query parameters.'
+      });
+    }
+
+    // 1. Verify bootstrap secret from secure request header (constant-time SHA-256 comparison).
+    const providedSecret = String(req.get('x-bootstrap-secret') || '');
+    if (!providedSecret) {
+      return res.status(401).json({ error: 'Missing X-Bootstrap-Secret header.' });
+    }
+    if (!timingSafePasswordMatch(cfg.secret, providedSecret)) {
+      await writeSecurityEvent({
+        eventType: 'SUPER_ADMIN_BOOTSTRAP_DENIED',
+        severity: 'critical',
+        description: 'Rejected bootstrap activation attempt with invalid bootstrap secret header.'
+      });
+      return res.status(403).json({ error: 'Invalid bootstrap secret.' });
+    }
+
+    // 2. Verify Firebase ID token with revocation checking enabled.
+    const authHeader = String(req.headers.authorization || '');
+    if (!authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Missing Authorization Bearer Firebase ID token.' });
+    }
+    const idToken = authHeader.slice('Bearer '.length).trim();
+    if (!idToken) {
+      return res.status(401).json({ error: 'Invalid Authorization Bearer Firebase ID token.' });
+    }
+
+    let decoded;
+    try {
+      decoded = await firebaseAuth.verifyIdToken(idToken, true);
+    } catch {
+      return res.status(401).json({ error: 'Invalid, expired, or revoked Firebase ID token.' });
+    }
+
+    // 3. Enforce exact UID match from verified token (never trust body uid/role/admin).
+    const targetUid = String(decoded.uid || '');
+    if (targetUid !== cfg.uid) {
+      await writeSecurityEvent({
+        eventType: 'SUPER_ADMIN_BOOTSTRAP_DENIED',
+        severity: 'critical',
+        actorUid: targetUid,
+        targetUid: cfg.uid,
+        description: `Rejected bootstrap activation attempt from unauthorized UID ${targetUid}`
+      });
+      return res.status(403).json({ error: 'Authenticated UID is not authorized for Super Admin activation.' });
+    }
+
+    // 4. Validate requested admin credentials (username, displayName, password) using existing validators.
+    const userCheck = validateAdminUsername(req.body?.username);
+    if (!userCheck.valid) return res.status(400).json({ error: userCheck.error });
+
+    const pwCheck = validatePasswordStrength(req.body?.password);
+    if (!pwCheck.valid) return res.status(400).json({ error: pwCheck.error });
+
+    // 5. Verify target Firebase Auth user exists and is enabled (never creates a synthetic UID).
+    let fbUser;
+    try {
+      fbUser = await firebaseAuth.getUser(targetUid);
+    } catch {
+      return res.status(404).json({ error: 'Target Firebase Authentication user was not found.' });
+    }
+    if (fbUser.disabled) {
+      return res.status(403).json({ error: 'Target Firebase Authentication account is disabled.' });
+    }
+
+    const nameCheck = validateDisplayName(
+      req.body?.displayName || fbUser.displayName || 'PulseChat Super Admin'
+    );
+    if (!nameCheck.valid) return res.status(400).json({ error: nameCheck.error });
+
+    const normalizedUsername = userCheck.normalized;
+    const cleanDisplayName = nameCheck.normalized;
+
+    // 6. Acquire atomic MongoDB bootstrap lock/state record (prevents repeats, races, and cross-UID takeover).
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + BOOTSTRAP_LEASE_MS);
+
+    let lockAcquired = false;
+    let stateDoc = await bootstrapStateCol.findOne({ key: BOOTSTRAP_STATE_KEY });
+    if (!stateDoc) {
+      try {
+        await bootstrapStateCol.insertOne({
+          key: BOOTSTRAP_STATE_KEY,
+          status: 'in_progress',
+          targetUid,
+          attempts: 1,
+          leaseExpiresAt,
+          completedAt: null,
+          lastErrorStage: '',
+          createdAt: now,
+          updatedAt: now
+        });
+        lockAcquired = true;
+      } catch (err) {
+        if (err?.code !== 11000) {
+          return res.status(500).json({ error: 'Unable to acquire bootstrap activation lock.' });
+        }
+        stateDoc = await bootstrapStateCol.findOne({ key: BOOTSTRAP_STATE_KEY });
+      }
+    }
+
+    if (!lockAcquired) {
+      if (!stateDoc) {
+        return res.status(409).json({ error: 'Bootstrap activation lock conflict. Please retry.' });
+      }
+      if (stateDoc.status === 'completed') {
+        return res.status(409).json({
+          error: 'Initial Super Admin activation has already been completed.'
+        });
+      }
+      if (stateDoc.targetUid && stateDoc.targetUid !== targetUid) {
+        return res.status(403).json({
+          error: 'Bootstrap activation state is locked to a different UID.'
+        });
+      }
+      const leaseTime = stateDoc.leaseExpiresAt ? new Date(stateDoc.leaseExpiresAt).getTime() : 0;
+      if (stateDoc.status === 'in_progress' && leaseTime > now.getTime()) {
+        return res.status(409).json({
+          error: 'Super Admin activation is already in progress. Wait for the current attempt to finish.'
+        });
+      }
+
+      const reclaimRes = await bootstrapStateCol.updateOne(
+        {
+          key: BOOTSTRAP_STATE_KEY,
+          targetUid,
+          $or: [
+            { status: 'failed' },
+            { status: 'in_progress', leaseExpiresAt: { $lte: now } }
+          ]
+        },
+        {
+          $set: {
+            status: 'in_progress',
+            leaseExpiresAt,
+            lastErrorStage: '',
+            updatedAt: now
+          },
+          $inc: { attempts: 1 }
+        }
+      );
+      if (!reclaimRes || reclaimRes.modifiedCount !== 1) {
+        return res.status(409).json({
+          error: 'Super Admin activation is already completed or in progress.'
+        });
+      }
+    }
+
+    let currentStage = 'conflict_check';
+    try {
+      // 7. Reject if any OTHER active Super Admin exists in MongoDB or Firestore, or if username is taken.
+      const [otherMongoSuper, handleOwner, fsSupersSnap] = await Promise.all([
+        adminAccountsCol.findOne(
+          { role: 'super_admin', status: { $ne: 'suspended' }, uid: { $ne: targetUid } },
+          { projection: { uid: 1 } }
+        ),
+        adminAccountsCol.findOne(
+          { username: normalizedUsername, uid: { $ne: targetUid } },
+          { projection: { uid: 1 } }
+        ),
+        firestoreDb.collection('admins').where('role', '==', 'super_admin').get()
+      ]);
+
+      if (otherMongoSuper) {
+        await bootstrapStateCol.updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          { $set: { status: 'failed', lastErrorStage: 'conflict_mongo_super_admin', leaseExpiresAt: now, updatedAt: new Date() } }
+        );
+        return res.status(409).json({
+          error: 'Another active Super Admin account already exists in MongoDB.'
+        });
+      }
+
+      const otherFsSupers = fsSupersSnap.docs.filter(
+        (doc) => doc.id !== targetUid && isFirestoreAdminDocActive(doc.data())
+      );
+      if (otherFsSupers.length > 0) {
+        await bootstrapStateCol.updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          { $set: { status: 'failed', lastErrorStage: 'conflict_firestore_super_admin', leaseExpiresAt: now, updatedAt: new Date() } }
+        );
+        return res.status(409).json({
+          error: 'Another active Super Admin account already exists in Firestore.'
+        });
+      }
+
+      if (handleOwner) {
+        await bootstrapStateCol.updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          { $set: { status: 'failed', lastErrorStage: 'conflict_duplicate_username', leaseExpiresAt: now, updatedAt: new Date() } }
+        );
+        return res.status(409).json({
+          error: 'That admin username is already registered to another account.'
+        });
+      }
+
+      // 8. Stage 1 — Set Firebase custom claims while preserving unrelated existing claims.
+      currentStage = 'firebase_claims';
+      const existingClaims = fbUser.customClaims && typeof fbUser.customClaims === 'object'
+        ? { ...fbUser.customClaims }
+        : {};
+      const nextClaims = {
+        ...existingClaims,
+        admin: true,
+        adminRole: 'super_admin'
+      };
+      if (!nextClaims.username) {
+        nextClaims.username = normalizedUsername;
+      }
+      if (Buffer.byteLength(JSON.stringify(nextClaims), 'utf8') > 1000) {
+        await bootstrapStateCol.updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          { $set: { status: 'failed', lastErrorStage: 'firebase_claims_size', leaseExpiresAt: now, updatedAt: new Date() } }
+        );
+        return res.status(400).json({ error: 'Merged Firebase custom claims exceed 1000-byte limit.' });
+      }
+      await firebaseAuth.setCustomUserClaims(targetUid, nextClaims);
+
+      // 9. Stage 2 — Create or update Firestore admins/{uid} in the named database.
+      currentStage = 'firestore_admin';
+      const adminRef = firestoreDb.collection('admins').doc(targetUid);
+      const existingAdminSnap = await adminRef.get();
+      const fsPayload = {
+        uid: targetUid,
+        username: normalizedUsername,
+        displayName: cleanDisplayName,
+        role: 'super_admin',
+        active: true,
+        status: 'active',
+        updatedAt: serverTimestamp()
+      };
+      if (existingAdminSnap.exists) {
+        await adminRef.update(fsPayload);
+      } else {
+        await adminRef.set({ ...fsPayload, createdAt: serverTimestamp() });
+      }
+
+      // 10. Stage 3 — Create or update MongoDB admin_accounts with the exact same Firebase UID + Argon2id hash.
+      currentStage = 'mongo_admin';
+      const passwordHash = await hashPassword(req.body.password);
+      const mongoNow = new Date();
+      try {
+        await adminAccountsCol.updateOne(
+          { uid: targetUid },
+          {
+            $setOnInsert: {
+              uid: targetUid,
+              createdAt: mongoNow
+            },
+            $set: {
+              username: normalizedUsername,
+              displayName: cleanDisplayName,
+              email: fbUser.email ? String(fbUser.email).toLowerCase() : '',
+              role: 'super_admin',
+              status: 'active',
+              passwordHash,
+              failedAttempts: 0,
+              lockedUntil: null,
+              updatedAt: mongoNow
+            }
+          },
+          { upsert: true }
+        );
+      } catch (err) {
+        if (err?.code === 11000) {
+          await bootstrapStateCol.updateOne(
+            { key: BOOTSTRAP_STATE_KEY, targetUid },
+            { $set: { status: 'failed', lastErrorStage: 'mongo_duplicate_key', leaseExpiresAt: now, updatedAt: new Date() } }
+          );
+          return res.status(409).json({
+            error: 'Duplicate username or UID constraint violated in admin_accounts.'
+          });
+        }
+        throw err;
+      }
+
+      // 11. Stage 4 — Verify Firebase claims, Firestore record, and MongoDB record before completing.
+      currentStage = 'verification';
+      const [verifiedFbUser, verifiedFsSnap, verifiedMongoDoc] = await Promise.all([
+        firebaseAuth.getUser(targetUid),
+        adminRef.get(),
+        adminAccountsCol.findOne({ uid: targetUid }, { projection: { passwordHash: 0 } })
+      ]);
+
+      const verifiedClaims = verifiedFbUser?.customClaims || {};
+      const verifiedFsData = verifiedFsSnap?.exists ? verifiedFsSnap.data() || {} : null;
+
+      const claimsOk =
+        !verifiedFbUser?.disabled &&
+        verifiedClaims.admin === true &&
+        verifiedClaims.adminRole === 'super_admin';
+      const firestoreOk = Boolean(
+        verifiedFsData &&
+          verifiedFsData.uid === targetUid &&
+          verifiedFsData.role === 'super_admin' &&
+          verifiedFsData.active === true &&
+          verifiedFsData.status === 'active'
+      );
+      const mongoOk = Boolean(
+        verifiedMongoDoc &&
+          verifiedMongoDoc.uid === targetUid &&
+          verifiedMongoDoc.username === normalizedUsername &&
+          verifiedMongoDoc.role === 'super_admin' &&
+          verifiedMongoDoc.status === 'active'
+      );
+
+      if (!claimsOk || !firestoreOk || !mongoOk) {
+        await bootstrapStateCol.updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          {
+            $set: {
+              status: 'failed',
+              lastErrorStage: 'verification',
+              leaseExpiresAt: new Date(),
+              updatedAt: new Date()
+            }
+          }
+        );
+        return res.status(500).json({
+          error: 'Super Admin post-activation verification failed. Same UID may safely retry.',
+          verification: { claimsOk, firestoreOk, mongoOk }
+        });
+      }
+
+      // 12. Revoke refresh tokens so the account receives fresh claims on next login.
+      currentStage = 'revoke_tokens';
+      if (typeof firebaseAuth.revokeRefreshTokens === 'function') {
+        await firebaseAuth.revokeRefreshTokens(targetUid);
+      }
+
+      // 13. Permanently mark one-time bootstrap as completed.
+      currentStage = 'finalize_state';
+      const completedAt = new Date();
+      await bootstrapStateCol.updateOne(
+        { key: BOOTSTRAP_STATE_KEY, targetUid },
+        {
+          $set: {
+            status: 'completed',
+            completedAt,
+            leaseExpiresAt: null,
+            lastErrorStage: '',
+            updatedAt: completedAt
+          }
+        }
+      );
+
+      await Promise.all([
+        writeActivityLog({
+          adminUid: targetUid,
+          adminName: cleanDisplayName,
+          adminRole: 'super_admin',
+          action: 'ADMIN_BOOTSTRAP',
+          targetType: 'admin_role',
+          targetId: targetUid,
+          details: `One-time secure activation completed for existing UID ${targetUid} (@${normalizedUsername})`
+        }),
+        writeSecurityEvent({
+          eventType: 'ADMIN_BOOTSTRAP',
+          severity: 'info',
+          actorUid: targetUid,
+          targetUid,
+          description: `One-time secure Super Admin activation verified for UID ${targetUid}`
+        })
+      ]);
+
+      return res.status(200).json({
+        ok: true,
+        uid: targetUid,
+        username: normalizedUsername,
+        displayName: cleanDisplayName,
+        role: 'super_admin',
+        status: 'active',
+        verification: {
+          firebaseClaimsVerified: true,
+          claimAdmin: verifiedClaims.admin,
+          claimAdminRole: verifiedClaims.adminRole,
+          firestoreAdminVerified: true,
+          mongoAdminVerified: true,
+          refreshTokensRevoked: typeof firebaseAuth.revokeRefreshTokens === 'function'
+        },
+        nextStep:
+          'Disable this endpoint immediately on Render by setting SUPER_ADMIN_BOOTSTRAP_ENABLED=false and deleting SUPER_ADMIN_BOOTSTRAP_SECRET.'
+      });
+    } catch {
+      await bootstrapStateCol
+        .updateOne(
+          { key: BOOTSTRAP_STATE_KEY, targetUid },
+          {
+            $set: {
+              status: 'failed',
+              lastErrorStage: currentStage,
+              leaseExpiresAt: new Date(),
+              updatedAt: new Date()
+            }
+          }
+        )
+        .catch(() => {});
+      return res.status(500).json({
+        error: `Super Admin activation failed during '${currentStage}'. The same authorized UID may safely retry.`,
+        failedStage: currentStage
+      });
     }
   });
 

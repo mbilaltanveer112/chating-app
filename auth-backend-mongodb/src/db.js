@@ -54,6 +54,9 @@ export async function connectMongo() {
   const userConsentsCol = database.collection('user_consents');
   await userConsentsCol.createIndex({ uid: 1 }, { unique: true, name: 'uniq_consent_uid' });
 
+  const bootstrapStateCol = database.collection('admin_bootstrap_state');
+  await bootstrapStateCol.createIndex({ key: 1 }, { unique: true, name: 'uniq_bootstrap_key' });
+
   return { client, db: database };
 }
 

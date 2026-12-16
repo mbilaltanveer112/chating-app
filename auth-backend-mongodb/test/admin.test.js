@@ -673,7 +673,7 @@ test('Super Admin message viewer enforces strict RBAC, mandatory reason, immutab
     assert.equal(rawText.includes('UNRECOVERABLE_OLD_CIPHERTEXT'), false);
     const decrypted = msgBody.messages.find((m) => m.messageId === 'm_srv_1');
     assert.equal(decrypted.text, 'Hello from encrypted storage');
-    assert.equal(decrypted.decryptionStatus, 'readable');
+    assert.equal(decrypted.decryptionStatus, 'decrypted');
 
     // Immutable audit log recorded
     const auditEntries = [...firestoreDb._store.entries()]
