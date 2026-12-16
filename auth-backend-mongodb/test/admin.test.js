@@ -177,7 +177,7 @@ test('admin validators accept special handle characters and reject invalid roles
   assert.equal(validateAdminRole('root_owner').valid, false);
 });
 
-test('first-run bootstrap creates super_admin once, enforces lockout, and enforces super_admin-only role mutations', async () => {
+test('legacy bootstrap-super-admin is permanently disabled (410) and super_admin-only RBAC works', async () => {
   const adminCol = createMemoryAdminCollection();
   const tokensCol = createMemoryAdminCollection([
     { uid: 'u1', deviceId: 'dev1', token: 'fcm_token_valid_example_1234567890' }
@@ -187,9 +187,10 @@ test('first-run bootstrap creates super_admin once, enforces lockout, and enforc
   firestoreDb._store.set('chats/grp_1', { type: 'group', title: 'Spam Room', memberUids: ['u1'] });
 
   const claimsMap = new Map();
+  let customTokenCalls = 0;
   const firebaseAuth = {
     async verifyIdToken(token) {
-      if (token === 'token_super') return { uid: adminCol._docs[0].uid, admin: true, adminRole: 'super_admin' };
+      if (token === 'token_super') return { uid: 'adm_seeded_super', admin: true, adminRole: 'super_admin' };
       if (token === 'token_mod') return { uid: 'mod_1', admin: true, adminRole: 'moderator' };
       throw new Error('Invalid token');
     },
@@ -203,6 +204,7 @@ test('first-run bootstrap creates super_admin once, enforces lockout, and enforc
       claimsMap.set(uid, claims);
     },
     async createCustomToken(uid, claims) {
+      customTokenCalls += 1;
       return `custom_${uid}_${claims.adminRole}`;
     },
     async listUsers() {
@@ -235,9 +237,7 @@ test('first-run bootstrap creates super_admin once, enforces lockout, and enforc
 
   const { baseUrl, close } = await startAdminServer(router);
   try {
-    const statusBefore = await fetch(`${baseUrl}/bootstrap-status`).then((r) => r.json());
-    assert.equal(statusBefore.canClaimFirstRun, true);
-
+    // Legacy endpoint must always return 410 and create nothing even with no super_admin present
     const claimRes = await fetch(`${baseUrl}/bootstrap-super-admin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -247,7 +247,20 @@ test('first-run bootstrap creates super_admin once, enforces lockout, and enforc
         password: 'StrongPassword#2026'
       })
     });
-    assert.equal(claimRes.status, 201);
+    assert.equal(claimRes.status, 410);
+    assert.equal(adminCol._docs.length, 0);
+    assert.equal(claimsMap.size, 0);
+    assert.equal(customTokenCalls, 0);
+
+    // Seed verified super_admin directly for downstream RBAC/overview/broadcast/group checks
+    await adminCol.insertOne({
+      uid: 'adm_seeded_super',
+      username: 'rizwabilal@12',
+      displayName: 'Owner',
+      role: 'super_admin',
+      status: 'active',
+      passwordHash: 'hash:StrongPassword#2026'
+    });
 
     const secondClaim = await fetch(`${baseUrl}/bootstrap-super-admin`, {
       method: 'POST',
@@ -258,7 +271,7 @@ test('first-run bootstrap creates super_admin once, enforces lockout, and enforc
         password: 'StrongPassword#2026'
       })
     });
-    assert.equal(secondClaim.status, 409);
+    assert.equal(secondClaim.status, 410);
 
     const modCreateRes = await fetch(`${baseUrl}/roles`, {
       method: 'POST',

@@ -379,13 +379,13 @@ test('bootstrap activate supports partial-failure recovery, blocks repeats & con
     });
     assert.equal(repeatRes.status, 409);
 
-    // Legacy /admin/bootstrap-super-admin also locked out
+    // Legacy /admin/bootstrap-super-admin permanently disabled (410 Gone)
     const legacyRes = await fetch(`${baseUrl}/bootstrap-super-admin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(VALID_BODY)
     });
-    assert.equal(legacyRes.status, 409);
+    assert.equal(legacyRes.status, 410);
 
     // Existing /admin/login works with the activated UID & credentials
     const loginRes = await fetch(`${baseUrl}/login`, {
@@ -419,5 +419,34 @@ test('bootstrap activate prevents concurrent requests from running simultaneousl
     assert.deepEqual(statuses, [200, 409]);
   } finally {
     await close();
+  }
+});
+
+test('legacy POST /admin/bootstrap-super-admin is always 410 Gone across all env and DB states', async () => {
+  for (const enabled of [false, true]) {
+    const h = createHarness({ enabled });
+    // Explicitly confirm no bootstrap state record and no super_admin account exist
+    assert.equal(h.bootstrapStateCol._docs.length, 0);
+    assert.equal(h.adminAccountsCol._docs.length, 0);
+
+    const { baseUrl, close } = await startServer(h.router);
+    try {
+      const res = await fetch(`${baseUrl}/bootstrap-super-admin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(VALID_BODY)
+      });
+      assert.equal(res.status, 410, `Expected 410 when SUPER_ADMIN_BOOTSTRAP_ENABLED=${enabled}`);
+      const body = await res.json();
+      assert.equal(body.customToken, undefined);
+      assert.equal(body.uid, undefined);
+      assert.equal(h.adminAccountsCol._docs.length, 0);
+      assert.equal(h.bootstrapStateCol._docs.length, 0);
+      assert.equal(h.firestoreDb._store.size, 0);
+      assert.equal(h.fbUsers.get(TARGET_UID).customClaims.admin, undefined);
+      assert.equal(h.fbUsers.get(TARGET_UID).customClaims.adminRole, undefined);
+    } finally {
+      await close();
+    }
   }
 });
