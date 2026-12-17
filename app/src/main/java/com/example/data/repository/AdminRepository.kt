@@ -4,7 +4,6 @@ import android.content.Context
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.auth.AdminAuthApi
-import com.example.data.auth.AdminBootstrapRequestDto
 import com.example.data.auth.AdminBootstrapStatusDto
 import com.example.data.auth.AdminBroadcastRequestDto
 import com.example.data.auth.AdminCreateRoleRequestDto
@@ -164,40 +163,6 @@ class AdminRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(Exception(mapBackendError(e, "Unable to check admin portal status.")))
-        }
-    }
-
-    suspend fun bootstrapFirstSuperAdmin(
-        username: String,
-        displayName: String,
-        password: String
-    ): Result<AdminSessionAuthResult> {
-        val api = apiLazy.getOrElse { return Result.failure(it) }
-        return try {
-            val res = api.bootstrapSuperAdmin(
-                AdminBootstrapRequestDto(
-                    username = username.trim().lowercase(Locale.US),
-                    displayName = displayName.trim(),
-                    password = password
-                )
-            )
-            val customToken = res.customToken?.takeIf { it.isNotBlank() }
-                ?: return Result.failure(IllegalStateException("Missing custom token from server."))
-            val authRes = auth.signInWithCustomToken(customToken).await()
-            val uid = authRes.user?.uid ?: res.uid
-            val role = AdminRole.fromWire(res.role)
-            Result.success(
-                AdminSessionAuthResult(
-                    uid = uid,
-                    username = res.username,
-                    displayName = res.displayName,
-                    role = role
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(Exception(mapBackendError(e, "Unable to initialize Super Admin.")))
         }
     }
 

@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import argon2 from 'argon2';
-import { FieldValue } from 'firebase-admin/firestore';
 import {
   VALID_ADMIN_ROLES,
   normalizeUsername,
@@ -11,13 +10,6 @@ import {
   validatePasswordStrength,
   validateUsername
 } from '../validators.js';
-
-function timingSafeMatch(expectedPlain, providedPlain) {
-  if (!expectedPlain || !providedPlain) return false;
-  const a = crypto.createHash('sha256').update(String(expectedPlain)).digest();
-  const b = crypto.createHash('sha256').update(String(providedPlain)).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
@@ -51,8 +43,7 @@ export function createAuthRouter({
   isSmtpConfigured = () => false,
   allowDevResetPreview = false,
   adminAccountsCol = null,
-  firestoreDb = null,
-  getBootstrapEnv = null
+  firestoreDb = null
 }) {
   const router = express.Router();
 
@@ -224,13 +215,49 @@ export function createAuthRouter({
           });
         }
 
-        const existingClaims = fbUser?.customClaims || {};
+        const existingClaims =
+          fbUser?.customClaims && typeof fbUser.customClaims === 'object' ? { ...fbUser.customClaims } : {};
         const tokenClaims = { username: normalizedUsername };
-        if (existingClaims.admin === true) {
-          tokenClaims.admin = true;
-        }
-        if (VALID_ADMIN_ROLES.has(existingClaims.adminRole)) {
-          tokenClaims.adminRole = existingClaims.adminRole;
+        if (existingClaims.admin === true || VALID_ADMIN_ROLES.has(existingClaims.adminRole)) {
+          if (firestoreDb && adminAccountsCol) {
+            let fsSnap;
+            let mongoAdmin;
+            try {
+              [fsSnap, mongoAdmin] = await Promise.all([
+                firestoreDb.collection('admins').doc(userDoc.uid).get(),
+                adminAccountsCol.findOne({ uid: userDoc.uid }, { projection: { passwordHash: 0 } })
+              ]);
+            } catch {
+              return res.status(503).json({ error: 'Unable to verify administrator status.' });
+            }
+            const fsData = fsSnap?.exists ? fsSnap.data() || {} : null;
+            const roleClaim = existingClaims.adminRole;
+            const fsValid = Boolean(
+              fsData &&
+                (fsData.uid === undefined || fsData.uid === userDoc.uid) &&
+                fsData.active === true &&
+                String(fsData.status || 'active').toLowerCase() !== 'suspended' &&
+                VALID_ADMIN_ROLES.has(fsData.role) &&
+                fsData.role === roleClaim
+            );
+            const mongoValid = Boolean(
+              mongoAdmin &&
+                mongoAdmin.uid === userDoc.uid &&
+                String(mongoAdmin.status || '').toLowerCase() === 'active' &&
+                VALID_ADMIN_ROLES.has(mongoAdmin.role) &&
+                mongoAdmin.role === roleClaim
+            );
+            if (existingClaims.admin === true && fsValid && mongoValid) {
+              tokenClaims.admin = true;
+              tokenClaims.adminRole = roleClaim;
+            }
+          } else {
+            // Backward-compatible fallback only if auth router was mounted without dual admin stores
+            if (existingClaims.admin === true && VALID_ADMIN_ROLES.has(existingClaims.adminRole)) {
+              tokenClaims.admin = true;
+              tokenClaims.adminRole = existingClaims.adminRole;
+            }
+          }
         }
 
         const customToken = await firebaseAuth.createCustomToken(userDoc.uid, tokenClaims);
@@ -246,51 +273,13 @@ export function createAuthRouter({
       }
 
       if (adminAccountsCol) {
-        let adminDoc = await adminAccountsCol.findOne({ username: normalizedUsername });
-
-        if (!adminDoc && typeof getBootstrapEnv === 'function') {
-          const env = getBootstrapEnv();
-          const envCheck = env?.username ? validateAdminUsername(env.username) : { valid: false };
-          if (
-            envCheck.valid &&
-            envCheck.normalized === normalizedUsername &&
-            env.password &&
-            timingSafeMatch(env.password, password)
-          ) {
-            const uid = `adm_super_${crypto.createHash('sha256').update(normalizedUsername).digest('hex').slice(0, 14)}`;
-            const displayName = String(env.displayName || 'PulseChat Super Admin').trim().slice(0, 50) || 'PulseChat Super Admin';
-            const passwordHash = await hashPassword(password);
-            const now = new Date();
-            await adminAccountsCol.updateOne(
-              { username: normalizedUsername },
-              {
-                $setOnInsert: {
-                  uid,
-                  username: normalizedUsername,
-                  displayName,
-                  email: '',
-                  role: 'super_admin',
-                  status: 'active',
-                  passwordHash,
-                  failedAttempts: 0,
-                  lockedUntil: null,
-                  createdAt: now
-                },
-                $set: {
-                  lastLoginAt: now,
-                  updatedAt: now
-                }
-              },
-              { upsert: true }
-            );
-            adminDoc = await adminAccountsCol.findOne({ username: normalizedUsername });
-          }
-        }
+        // Only already-provisioned MongoDB admin_accounts may authenticate (ADMIN_BOOTSTRAP_* env fallback permanently removed).
+        const adminDoc = await adminAccountsCol.findOne({ username: normalizedUsername });
 
         if (adminDoc && adminDoc.passwordHash) {
-          if (adminDoc.status === 'suspended') {
+          if (String(adminDoc.status || '').toLowerCase() !== 'active') {
             return res.status(403).json({
-              error: 'This administrator account has been suspended.'
+              error: 'This administrator account has been suspended or is inactive.'
             });
           }
 
@@ -314,48 +303,68 @@ export function createAuthRouter({
             return res.status(401).json({ error: 'Invalid username or password.' });
           }
 
+          if (!VALID_ADMIN_ROLES.has(adminDoc.role)) {
+            return res.status(403).json({ error: 'Administrator account does not have a valid role.' });
+          }
+          const role = adminDoc.role;
+          const displayName = adminDoc.displayName || normalizedUsername;
+
+          if (!firestoreDb) {
+            return res.status(503).json({ error: 'Admin authorization store is unavailable.' });
+          }
+
+          let fsSnap;
+          try {
+            fsSnap = await firestoreDb.collection('admins').doc(adminDoc.uid).get();
+          } catch {
+            return res.status(503).json({ error: 'Unable to verify Firestore administrator record.' });
+          }
+          if (!fsSnap || !fsSnap.exists) {
+            return res.status(403).json({ error: 'Active Firestore admin record is required.' });
+          }
+          const fsData = fsSnap.data() || {};
+          if (fsData.uid !== undefined && fsData.uid !== adminDoc.uid) {
+            return res.status(403).json({ error: 'Firestore admin record UID mismatch.' });
+          }
+          if (fsData.active !== true || String(fsData.status || 'active').toLowerCase() === 'suspended') {
+            return res.status(403).json({ error: 'Firestore admin record is inactive or suspended.' });
+          }
+          if (!VALID_ADMIN_ROLES.has(fsData.role) || fsData.role !== role) {
+            return res.status(403).json({ error: 'Firestore admin role mismatch.' });
+          }
+
+          let fbUser;
+          try {
+            fbUser = await firebaseAuth.getUser(adminDoc.uid);
+          } catch {
+            return res.status(403).json({ error: 'Firebase Authentication account for admin was not found.' });
+          }
+          if (fbUser?.disabled) {
+            return res.status(403).json({ error: 'Firebase Authentication account for admin is disabled.' });
+          }
+
+          const existingClaims =
+            fbUser?.customClaims && typeof fbUser.customClaims === 'object' ? { ...fbUser.customClaims } : {};
+          const mergedClaims = {
+            ...existingClaims,
+            admin: true,
+            adminRole: role,
+            username: normalizedUsername
+          };
+          if (Buffer.byteLength(JSON.stringify(mergedClaims), 'utf8') > 1000) {
+            return res.status(400).json({ error: 'Merged Firebase custom claims exceed 1000-byte limit.' });
+          }
+
+          if (typeof firebaseAuth.setCustomUserClaims === 'function') {
+            await firebaseAuth.setCustomUserClaims(adminDoc.uid, mergedClaims);
+          }
+
           await adminAccountsCol.updateOne(
             { _id: adminDoc._id },
             { $set: { failedAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date() } }
           );
 
-          const role = VALID_ADMIN_ROLES.has(adminDoc.role) ? adminDoc.role : 'admin';
-          const displayName = adminDoc.displayName || normalizedUsername;
-          try {
-            await firebaseAuth.getUser(adminDoc.uid);
-          } catch {
-            await firebaseAuth.createUser({ uid: adminDoc.uid, displayName });
-          }
-          if (typeof firebaseAuth.setCustomUserClaims === 'function') {
-            await firebaseAuth.setCustomUserClaims(adminDoc.uid, {
-              admin: true,
-              adminRole: role,
-              username: normalizedUsername
-            });
-          }
-          if (firestoreDb) {
-            const adminRef = firestoreDb.collection('admins').doc(adminDoc.uid);
-            const snap = await adminRef.get().catch(() => null);
-            const payload = {
-              uid: adminDoc.uid,
-              username: normalizedUsername,
-              displayName: String(displayName).slice(0, 50),
-              role,
-              active: true,
-              updatedAt: FieldValue.serverTimestamp()
-            };
-            if (snap && snap.exists) {
-              await adminRef.update(payload).catch(() => {});
-            } else {
-              await adminRef.set({ ...payload, createdAt: FieldValue.serverTimestamp() }).catch(() => {});
-            }
-          }
-
-          const customToken = await firebaseAuth.createCustomToken(adminDoc.uid, {
-            admin: true,
-            adminRole: role,
-            username: normalizedUsername
-          });
+          const customToken = await firebaseAuth.createCustomToken(adminDoc.uid, mergedClaims);
 
           return res.json({
             customToken,

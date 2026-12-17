@@ -251,7 +251,35 @@ test('register, duplicate rejection, login custom token, link username, change &
   }
 });
 
-test('unified /auth/login authenticates both promoted users and adminAccountsCol with custom claims', async () => {
+function createFakeFirestore(initialDocs = {}) {
+  const store = new Map(Object.entries(initialDocs));
+  let throwOnGet = false;
+  return {
+    _store: store,
+    failNextGetOnce() {
+      throwOnGet = true;
+    },
+    collection(colName) {
+      return {
+        doc(id) {
+          const path = `${colName}/${id}`;
+          return {
+            async get() {
+              if (throwOnGet) {
+                throwOnGet = false;
+                throw new Error('Simulated Firestore error');
+              }
+              const val = store.get(path);
+              return { exists: Boolean(val), id, data: () => val };
+            }
+          };
+        }
+      };
+    }
+  };
+}
+
+test('unified /auth/login authenticates both promoted users and adminAccountsCol with custom claims preserved and dual-store checked', async () => {
   const usersCol = createMemoryCollection(['username', 'uid', 'recoveryEmail']);
   const resetsCol = createMemoryCollection(['username']);
   const adminAccountsCol = createMemoryCollection(['username', 'uid']);
@@ -298,6 +326,14 @@ test('unified /auth/login authenticates both promoted users and adminAccountsCol
     displayName: 'Promoted User',
     customClaims: { admin: true, adminRole: 'super_admin' }
   });
+  await adminAccountsCol.insertOne({
+    uid: 'pc_promoted_user',
+    username: 'promoted_sa',
+    displayName: 'Promoted User',
+    role: 'super_admin',
+    status: 'active',
+    passwordHash: await hashPassword('Strong#Pass2026')
+  });
 
   await usersCol.insertOne({
     uid: 'pc_regular_user',
@@ -320,6 +356,31 @@ test('unified /auth/login authenticates both promoted users and adminAccountsCol
     status: 'active',
     passwordHash: await hashPassword('ModPass#2026')
   });
+  usersMap.set('adm_ops_1', {
+    uid: 'adm_ops_1',
+    displayName: 'Ops Moderator',
+    customClaims: { locale: 'en' }
+  });
+
+  await adminAccountsCol.insertOne({
+    uid: 'adm_susp_1',
+    username: 'susp@admin',
+    displayName: 'Suspended Mod',
+    role: 'moderator',
+    status: 'active',
+    passwordHash: await hashPassword('ModPass#2026')
+  });
+  usersMap.set('adm_susp_1', {
+    uid: 'adm_susp_1',
+    displayName: 'Suspended Mod',
+    customClaims: {}
+  });
+
+  const firestoreDb = createFakeFirestore({
+    'admins/pc_promoted_user': { uid: 'pc_promoted_user', role: 'super_admin', active: true, status: 'active' },
+    'admins/adm_ops_1': { uid: 'adm_ops_1', role: 'moderator', active: true, status: 'active' },
+    'admins/adm_susp_1': { uid: 'adm_susp_1', role: 'moderator', active: false, status: 'suspended' }
+  });
 
   const app = express();
   app.use(express.json());
@@ -332,7 +393,8 @@ test('unified /auth/login authenticates both promoted users and adminAccountsCol
       sendResetEmail: async () => {},
       hashPassword,
       verifyPassword,
-      adminAccountsCol
+      adminAccountsCol,
+      firestoreDb
     })
   );
 
@@ -370,13 +432,85 @@ test('unified /auth/login authenticates both promoted users and adminAccountsCol
     assert.equal(adminRes.status, 200);
     const adminJson = await adminRes.json();
     assert.equal(adminJson.uid, 'adm_ops_1');
+    // Preserves existing non-admin custom claims (locale: 'en')
     assert.deepEqual(customClaimsByUid.get('adm_ops_1'), {
+      locale: 'en',
       admin: true,
       adminRole: 'moderator',
       username: 'ops@admin'
     });
+
+    // Suspended Firestore admin must be denied (403) and never reactivated
+    const suspRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'susp@admin', password: 'ModPass#2026' })
+    });
+    assert.equal(suspRes.status, 403);
+    assert.equal(firestoreDb._store.get('admins/adm_susp_1').active, false);
+
+    // Firestore lookup failure must fail closed (503) instead of swallowing errors
+    firestoreDb.failNextGetOnce();
+    const errRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ops@admin', password: 'ModPass#2026' })
+    });
+    assert.equal(errRes.status, 503);
   } finally {
     server.close();
   }
 });
+
+test('ADMIN_BOOTSTRAP_USERNAME and ADMIN_BOOTSTRAP_PASSWORD cannot materialize synthetic accounts on /auth/login under empty, whitespace, or valid env configs', async () => {
+  const usersCol = createMemoryCollection(['username', 'uid', 'recoveryEmail']);
+  const resetsCol = createMemoryCollection(['username']);
+  const adminAccountsCol = createMemoryCollection(['username', 'uid']);
+  const firebaseAuth = createFakeFirebaseAuth();
+  const hashPassword = async (pw) => `hashed:${crypto.createHash('sha256').update(pw).digest('hex')}`;
+  const verifyPassword = async (hash, pw) => hash === (await hashPassword(pw));
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/auth',
+    createAuthRouter({
+      usersCol,
+      resetsCol,
+      firebaseAuth,
+      sendResetEmail: async () => {},
+      hashPassword,
+      verifyPassword,
+      adminAccountsCol,
+      firestoreDb: createFakeFirestore(),
+      getBootstrapEnv: () => ({
+        username: 'env_super_boss',
+        password: 'EnvStrong#Password2026',
+        displayName: 'PulseChat Super Admin'
+      })
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const creds of [
+      { username: '   ', password: '   ', expected: 400 },
+      { username: 'super_admin_probe', password: '   ', expected: 401 },
+      { username: 'env_super_boss', password: 'EnvStrong#Password2026', expected: 401 }
+    ]) {
+      const res = await fetch(`${baseUrl}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: creds.username, password: creds.password })
+      });
+      assert.equal(res.status, creds.expected);
+      assert.equal(adminAccountsCol.docs.length, 0);
+    }
+  } finally {
+    server.close();
+  }
+});
+
 

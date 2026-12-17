@@ -527,12 +527,14 @@ export async function handleAdminWhitelistWrite(
 }
 
 /**
- * Handles `/admins/{userId}` writes from Super Admin console or backend so Auth custom
- * claims remain aligned with `/admins/{userId}` even when modified directly.
- * Never writes back to `/admins/{userId}` to prevent trigger loops.
+ * Fail-closed listener for `/admins/{userId}` writes.
+ * Only revokes existing admin claims when an admin document is deleted or suspended.
+ * Never grants admin claims from a Firestore `/admins/{uid}` write alone, because
+ * both Firestore and MongoDB admin records must be verified by the backend before
+ * claims are issued. Never writes back to `/admins/{userId}` to prevent trigger loops.
  */
 export async function handleAdminRoleDocWrite(
-  { auth, db, FieldValue, logger },
+  { auth, db, FieldValue },
   { userId, afterData }
 ) {
   const cleanUid = normalizeUid(userId);
@@ -553,26 +555,20 @@ export async function handleAdminRoleDocWrite(
   const existingClaims = sanitizeExistingClaims(userRecord.customClaims);
   const isDocActive =
     Boolean(afterData) &&
-    afterData.active !== false &&
-    String(afterData.status || '').toLowerCase() !== 'suspended';
+    afterData.active === true &&
+    String(afterData.status || 'active').toLowerCase() !== 'suspended';
   const docRole = isDocActive ? normalizeRole(afterData.role) : null;
 
   if (docRole) {
-    const nextClaims = buildMergedAdminClaims(existingClaims, docRole);
-    if (stableClaimsEqual(existingClaims, nextClaims)) {
-      return { status: 'unchanged', uid: cleanUid, admin: true, role: docRole };
-    }
-    await auth.setCustomUserClaims(cleanUid, nextClaims);
-    await writeAuditTrail({
-      db,
-      FieldValue,
+    // Intentionally do NOT grant admin claims from /admins/{uid} writes.
+    // Partial activation writes /admins/{uid} before MongoDB verification completes;
+    // granting claims here would cause premature privilege escalation.
+    return {
+      status: 'ignored_grant_disabled',
       uid: cleanUid,
-      role: docRole,
-      action: 'ADMIN_CLAIMS_SYNCED_FROM_ROLE_DOC',
-      details: `Synchronized custom claims from /admins/${cleanUid}`,
-      severity: 'info',
-    });
-    return { status: 'granted', uid: cleanUid, admin: true, role: docRole };
+      admin: existingClaims.admin === true,
+      role: normalizeRole(existingClaims.adminRole),
+    };
   }
 
   const nextClaims = buildMergedAdminClaims(existingClaims, null);
@@ -639,7 +635,7 @@ export async function handleSyncAdminClaimsCallable(
     targetUid,
     {
       reason: isSelfSync ? 'callable_self_sync' : `callable_super_admin:${callerUid}`,
-      allowLegacyAdminDocFallback: isSelfSync,
+      allowLegacyAdminDocFallback: false,
     }
   );
 

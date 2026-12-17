@@ -288,11 +288,24 @@ test('syncAdminClaims callable requires auth and blocks non-super-admins from sy
   assert.equal(superSync.adminRole, 'moderator');
 });
 
-test('handleAdminRoleDocWrite aligns claims when /admins/{uid} is suspended without modifying /admins', async () => {
+test('handleAdminRoleDocWrite never grants claims on active /admins/{uid} write and revokes when suspended', async () => {
   const env = createMockEnv({
-    users: [{ uid: 'uid_doc', customClaims: { admin: true, adminRole: 'moderator' } }],
+    users: [
+      { uid: 'uid_partial', customClaims: { locale: 'en' } },
+      { uid: 'uid_doc', customClaims: { admin: true, adminRole: 'moderator' } },
+    ],
   });
 
+  // Writing active /admins/{uid} must NOT grant admin claims independently
+  const grantAttempt = await handleAdminRoleDocWrite(env.deps, {
+    userId: 'uid_partial',
+    afterData: { uid: 'uid_partial', role: 'super_admin', active: true, status: 'active' },
+  });
+  assert.equal(grantAttempt.status, 'ignored_grant_disabled');
+  assert.equal(grantAttempt.admin, false);
+  assert.deepEqual(env.userMap.get('uid_partial').customClaims, { locale: 'en' });
+
+  // Suspending or deleting /admins/{uid} still revokes existing claims and refresh tokens
   const res = await handleAdminRoleDocWrite(env.deps, {
     userId: 'uid_doc',
     afterData: { uid: 'uid_doc', role: 'moderator', active: false, status: 'suspended' },

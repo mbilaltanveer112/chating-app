@@ -49,6 +49,8 @@ async function start() {
     message: { error: 'Too many admin requests. Please try again later.' }
   });
 
+  // Uses express-rate-limit's default in-memory store (zero external paid Redis dependency).
+  // Limitation: counters reset on Render restart/redeploy and do not share across multiple instances.
   const bootstrapLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 5,
@@ -96,12 +98,7 @@ async function start() {
       isSmtpConfigured,
       allowDevResetPreview: process.env.ALLOW_DEV_RESET_CODE_PREVIEW === 'true',
       adminAccountsCol: db.collection('admin_accounts'),
-      firestoreDb,
-      getBootstrapEnv: () => ({
-        username: process.env.ADMIN_BOOTSTRAP_USERNAME || '',
-        password: process.env.ADMIN_BOOTSTRAP_PASSWORD || '',
-        displayName: process.env.ADMIN_BOOTSTRAP_DISPLAY_NAME || 'PulseChat Super Admin'
-      })
+      firestoreDb
     })
   );
 

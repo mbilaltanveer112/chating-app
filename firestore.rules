@@ -36,10 +36,11 @@ service cloud.firestore {
     }
 
     function hasAdminClaim() {
-      return isSignedIn() && (
-        ('admin' in request.auth.token && request.auth.token.admin == true) ||
-        ('adminRole' in request.auth.token && isValidAdminRoleName(request.auth.token.adminRole))
-      );
+      return isSignedIn() &&
+        'admin' in request.auth.token &&
+        request.auth.token.admin == true &&
+        'adminRole' in request.auth.token &&
+        isValidAdminRoleName(request.auth.token.adminRole);
     }
 
     function isAdminClaimNotRevoked() {
@@ -52,22 +53,17 @@ service cloud.firestore {
     }
 
     function isAdminRecordActive() {
-      return !hasAdminDoc() || (
-        (!('active' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true) &&
+      return hasAdminDoc() &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
         (!('status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status != 'suspended')
-      );
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status != 'suspended') &&
+        ('role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+         isValidAdminRoleName(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role) &&
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == request.auth.token.adminRole);
     }
 
     function resolvedAdminRole() {
-      return (hasAdminDoc() &&
-              'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-              isValidAdminRoleName(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role))
-        ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role
-        : (('adminRole' in request.auth.token && isValidAdminRoleName(request.auth.token.adminRole))
-            ? request.auth.token.adminRole
-            : 'admin');
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role;
     }
 
     function isAdmin() {

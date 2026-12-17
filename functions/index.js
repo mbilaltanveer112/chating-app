@@ -47,8 +47,10 @@ export const onAdminWhitelistWritten = onDocumentWritten(
 );
 
 /**
- * Keeps Firebase Auth custom claims aligned when `/admins/{userId}` is modified
- * or deleted directly by a Super Admin.
+ * Fail-closed revocation listener: revokes Firebase Auth custom claims and refresh tokens
+ * when `/admins/{userId}` is deleted or marked suspended/inactive.
+ * Never grants admin claims from `/admins/{userId}` writes (Spark-compatible backend
+ * activation verifies both Firestore and MongoDB before setting custom claims).
  */
 export const onAdminRoleDocWritten = onDocumentWritten(
   {

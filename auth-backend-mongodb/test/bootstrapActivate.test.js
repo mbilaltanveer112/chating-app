@@ -123,11 +123,27 @@ function createFakeFirestore() {
   };
 }
 
-function createHarness({ enabled = true, secret = BOOTSTRAP_SECRET, targetUid = TARGET_UID } = {}) {
+function createHarness({
+  enabled = true,
+  secret = BOOTSTRAP_SECRET,
+  targetUid = TARGET_UID,
+  useDefaultActivationConfig = false
+} = {}) {
   const adminAccountsCol = createMemoryCol(['uid', 'username']);
   const bootstrapStateCol = createMemoryCol(['key']);
   const fcmTokensCol = createMemoryCol();
   const firestoreDb = createFakeFirestore();
+  let failNextMongoAdminWrite = false;
+  const wrappedAdminAccountsCol = {
+    ...adminAccountsCol,
+    async updateOne(query, update, opts) {
+      if (failNextMongoAdminWrite) {
+        failNextMongoAdminWrite = false;
+        throw new Error('Simulated Mongo write outage');
+      }
+      return adminAccountsCol.updateOne(query, update, opts);
+    }
+  };
   const fbUsers = new Map([
     [
       TARGET_UID,
@@ -153,12 +169,19 @@ function createHarness({ enabled = true, secret = BOOTSTRAP_SECRET, targetUid = 
 
   let verifyRevokedArg = null;
   let revokedTokensFor = [];
+  let setCustomUserClaimsCalls = 0;
 
   const firebaseAuth = {
     async verifyIdToken(token, checkRevoked) {
       verifyRevokedArg = checkRevoked;
-      if (token === 'valid_target_token') return { uid: TARGET_UID };
-      if (token === 'valid_other_token') return { uid: 'other_user_uid' };
+      if (token === 'valid_target_token') {
+        const u = fbUsers.get(TARGET_UID);
+        return { uid: TARGET_UID, ...(u?.customClaims || {}) };
+      }
+      if (token === 'valid_other_token') {
+        const u = fbUsers.get('other_user_uid');
+        return { uid: 'other_user_uid', ...(u?.customClaims || {}) };
+      }
       throw new Error('auth/id-token-revoked');
     },
     async getUser(uid) {
@@ -167,6 +190,7 @@ function createHarness({ enabled = true, secret = BOOTSTRAP_SECRET, targetUid = 
       return { ...u, customClaims: { ...(u.customClaims || {}) } };
     },
     async setCustomUserClaims(uid, claims) {
+      setCustomUserClaimsCalls += 1;
       const u = fbUsers.get(uid);
       u.customClaims = { ...claims };
     },
@@ -175,27 +199,34 @@ function createHarness({ enabled = true, secret = BOOTSTRAP_SECRET, targetUid = 
     },
     async createCustomToken(uid, claims) {
       return `custom_${uid}_${claims.adminRole}`;
+    },
+    async listUsers() {
+      return { users: [{ uid: TARGET_UID, disabled: false }] };
     }
   };
 
-  const router = createAdminRouter({
-    adminAccountsCol,
+  const routerOptions = {
+    adminAccountsCol: wrappedAdminAccountsCol,
     fcmTokensCol,
     bootstrapStateCol,
     firebaseAuth,
     firestoreDb,
     hashPassword: async (pw) => `argon2id_mock:${pw}`,
     verifyPassword: async (hash, pw) => hash === `argon2id_mock:${pw}`,
-    getActivationConfig: () => ({
+    getBootstrapEnv: () => ({ username: '', password: '', displayName: '' }),
+    serverTimestamp: () => new Date(),
+    timestampFromDate: (d) => d
+  };
+  if (!useDefaultActivationConfig) {
+    routerOptions.getActivationConfig = () => ({
       enabled,
       uid: targetUid,
       secret,
       requireHttps: false
-    }),
-    getBootstrapEnv: () => ({ username: '', password: '', displayName: '' }),
-    serverTimestamp: () => new Date(),
-    timestampFromDate: (d) => d
-  });
+    });
+  }
+
+  const router = createAdminRouter(routerOptions);
 
   return {
     router,
@@ -203,13 +234,20 @@ function createHarness({ enabled = true, secret = BOOTSTRAP_SECRET, targetUid = 
     bootstrapStateCol,
     firestoreDb,
     fbUsers,
+    failNextMongoWriteOnce() {
+      failNextMongoAdminWrite = true;
+    },
+    getSetClaimsCalls: () => setCustomUserClaimsCalls,
     getVerifyRevokedArg: () => verifyRevokedArg,
     getRevokedTokensFor: () => revokedTokensFor
   };
 }
 
-async function startServer(router) {
+async function startServer(router, { trustProxy = false } = {}) {
   const app = express();
+  if (trustProxy) {
+    app.set('trust proxy', 1);
+  }
   app.use(express.json());
   app.use('/admin', router);
   const server = app.listen(0);
@@ -450,3 +488,196 @@ test('legacy POST /admin/bootstrap-super-admin is always 410 Gone across all env
     }
   }
 });
+
+test('partial activation failure never grants Firebase custom claims, denies protected admin access, and safely completes on retry', async () => {
+  const h = createHarness();
+  h.firestoreDb.failNextAdminWriteOnce();
+  const { baseUrl, close } = await startServer(h.router);
+  try {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Bootstrap-Secret': BOOTSTRAP_SECRET,
+      Authorization: 'Bearer valid_target_token'
+    };
+
+    // 1. Fail at Firestore admin record stage -> claims MUST NOT be set and admin APIs MUST deny access
+    const fsFail = await fetch(`${baseUrl}/bootstrap/activate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(VALID_BODY)
+    });
+    assert.equal(fsFail.status, 500);
+    assert.equal((await fsFail.json()).failedStage, 'firestore_admin');
+    assert.equal(h.getSetClaimsCalls(), 0);
+    assert.equal(h.fbUsers.get(TARGET_UID).customClaims.admin, undefined);
+    assert.equal(
+      (await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer valid_target_token' } })).status,
+      403
+    );
+
+    // 2. Fail at MongoDB admin record stage (after Firestore record written) -> claims MUST STILL NOT be set and admin APIs MUST deny access
+    h.failNextMongoWriteOnce();
+    const mgFail = await fetch(`${baseUrl}/bootstrap/activate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(VALID_BODY)
+    });
+    assert.equal(mgFail.status, 500);
+    assert.equal((await mgFail.json()).failedStage, 'mongo_admin');
+    assert.equal(h.getSetClaimsCalls(), 0);
+    assert.equal(h.fbUsers.get(TARGET_UID).customClaims.admin, undefined);
+    assert.equal(
+      (await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer valid_target_token' } })).status,
+      403
+    );
+
+    // 3. Retry by same UID completes all stores, sets claims preserving locale, and grants protected admin access
+    const okRes = await fetch(`${baseUrl}/bootstrap/activate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(VALID_BODY)
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(h.getSetClaimsCalls(), 1);
+    assert.equal(h.fbUsers.get(TARGET_UID).customClaims.locale, 'en');
+    assert.equal(h.fbUsers.get(TARGET_UID).customClaims.admin, true);
+    assert.equal(h.fbUsers.get(TARGET_UID).customClaims.adminRole, 'super_admin');
+    assert.equal(
+      (await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer valid_target_token' } })).status,
+      200
+    );
+  } finally {
+    await close();
+  }
+});
+
+test('bootstrap activate enforces HTTPS unconditionally in production/missing NODE_ENV and blocks Host/X-Forwarded-Host localhost spoofing', async () => {
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    RENDER: process.env.RENDER,
+    RENDER_EXTERNAL_URL: process.env.RENDER_EXTERNAL_URL,
+    SUPER_ADMIN_BOOTSTRAP_ENABLED: process.env.SUPER_ADMIN_BOOTSTRAP_ENABLED,
+    SUPER_ADMIN_BOOTSTRAP_UID: process.env.SUPER_ADMIN_BOOTSTRAP_UID,
+    SUPER_ADMIN_BOOTSTRAP_SECRET: process.env.SUPER_ADMIN_BOOTSTRAP_SECRET
+  };
+
+  process.env.SUPER_ADMIN_BOOTSTRAP_ENABLED = 'true';
+  process.env.SUPER_ADMIN_BOOTSTRAP_UID = TARGET_UID;
+  process.env.SUPER_ADMIN_BOOTSTRAP_SECRET = BOOTSTRAP_SECRET;
+  delete process.env.RENDER;
+  delete process.env.RENDER_EXTERNAL_URL;
+
+  try {
+    const baseHeaders = {
+      'Content-Type': 'application/json',
+      'X-Bootstrap-Secret': BOOTSTRAP_SECRET,
+      Authorization: 'Bearer valid_target_token'
+    };
+
+    // A. Missing NODE_ENV or non-dev NODE_ENV ('production', 'prod') must reject HTTP even from loopback or spoofed localhost headers
+    for (const envVal of [undefined, 'production', 'prod']) {
+      if (envVal === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = envVal;
+
+      const h = createHarness({ useDefaultActivationConfig: true });
+      const { baseUrl, close } = await startServer(h.router, { trustProxy: false });
+      try {
+        const res = await fetch(`${baseUrl}/bootstrap/activate`, {
+          method: 'POST',
+          headers: {
+            ...baseHeaders,
+            'X-Forwarded-Host': 'localhost',
+            'X-Forwarded-Proto': 'http'
+          },
+          body: JSON.stringify(VALID_BODY)
+        });
+        assert.equal(res.status, 403, `Expected 403 over HTTP when NODE_ENV=${envVal}`);
+      } finally {
+        await close();
+      }
+    }
+
+    // B. NODE_ENV=development with proxy headers (e.g., spoofed X-Forwarded-Host: localhost) -> 403
+    process.env.NODE_ENV = 'development';
+    {
+      const h = createHarness({ useDefaultActivationConfig: true });
+      const { baseUrl, close } = await startServer(h.router, { trustProxy: true });
+      try {
+        const spoofed = await fetch(`${baseUrl}/bootstrap/activate`, {
+          method: 'POST',
+          headers: {
+            ...baseHeaders,
+            'X-Forwarded-Host': 'localhost',
+            'X-Forwarded-Proto': 'http',
+            'X-Forwarded-For': '203.0.113.5'
+          },
+          body: JSON.stringify(VALID_BODY)
+        });
+        assert.equal(spoofed.status, 403);
+      } finally {
+        await close();
+      }
+    }
+
+    // C. NODE_ENV=development on Render (RENDER=true) over direct loopback HTTP -> 403
+    process.env.RENDER = 'true';
+    {
+      const h = createHarness({ useDefaultActivationConfig: true });
+      const { baseUrl, close } = await startServer(h.router, { trustProxy: true });
+      try {
+        const renderHttp = await fetch(`${baseUrl}/bootstrap/activate`, {
+          method: 'POST',
+          headers: baseHeaders,
+          body: JSON.stringify(VALID_BODY)
+        });
+        assert.equal(renderHttp.status, 403);
+      } finally {
+        await close();
+      }
+    }
+    delete process.env.RENDER;
+
+    // D. NODE_ENV=development direct loopback HTTP without proxy headers succeeds
+    {
+      const h = createHarness({ useDefaultActivationConfig: true });
+      const { baseUrl, close } = await startServer(h.router, { trustProxy: false });
+      try {
+        const devOk = await fetch(`${baseUrl}/bootstrap/activate`, {
+          method: 'POST',
+          headers: baseHeaders,
+          body: JSON.stringify(VALID_BODY)
+        });
+        assert.equal(devOk.status, 200);
+      } finally {
+        await close();
+      }
+    }
+
+    // E. NODE_ENV=production behind Render TLS proxy (trust proxy = 1 + X-Forwarded-Proto: https) succeeds
+    process.env.NODE_ENV = 'production';
+    process.env.RENDER = 'true';
+    {
+      const h = createHarness({ useDefaultActivationConfig: true });
+      const { baseUrl, close } = await startServer(h.router, { trustProxy: true });
+      try {
+        const prodHttps = await fetch(`${baseUrl}/bootstrap/activate`, {
+          method: 'POST',
+          headers: {
+            ...baseHeaders,
+            'X-Forwarded-Proto': 'https'
+          },
+          body: JSON.stringify(VALID_BODY)
+        });
+        assert.equal(prodHttps.status, 200);
+      } finally {
+        await close();
+      }
+    }
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+

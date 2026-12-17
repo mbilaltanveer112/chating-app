@@ -16,13 +16,6 @@ data class AdminBootstrapStatusDto(
     @field:Json(name = "canClaimFirstRun") val canClaimFirstRun: Boolean = false
 )
 
-data class AdminBootstrapRequestDto(
-    @field:Json(name = "username") val username: String,
-    @field:Json(name = "displayName") val displayName: String,
-    @field:Json(name = "password") val password: String,
-    @field:Json(name = "email") val email: String = ""
-)
-
 data class AdminLoginRequestDto(
     @field:Json(name = "username") val username: String,
     @field:Json(name = "password") val password: String
@@ -309,9 +302,6 @@ data class AdminMigrateChatResponseDto(
 interface AdminAuthApi {
     @GET("admin/bootstrap-status")
     suspend fun getBootstrapStatus(): AdminBootstrapStatusDto
-
-    @POST("admin/bootstrap-super-admin")
-    suspend fun bootstrapSuperAdmin(@Body body: AdminBootstrapRequestDto): AdminAuthResponseDto
 
     @POST("admin/login")
     suspend fun login(@Body body: AdminLoginRequestDto): AdminAuthResponseDto

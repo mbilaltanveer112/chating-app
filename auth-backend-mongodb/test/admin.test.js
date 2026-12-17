@@ -252,7 +252,7 @@ test('legacy bootstrap-super-admin is permanently disabled (410) and super_admin
     assert.equal(claimsMap.size, 0);
     assert.equal(customTokenCalls, 0);
 
-    // Seed verified super_admin directly for downstream RBAC/overview/broadcast/group checks
+    // Seed verified super_admin and moderator in both MongoDB & Firestore for downstream RBAC/overview/broadcast/group checks
     await adminCol.insertOne({
       uid: 'adm_seeded_super',
       username: 'rizwabilal@12',
@@ -260,6 +260,30 @@ test('legacy bootstrap-super-admin is permanently disabled (410) and super_admin
       role: 'super_admin',
       status: 'active',
       passwordHash: 'hash:StrongPassword#2026'
+    });
+    firestoreDb._store.set('admins/adm_seeded_super', {
+      uid: 'adm_seeded_super',
+      username: 'rizwabilal@12',
+      displayName: 'Owner',
+      role: 'super_admin',
+      active: true,
+      status: 'active'
+    });
+    await adminCol.insertOne({
+      uid: 'mod_1',
+      username: 'mod_one',
+      displayName: 'Mod One',
+      role: 'moderator',
+      status: 'active',
+      passwordHash: 'hash:StrongPassword#2026'
+    });
+    firestoreDb._store.set('admins/mod_1', {
+      uid: 'mod_1',
+      username: 'mod_one',
+      displayName: 'Mod One',
+      role: 'moderator',
+      active: true,
+      status: 'active'
     });
 
     const secondClaim = await fetch(`${baseUrl}/bootstrap-super-admin`, {
@@ -427,12 +451,14 @@ test('normal users and revoked admin claims (admin: false) are denied access to 
 
 test('blocked-users oversight aggregates real blocks/history without mutating user preferences, and chat summary strips E2EE content', async () => {
   const adminCol = createMemoryAdminCollection([
-    { uid: 'adm_super', username: 'master', displayName: 'Master Admin', role: 'super_admin', status: 'active' }
+    { uid: 'adm_super', username: 'master', displayName: 'Master Admin', role: 'super_admin', status: 'active' },
+    { uid: 'adm_sup', username: 'support', displayName: 'Support Agent', role: 'support_agent', status: 'active' }
   ]);
   const tokensCol = createMemoryAdminCollection();
   const firestoreDb = createFakeFirestore();
 
-  firestoreDb._store.set('admins/adm_super', { uid: 'adm_super', role: 'super_admin', active: true, displayName: 'Master Admin' });
+  firestoreDb._store.set('admins/adm_super', { uid: 'adm_super', role: 'super_admin', active: true, status: 'active', displayName: 'Master Admin' });
+  firestoreDb._store.set('admins/adm_sup', { uid: 'adm_sup', role: 'support_agent', active: true, status: 'active', displayName: 'Support Agent' });
   firestoreDb._store.set('public_profiles/u1', { userId: 'u1', displayName: 'Alice', handle: 'alice' });
   firestoreDb._store.set('public_profiles/u2', { userId: 'u2', displayName: 'Bob', handle: 'bob' });
   firestoreDb._store.set('users/u1/blocked_users/u2', {
@@ -717,6 +743,327 @@ test('Super Admin message viewer enforces strict RBAC, mandatory reason, immutab
     await close();
   }
 });
+
+test('requireAdminBearer enforces revocation-checked claims plus matching active Firestore and MongoDB records and fails closed on DB errors', async () => {
+  const adminCol = createMemoryAdminCollection([
+    { uid: 'adm_valid', username: 'valid_sa', displayName: 'Valid SA', role: 'super_admin', status: 'active' },
+    { uid: 'adm_no_fs', username: 'no_fs', displayName: 'No FS', role: 'super_admin', status: 'active' },
+    { uid: 'adm_role_mismatch', username: 'role_mm', displayName: 'Role Mismatch', role: 'moderator', status: 'active' },
+    { uid: 'adm_fs_suspended', username: 'fs_susp', displayName: 'FS Suspended', role: 'super_admin', status: 'active' },
+    { uid: 'adm_mongo_suspended', username: 'mg_susp', displayName: 'MG Suspended', role: 'super_admin', status: 'suspended' },
+    { uid: 'adm_no_claims', username: 'no_claims', displayName: 'No Claims', role: 'super_admin', status: 'active' },
+    { uid: 'adm_invalid_claim_role', username: 'bad_role', displayName: 'Bad Role', role: 'super_admin', status: 'active' }
+  ]);
+  const tokensCol = createMemoryAdminCollection();
+  const firestoreDb = createFakeFirestore();
+
+  firestoreDb._store.set('admins/adm_valid', { uid: 'adm_valid', role: 'super_admin', active: true, status: 'active' });
+  firestoreDb._store.set('admins/adm_no_mongo', { uid: 'adm_no_mongo', role: 'super_admin', active: true, status: 'active' });
+  firestoreDb._store.set('admins/adm_role_mismatch', { uid: 'adm_role_mismatch', role: 'super_admin', active: true, status: 'active' });
+  firestoreDb._store.set('admins/adm_fs_suspended', { uid: 'adm_fs_suspended', role: 'super_admin', active: false, status: 'suspended' });
+  firestoreDb._store.set('admins/adm_mongo_suspended', { uid: 'adm_mongo_suspended', role: 'super_admin', active: true, status: 'active' });
+  firestoreDb._store.set('admins/adm_no_claims', { uid: 'adm_no_claims', role: 'super_admin', active: true, status: 'active' });
+  firestoreDb._store.set('admins/adm_invalid_claim_role', { uid: 'adm_invalid_claim_role', role: 'super_admin', active: true, status: 'active' });
+
+  let failNextMongoLookup = false;
+  let failNextFirestoreLookup = false;
+  const wrappedAdminCol = {
+    ...adminCol,
+    async findOne(query, opts) {
+      if (failNextMongoLookup) {
+        failNextMongoLookup = false;
+        throw new Error('Simulated Mongo outage');
+      }
+      return adminCol.findOne(query, opts);
+    }
+  };
+  const wrappedFirestore = {
+    ...firestoreDb,
+    collection(name) {
+      const col = firestoreDb.collection(name);
+      if (name !== 'admins') return col;
+      return {
+        ...col,
+        doc(id) {
+          const docRef = col.doc(id);
+          return {
+            ...docRef,
+            async get() {
+              if (failNextFirestoreLookup) {
+                failNextFirestoreLookup = false;
+                throw new Error('Simulated Firestore outage');
+              }
+              return docRef.get();
+            }
+          };
+        }
+      };
+    }
+  };
+
+  let lastCheckRevoked = null;
+  const firebaseAuth = {
+    async verifyIdToken(token, checkRevoked) {
+      lastCheckRevoked = checkRevoked;
+      if (token === 'tok_revoked') {
+        const err = new Error('Token revoked');
+        err.code = 'auth/id-token-revoked';
+        throw err;
+      }
+      if (token === 'tok_valid') return { uid: 'adm_valid', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_no_fs') return { uid: 'adm_no_fs', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_no_mongo') return { uid: 'adm_no_mongo', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_role_mismatch') return { uid: 'adm_role_mismatch', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_fs_suspended') return { uid: 'adm_fs_suspended', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_mongo_suspended') return { uid: 'adm_mongo_suspended', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_no_claims') return { uid: 'adm_no_claims' };
+      if (token === 'tok_invalid_claim_role') return { uid: 'adm_invalid_claim_role', admin: true, adminRole: 'root_god' };
+      throw new Error('bad token');
+    },
+    async listUsers() {
+      return { users: [] };
+    }
+  };
+
+  const router = createAdminRouter({
+    adminAccountsCol: wrappedAdminCol,
+    fcmTokensCol: tokensCol,
+    firebaseAuth,
+    firebaseMessaging: null,
+    firestoreDb: wrappedFirestore,
+    hashPassword: async (pw) => `hash:${pw}`,
+    verifyPassword: async (hash, pw) => hash === `hash:${pw}`,
+    getBootstrapEnv: () => ({ username: 'sa_user', password: '   ', displayName: 'SA' }),
+    serverTimestamp: () => new Date(),
+    timestampFromDate: (d) => d
+  });
+
+  const { baseUrl, close } = await startAdminServer(router);
+  try {
+    // Valid dual-store + claim admin succeeds and checks revocation
+    const okRes = await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer tok_valid' } });
+    assert.equal(okRes.status, 200);
+    assert.equal(lastCheckRevoked, true);
+
+    // Revoked token -> 401
+    const revRes = await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer tok_revoked' } });
+    assert.equal(revRes.status, 401);
+    assert.equal(lastCheckRevoked, true);
+
+    // Claims without active Firestore or MongoDB, DB without claims, mismatches, or suspended accounts -> 403
+    for (const tok of [
+      'tok_no_fs',
+      'tok_no_mongo',
+      'tok_role_mismatch',
+      'tok_fs_suspended',
+      'tok_mongo_suspended',
+      'tok_no_claims',
+      'tok_invalid_claim_role'
+    ]) {
+      const r = await fetch(`${baseUrl}/overview`, { headers: { Authorization: `Bearer ${tok}` } });
+      assert.equal(r.status, 403, `Expected 403 for ${tok}`);
+    }
+
+    // Fail closed (503) when Firestore or MongoDB lookup errors
+    failNextFirestoreLookup = true;
+    const fsErrRes = await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer tok_valid' } });
+    assert.equal(fsErrRes.status, 503);
+
+    failNextMongoLookup = true;
+    const mgErrRes = await fetch(`${baseUrl}/overview`, { headers: { Authorization: 'Bearer tok_valid' } });
+    assert.equal(mgErrRes.status, 503);
+
+    // Whitespace-only ADMIN_BOOTSTRAP_PASSWORD must report envConfigured=false and reject /admin/login without creating synthetic account
+    const statusBody = await fetch(`${baseUrl}/bootstrap-status`).then((r) => r.json());
+    assert.equal(statusBody.envConfigured, false);
+    const adminLoginRes = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'sa_user', password: '   ' })
+    });
+    assert.equal(adminLoginRes.status, 401);
+    assert.equal(await adminCol.findOne({ username: 'sa_user' }), null);
+  } finally {
+    await close();
+  }
+});
+
+test('POST /admin/login ignores non-empty ADMIN_BOOTSTRAP_* credentials, preserves custom claims, never reactivates suspended admins, and fails closed on Firestore errors', async () => {
+  const adminCol = createMemoryAdminCollection([
+    {
+      uid: 'adm_active',
+      username: 'active_sa',
+      displayName: 'Active SA',
+      role: 'super_admin',
+      status: 'active',
+      passwordHash: 'hash:Strong#Pass2026'
+    },
+    {
+      uid: 'adm_fs_susp',
+      username: 'fs_susp',
+      displayName: 'FS Suspended',
+      role: 'super_admin',
+      status: 'active',
+      passwordHash: 'hash:Strong#Pass2026'
+    },
+    {
+      uid: 'adm_fs_missing',
+      username: 'fs_missing',
+      displayName: 'FS Missing',
+      role: 'admin',
+      status: 'active',
+      passwordHash: 'hash:Strong#Pass2026'
+    }
+  ]);
+  const tokensCol = createMemoryAdminCollection();
+  const firestoreDb = createFakeFirestore();
+  firestoreDb._store.set('admins/adm_active', {
+    uid: 'adm_active',
+    username: 'active_sa',
+    role: 'super_admin',
+    active: true,
+    status: 'active'
+  });
+  firestoreDb._store.set('admins/adm_fs_susp', {
+    uid: 'adm_fs_susp',
+    username: 'fs_susp',
+    role: 'super_admin',
+    active: false,
+    status: 'suspended'
+  });
+
+  let throwOnAdminDocGet = false;
+  const wrappedFirestore = {
+    ...firestoreDb,
+    collection(name) {
+      const col = firestoreDb.collection(name);
+      if (name !== 'admins') return col;
+      return {
+        ...col,
+        doc(id) {
+          const ref = col.doc(id);
+          return {
+            ...ref,
+            async get() {
+              if (throwOnAdminDocGet) {
+                throwOnAdminDocGet = false;
+                throw new Error('Firestore unavailable');
+              }
+              return ref.get();
+            }
+          };
+        }
+      };
+    }
+  };
+
+  const fbUsers = new Map([
+    ['adm_active', { uid: 'adm_active', disabled: false, customClaims: { locale: 'ur', theme: 'midnight' } }],
+    ['adm_fs_susp', { uid: 'adm_fs_susp', disabled: false, customClaims: {} }],
+    ['adm_fs_missing', { uid: 'adm_fs_missing', disabled: false, customClaims: {} }]
+  ]);
+
+  let lastCustomTokenClaims = null;
+  const firebaseAuth = {
+    async verifyIdToken() {
+      throw new Error('unused');
+    },
+    async getUser(uid) {
+      const u = fbUsers.get(uid);
+      if (!u) throw new Error('auth/user-not-found');
+      return { ...u, customClaims: { ...u.customClaims } };
+    },
+    async setCustomUserClaims(uid, claims) {
+      fbUsers.get(uid).customClaims = { ...claims };
+    },
+    async createCustomToken(uid, claims) {
+      lastCustomTokenClaims = claims;
+      return `tok_${uid}`;
+    }
+  };
+
+  const router = createAdminRouter({
+    adminAccountsCol: adminCol,
+    fcmTokensCol: tokensCol,
+    firebaseAuth,
+    firebaseMessaging: null,
+    firestoreDb: wrappedFirestore,
+    hashPassword: async (pw) => `hash:${pw}`,
+    verifyPassword: async (hash, pw) => hash === `hash:${pw}`,
+    // Even if populated with valid non-empty credentials, env fallback must NEVER create/authenticate synthetic accounts
+    getBootstrapEnv: () => ({
+      username: 'env_boss',
+      password: 'EnvStrong#Password2026',
+      displayName: 'Env Boss'
+    }),
+    serverTimestamp: () => new Date(),
+    timestampFromDate: (d) => d
+  });
+
+  const { baseUrl, close } = await startAdminServer(router);
+  try {
+    // 1. bootstrap-status never enables first-run or envConfigured
+    const status = await fetch(`${baseUrl}/bootstrap-status`).then((r) => r.json());
+    assert.equal(status.envConfigured, false);
+    assert.equal(status.canClaimFirstRun, false);
+
+    // 2. Non-empty ADMIN_BOOTSTRAP_* credentials must NOT create synthetic account on /admin/login
+    const envAttempt = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'env_boss', password: 'EnvStrong#Password2026' })
+    });
+    assert.equal(envAttempt.status, 401);
+    assert.equal(await adminCol.findOne({ username: 'env_boss' }), null);
+
+    // 3. Suspended Firestore admin record is rejected (403) and NEVER reactivated
+    const suspAttempt = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'fs_susp', password: 'Strong#Pass2026' })
+    });
+    assert.equal(suspAttempt.status, 403);
+    assert.equal(firestoreDb._store.get('admins/adm_fs_susp').active, false);
+    assert.equal(firestoreDb._store.get('admins/adm_fs_susp').status, 'suspended');
+
+    // 4. Missing Firestore admin record is rejected (403) and NOT auto-created during login
+    const missingFsAttempt = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'fs_missing', password: 'Strong#Pass2026' })
+    });
+    assert.equal(missingFsAttempt.status, 403);
+    assert.equal(firestoreDb._store.has('admins/adm_fs_missing'), false);
+
+    // 5. Firestore lookup failure fails closed (503) instead of swallowing errors
+    throwOnAdminDocGet = true;
+    const fsErrAttempt = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'active_sa', password: 'Strong#Pass2026' })
+    });
+    assert.equal(fsErrAttempt.status, 503);
+
+    // 6. Active verified admin login succeeds and preserves unrelated custom claims (locale, theme)
+    const okLogin = await fetch(`${baseUrl}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'active_sa', password: 'Strong#Pass2026' })
+    });
+    assert.equal(okLogin.status, 200);
+    assert.deepEqual(fbUsers.get('adm_active').customClaims, {
+      locale: 'ur',
+      theme: 'midnight',
+      admin: true,
+      adminRole: 'super_admin',
+      username: 'active_sa'
+    });
+    assert.deepEqual(lastCustomTokenClaims, fbUsers.get('adm_active').customClaims);
+  } finally {
+    await close();
+  }
+});
+
 
 
 
