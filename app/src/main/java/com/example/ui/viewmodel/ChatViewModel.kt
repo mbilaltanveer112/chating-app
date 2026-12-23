@@ -610,8 +610,18 @@ class ChatViewModel(
         _editingMessage.value = message
     }
 
+    private val _forwardingBatch = MutableStateFlow<List<ChatMessage>>(emptyList())
+
     fun setForwardingMessage(message: ChatMessage?) {
         _forwardingMessage.value = message
+        _forwardingBatch.value = if (message != null) listOf(message) else emptyList()
+    }
+
+    fun setForwardingMessages(messages: List<ChatMessage>) {
+        val valid = messages.filter { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
+        if (valid.isEmpty()) return
+        _forwardingBatch.value = valid
+        _forwardingMessage.value = valid.first()
     }
 
     /**
@@ -1211,14 +1221,19 @@ class ChatViewModel(
     }
 
     fun forwardMessageTo(targetChat: ChatRoom) {
-        val msg = _forwardingMessage.value ?: return
+        val batch = _forwardingBatch.value.ifEmpty {
+            listOfNotNull(_forwardingMessage.value)
+        }
         _forwardingMessage.value = null
-        if (msg.viewOnce) {
+        _forwardingBatch.value = emptyList()
+        if (batch.isEmpty()) return
+        if (batch.all { it.viewOnce }) {
             emitSnackbar("View once messages cannot be forwarded")
             return
         }
-        if (msg.decryptionError.isNotBlank()) {
-            emitSnackbar("Cannot forward a message that could not be decrypted")
+        val forwardable = batch.filter { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
+        if (forwardable.isEmpty()) {
+            emitSnackbar("Cannot forward messages that could not be decrypted")
             return
         }
         if (isDirectPeerBlocked(targetChat)) {
@@ -1226,23 +1241,30 @@ class ChatViewModel(
             return
         }
         viewModelScope.launch {
-            val sent = dispatchMessage(
-                chat = targetChat,
-                type = msg.messageType,
-                plainText = msg.text,
-                mediaData = msg.mediaData.takeIf { it.isNotBlank() },
-                mediaUrl = msg.mediaUrl.takeIf { it.isNotBlank() },
-                mediaStoragePath = msg.mediaStoragePath.takeIf { it.isNotBlank() },
-                mediaFileName = msg.mediaFileName.takeIf { it.isNotBlank() },
-                mediaMimeType = msg.mediaMimeType.takeIf { it.isNotBlank() },
-                mediaSizeBytes = msg.mediaSizeBytes.takeIf { it > 0L },
-                durationMs = msg.durationMs.takeIf { it > 0L },
-                waveform = msg.waveform.takeIf { it.isNotEmpty() },
-                replyTo = null,
-                forwardedFrom = msg.senderName.takeIf { it.isNotBlank() }
-            )
-            if (sent) {
-                emitSnackbar("Forwarded to ${targetChat.displayTitleFor(currentUserId)}")
+            var sentCount = 0
+            forwardable.forEach { msg ->
+                val sent = dispatchMessage(
+                    chat = targetChat,
+                    type = msg.messageType,
+                    plainText = msg.text,
+                    mediaData = msg.mediaData.takeIf { it.isNotBlank() },
+                    mediaUrl = msg.mediaUrl.takeIf { it.isNotBlank() },
+                    mediaStoragePath = msg.mediaStoragePath.takeIf { it.isNotBlank() },
+                    mediaFileName = msg.mediaFileName.takeIf { it.isNotBlank() },
+                    mediaMimeType = msg.mediaMimeType.takeIf { it.isNotBlank() },
+                    mediaSizeBytes = msg.mediaSizeBytes.takeIf { it > 0L },
+                    durationMs = msg.durationMs.takeIf { it > 0L },
+                    waveform = msg.waveform.takeIf { it.isNotEmpty() },
+                    replyTo = null,
+                    forwardedFrom = msg.senderName.takeIf { it.isNotBlank() }
+                )
+                if (sent) sentCount += 1
+            }
+            if (sentCount > 0) {
+                emitSnackbar(
+                    if (sentCount == 1) "Forwarded to ${targetChat.displayTitleFor(currentUserId)}"
+                    else "Forwarded $sentCount messages to ${targetChat.displayTitleFor(currentUserId)}"
+                )
             }
         }
     }

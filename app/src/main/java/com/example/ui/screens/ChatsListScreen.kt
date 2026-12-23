@@ -1393,15 +1393,32 @@ private fun ChatRoomListItem(
                             }
                             val hasDraft = !othersTyping && draftText.isNotBlank()
                             if (hasDraft) {
-                                Text(
-                                    text = "Draft: ${draftText.trim().replace('\n', ' ')}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = roomAccent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier.testTag("chat_list_draft_${room.id}")
-                                )
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = roomAccent.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = "Draft",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = roomAccent,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = draftText.trim().replace('\n', ' '),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             } else {
                                 Text(
                                     text = when {

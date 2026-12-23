@@ -103,12 +103,14 @@ fun CallsHistoryScreen(
     blockedEitherWayUserIds: Set<String> = blockedUserIds,
     onStartCall: (PublicProfile, CallType) -> Unit,
     onMessagePeer: (PublicProfile) -> Unit = {},
+    onSendQuickReplyToPeer: (PublicProfile, String) -> Unit = { profile, _ -> onMessagePeer(profile) },
     onDeleteEntry: (String) -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf(CallHistoryFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var showNewCallSheet by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var quickReplyTarget by remember { mutableStateOf<Pair<PublicProfile, Boolean>?>(null) }
     val dateFormat = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
     val users = (usersState as? UiState.Success)?.data.orEmpty()
@@ -437,26 +439,42 @@ fun CallsHistoryScreen(
                                             if (isMissed) {
                                                 Spacer(modifier = Modifier.height(4.dp))
                                                 val retryType = if (session.isVideo) CallType.VIDEO else CallType.VOICE
-                                                FilledTonalButton(
-                                                    onClick = { onStartCall(peerProfile, retryType) },
-                                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
-                                                        contentColor = MaterialTheme.colorScheme.error
-                                                    ),
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                                    modifier = Modifier.testTag("call_back_missed_${session.id}")
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Icon(
-                                                        imageVector = if (session.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Call,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(15.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text(
-                                                        text = if (session.isVideo) "Video call back" else "Call back",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
+                                                    FilledTonalButton(
+                                                        onClick = { onStartCall(peerProfile, retryType) },
+                                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                                            containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                                            contentColor = MaterialTheme.colorScheme.error
+                                                        ),
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                        modifier = Modifier.testTag("call_back_missed_${session.id}")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (session.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text(
+                                                            text = if (session.isVideo) "Video back" else "Call back",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    }
+                                                    FilledTonalButton(
+                                                        onClick = { quickReplyTarget = peerProfile to session.isVideo },
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                        modifier = Modifier.testTag("missed_quick_reply_btn_${session.id}")
+                                                    ) {
+                                                        Text(
+                                                            text = "Quick reply",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -633,5 +651,18 @@ fun CallsHistoryScreen(
 
     if (showDiagnostics) {
         CallDiagnosticsSheet(onDismiss = { showDiagnostics = false })
+    }
+
+    val qrTarget = quickReplyTarget
+    if (qrTarget != null) {
+        val (peerProfile, wasVideo) = qrTarget
+        com.example.ui.components.MissedCallQuickReplySheet(
+            peerName = peerProfile.displayName.ifBlank { "Contact" },
+            isVideo = wasVideo,
+            onCallBackVoice = { onStartCall(peerProfile, CallType.VOICE) },
+            onCallBackVideo = { onStartCall(peerProfile, CallType.VIDEO) },
+            onSendQuickReply = { reply -> onSendQuickReplyToPeer(peerProfile, reply) },
+            onDismiss = { quickReplyTarget = null }
+        )
     }
 }

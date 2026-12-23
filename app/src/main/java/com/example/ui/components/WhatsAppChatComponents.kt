@@ -117,9 +117,9 @@ fun isPurePhoneNumberMessage(text: String): Boolean {
 
 fun buildFormattedChatText(text: String): AnnotatedString {
     val matches = PHONE_NUMBER_REGEX.findAll(text).toList()
-    if (matches.isEmpty()) return AnnotatedString(text)
     return buildAnnotatedString {
         append(text)
+        applyInlineMarkdownStyles(text)
         matches.forEach { match ->
             addStyle(
                 style = SpanStyle(textDecoration = TextDecoration.Underline),

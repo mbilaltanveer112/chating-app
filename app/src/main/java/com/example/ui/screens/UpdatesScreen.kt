@@ -26,6 +26,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -95,6 +99,8 @@ fun UpdatesScreen(
     onDeleteStatus: (StatusUpdate, onDone: () -> Unit) -> Unit,
     onReplyToStatus: (ownerUid: String, ownerName: String, statusPreview: String, replyText: String) -> Unit = { _, _, _, _ -> },
     onReactToStatus: (ownerUid: String, ownerName: String, statusPreview: String, emoji: String) -> Unit = { _, _, _, _ -> },
+    mutedStatusUserIds: Set<String> = emptySet(),
+    onToggleMuteStatusUser: (userId: String, userName: String) -> Unit = { _, _ -> },
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -108,6 +114,7 @@ fun UpdatesScreen(
     val addCircleBg = if (isDarkTheme) StatusAddCircleBgDark else StatusAddCircleBgLight
 
     var showAddSheet by remember { mutableStateOf(false) }
+    var showMutedSection by remember { mutableStateOf(false) }
     var pendingPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeViewer by remember { mutableStateOf<ActiveStatusViewerState?>(null) }
 
@@ -135,6 +142,15 @@ fun UpdatesScreen(
             blockedUserIds = blockedUserIds,
             usersMap = usersMap
         )
+    }
+    val unmutedRecent = remember(partition.recentUpdates, mutedStatusUserIds) {
+        partition.recentUpdates.filterNot { it.userId in mutedStatusUserIds }
+    }
+    val unmutedViewed = remember(partition.viewedUpdates, mutedStatusUserIds) {
+        partition.viewedUpdates.filterNot { it.userId in mutedStatusUserIds }
+    }
+    val mutedGroups = remember(partition.recentUpdates, partition.viewedUpdates, mutedStatusUserIds) {
+        (partition.recentUpdates + partition.viewedUpdates).filter { it.userId in mutedStatusUserIds }
     }
 
     // Keep viewer synced if user deletes one of their own statuses while viewing
@@ -279,7 +295,7 @@ fun UpdatesScreen(
                         )
                     }
 
-                    if (partition.recentUpdates.isEmpty()) {
+                    if (unmutedRecent.isEmpty()) {
                         item(key = "recent_empty") {
                             Text(
                                 text = "No recent updates from contacts right now.",
@@ -290,14 +306,16 @@ fun UpdatesScreen(
                         }
                     } else {
                         items(
-                            items = partition.recentUpdates,
+                            items = unmutedRecent,
                             key = { "recent_${it.userId}" }
                         ) { group ->
                             StatusUpdateContactRow(
                                 group = group,
                                 hasUnviewed = true,
+                                isMuted = false,
                                 titleColor = titleColor,
                                 subtitleColor = subtitleColor,
+                                onToggleMute = { onToggleMuteStatusUser(group.userId, group.userName) },
                                 onClick = {
                                     activeViewer = ActiveStatusViewerState(
                                         ownerName = group.userName,
@@ -328,7 +346,7 @@ fun UpdatesScreen(
                         )
                     }
 
-                    if (partition.viewedUpdates.isEmpty()) {
+                    if (unmutedViewed.isEmpty()) {
                         item(key = "viewed_empty") {
                             Text(
                                 text = "Statuses you've already viewed appear here.",
@@ -341,14 +359,16 @@ fun UpdatesScreen(
                         }
                     } else {
                         items(
-                            items = partition.viewedUpdates,
+                            items = unmutedViewed,
                             key = { "viewed_${it.userId}" }
                         ) { group ->
                             StatusUpdateContactRow(
                                 group = group,
                                 hasUnviewed = false,
+                                isMuted = false,
                                 titleColor = titleColor,
                                 subtitleColor = subtitleColor,
+                                onToggleMute = { onToggleMuteStatusUser(group.userId, group.userName) },
                                 onClick = {
                                     activeViewer = ActiveStatusViewerState(
                                         ownerName = group.userName,
@@ -360,6 +380,57 @@ fun UpdatesScreen(
                                     )
                                 }
                             )
+                        }
+                    }
+
+                    if (mutedGroups.isNotEmpty()) {
+                        item(key = "muted_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showMutedSection = !showMutedSection }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("muted_status_section_toggle"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "MUTED UPDATES (${mutedGroups.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = sectionColor
+                                )
+                                Icon(
+                                    imageVector = if (showMutedSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (showMutedSection) "Hide muted updates" else "Show muted updates",
+                                    tint = sectionColor
+                                )
+                            }
+                        }
+                        if (showMutedSection) {
+                            items(
+                                items = mutedGroups,
+                                key = { "muted_${it.userId}" }
+                            ) { group ->
+                                StatusUpdateContactRow(
+                                    group = group,
+                                    hasUnviewed = false,
+                                    isMuted = true,
+                                    titleColor = titleColor.copy(alpha = 0.72f),
+                                    subtitleColor = subtitleColor,
+                                    onToggleMute = { onToggleMuteStatusUser(group.userId, group.userName) },
+                                    onClick = {
+                                        activeViewer = ActiveStatusViewerState(
+                                            ownerName = group.userName,
+                                            ownerAvatarData = group.avatarData,
+                                            ownerPhotoUrl = group.photoUrl,
+                                            statuses = group.statuses,
+                                            initialIndex = 0,
+                                            isOwnStatus = false
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -559,15 +630,17 @@ private fun SectionHeading(
 private fun StatusUpdateContactRow(
     group: UserStatusGroup,
     hasUnviewed: Boolean,
+    isMuted: Boolean,
     titleColor: Color,
     subtitleColor: Color,
+    onToggleMute: () -> Unit,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
             .testTag("status_row_${group.userId}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -603,6 +676,17 @@ private fun StatusUpdateContactRow(
                 color = subtitleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        androidx.compose.material3.IconButton(
+            onClick = onToggleMute,
+            modifier = Modifier.testTag("status_mute_toggle_${group.userId}")
+        ) {
+            Icon(
+                imageVector = if (isMuted) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                contentDescription = if (isMuted) "Unmute updates" else "Mute updates",
+                tint = subtitleColor,
+                modifier = Modifier.size(20.dp)
             )
         }
     }

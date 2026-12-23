@@ -34,15 +34,25 @@ data class MessageReminderEntry(
     val remindAtEpochMs: Long
 )
 
+data class ScheduledMessageEntry(
+    val id: String,
+    val chatId: String,
+    val chatTitle: String,
+    val text: String,
+    val scheduledAtEpochMs: Long
+)
+
 data class ChatExtrasState(
     val starredMessageIds: Set<String> = emptySet(),
     val starredMetaByMessageId: Map<String, StarredMessageMeta> = emptyMap(),
     val pinnedMessageByChat: Map<String, String> = emptyMap(),
     val editedMessageIds: Set<String> = emptySet(),
     val mutedChatIds: Set<String> = emptySet(),
+    val mutedStatusUserIds: Set<String> = emptySet(),
     val draftByChat: Map<String, String> = emptyMap(),
     val quickReplies: List<String> = DEFAULT_QUICK_REPLIES,
     val remindersByMessageId: Map<String, MessageReminderEntry> = emptyMap(),
+    val scheduledMessagesById: Map<String, ScheduledMessageEntry> = emptyMap(),
     val chatTextSizePreset: String = "normal",
     val recoveryPromptDismissed: Boolean = false,
     val consumedViewOnceMessageIds: Set<String> = emptySet()
@@ -71,9 +81,11 @@ class ChatExtrasStore(context: Context) {
         val pinnedKey = stringPreferencesKey("pinned_msg_map_$userId")
         val editedKey = stringSetPreferencesKey("edited_msgs_$userId")
         val mutedKey = stringSetPreferencesKey("muted_chats_$userId")
+        val mutedStatusKey = stringSetPreferencesKey("muted_status_users_$userId")
         val draftKey = stringPreferencesKey("draft_msg_map_$userId")
         val quickRepliesKey = stringPreferencesKey("quick_replies_$userId")
         val remindersKey = stringPreferencesKey("msg_reminders_$userId")
+        val scheduledKey = stringPreferencesKey("scheduled_msgs_$userId")
         val textSizeKey = stringPreferencesKey("chat_text_size_$userId")
         val dismissedKey = booleanPreferencesKey("recovery_prompt_dismissed_$userId")
         val viewOnceConsumedKey = stringSetPreferencesKey("view_once_consumed_$userId")
@@ -93,9 +105,11 @@ class ChatExtrasStore(context: Context) {
                 pinnedMessageByChat = pinnedMap,
                 editedMessageIds = prefs[editedKey].orEmpty(),
                 mutedChatIds = prefs[mutedKey].orEmpty(),
+                mutedStatusUserIds = prefs[mutedStatusKey].orEmpty(),
                 draftByChat = draftMap,
                 quickReplies = quickReplies,
                 remindersByMessageId = parseRemindersMap(prefs[remindersKey].orEmpty()),
+                scheduledMessagesById = parseScheduledMap(prefs[scheduledKey].orEmpty()),
                 chatTextSizePreset = savedSize,
                 recoveryPromptDismissed = prefs[dismissedKey] ?: false,
                 consumedViewOnceMessageIds = prefs[viewOnceConsumedKey].orEmpty()
@@ -177,6 +191,47 @@ class ChatExtrasStore(context: Context) {
             map.remove(messageId)
             prefs[remindersKey] = encodeRemindersMap(map)
         }
+    }
+
+    suspend fun upsertScheduledMessage(
+        userId: String,
+        entry: ScheduledMessageEntry
+    ) {
+        if (userId.isBlank() || entry.id.isBlank() || entry.text.isBlank()) return
+        val scheduledKey = stringPreferencesKey("scheduled_msgs_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            val map = parseScheduledMap(prefs[scheduledKey].orEmpty()).toMutableMap()
+            map[entry.id] = entry.copy(text = entry.text.trim().take(2000))
+            prefs[scheduledKey] = encodeScheduledMap(map)
+        }
+    }
+
+    suspend fun deleteScheduledMessage(userId: String, id: String) {
+        if (userId.isBlank() || id.isBlank()) return
+        val scheduledKey = stringPreferencesKey("scheduled_msgs_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            val map = parseScheduledMap(prefs[scheduledKey].orEmpty()).toMutableMap()
+            map.remove(id)
+            prefs[scheduledKey] = encodeScheduledMap(map)
+        }
+    }
+
+    suspend fun toggleStatusMuted(userId: String, targetUserId: String): Boolean {
+        if (userId.isBlank() || targetUserId.isBlank()) return false
+        val mutedStatusKey = stringSetPreferencesKey("muted_status_users_$userId")
+        var nowMuted = false
+        appContext.chatExtrasDataStore.edit { prefs ->
+            val current = prefs[mutedStatusKey].orEmpty().toMutableSet()
+            if (current.contains(targetUserId)) {
+                current.remove(targetUserId)
+                nowMuted = false
+            } else {
+                current.add(targetUserId)
+                nowMuted = true
+            }
+            prefs[mutedStatusKey] = current
+        }
+        return nowMuted
     }
 
     suspend fun addQuickReply(userId: String, text: String) {
@@ -425,6 +480,47 @@ class ChatExtrasStore(context: Context) {
                     .put("chatTitle", entry.chatTitle)
                     .put("previewText", entry.previewText)
                     .put("remindAtEpochMs", entry.remindAtEpochMs)
+            )
+        }
+        return root.toString()
+    }
+
+    private fun parseScheduledMap(raw: String): Map<String, ScheduledMessageEntry> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { id ->
+                    val item = obj.optJSONObject(id) ?: return@forEach
+                    val chatId = item.optString("chatId")
+                    val text = item.optString("text")
+                    val at = item.optLong("scheduledAtEpochMs", 0L)
+                    if (chatId.isBlank() || text.isBlank() || at <= 0L) return@forEach
+                    put(
+                        id,
+                        ScheduledMessageEntry(
+                            id = id,
+                            chatId = chatId,
+                            chatTitle = item.optString("chatTitle").ifBlank { "Conversation" },
+                            text = text,
+                            scheduledAtEpochMs = at
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeScheduledMap(map: Map<String, ScheduledMessageEntry>): String {
+        val root = JSONObject()
+        map.forEach { (id, entry) ->
+            root.put(
+                id,
+                JSONObject()
+                    .put("chatId", entry.chatId)
+                    .put("chatTitle", entry.chatTitle)
+                    .put("text", entry.text)
+                    .put("scheduledAtEpochMs", entry.scheduledAtEpochMs)
             )
         }
         return root.toString()

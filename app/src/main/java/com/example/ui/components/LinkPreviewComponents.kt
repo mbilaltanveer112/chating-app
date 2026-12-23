@@ -121,6 +121,10 @@ fun buildMessageAnnotatedText(
     highlightFg: Color
 ): AnnotatedString = buildAnnotatedString {
     append(text)
+    applyInlineMarkdownStyles(
+        text = text,
+        codeBgColor = if (isOutgoing) Color.Black.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.08f)
+    )
     val links = LinkExtractor.extractAllUrls(text)
     links.forEach { link ->
         if (link.startIndex in text.indices && link.endIndex <= text.length) {

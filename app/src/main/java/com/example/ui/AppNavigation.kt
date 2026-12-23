@@ -781,6 +781,7 @@ private fun AuthenticatedPulseChatApp(
                                     chatViewModel.submitEditMessage(room, msg, text)
                                 },
                                 onSetForward = chatViewModel::setForwardingMessage,
+                                onSetForwardBatch = chatViewModel::setForwardingMessages,
                                 onConfirmForward = chatViewModel::forwardMessageTo,
                                 onToggleReaction = chatViewModel::toggleReaction,
                                 onDeleteMessage = chatViewModel::deleteMessage,
@@ -1265,6 +1266,16 @@ private fun AuthenticatedPulseChatApp(
                                                         }
                                                     }
                                                 },
+                                                mutedStatusUserIds = chatExtras.mutedStatusUserIds,
+                                                onToggleMuteStatusUser = { uid, name ->
+                                                    scope.launch {
+                                                        val muted = chatExtrasStore.toggleStatusMuted(currentUserId, uid)
+                                                        viewModel.notifyMessage(
+                                                            if (muted) "Muted status updates from $name"
+                                                            else "Unmuted status updates from $name"
+                                                        )
+                                                    }
+                                                },
                                                 onNotify = viewModel::notifyMessage
                                             )
                                         }
@@ -1284,6 +1295,19 @@ private fun AuthenticatedPulseChatApp(
                                                 },
                                                 onMessagePeer = { peer ->
                                                     viewModel.startDirectChat(peer) { }
+                                                },
+                                                onSendQuickReplyToPeer = { peer, replyText ->
+                                                    val existingDirect = allChats.firstOrNull { room ->
+                                                        !room.isGroup && room.memberUids.contains(peer.userId)
+                                                    }
+                                                    if (existingDirect != null) {
+                                                        viewModel.sendTextMessage(existingDirect, replyText)
+                                                        viewModel.notifyMessage("Quick reply sent to ${peer.displayName}")
+                                                    } else {
+                                                        viewModel.startDirectChat(peer) {
+                                                            viewModel.notifyMessage("Chat opened — tap send to reply")
+                                                        }
+                                                    }
                                                 },
                                                 onDeleteEntry = viewModel::deleteCallHistoryEntry
                                             )
@@ -1468,6 +1492,16 @@ private fun MinimizedCallBanner(
                     .weight(1f)
                     .padding(horizontal = 10.dp)
             ) {
+                val qualityLevel = com.example.ui.components.resolveCallQualityLevel(
+                    status = session.callStatus,
+                    hasMedia = session.callStatus == CallStatus.CONNECTED
+                )
+                Surface(
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    color = Color(qualityLevel.colorHex),
+                    modifier = Modifier.size(8.dp)
+                ) {}
+                Spacer(modifier = Modifier.width(6.dp))
                 Icon(
                     imageVector = if (session.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Call,
                     contentDescription = null,

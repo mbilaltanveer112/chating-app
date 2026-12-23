@@ -76,6 +76,10 @@
             android:name=".notifications.ReminderAlarmReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".notifications.ScheduledMessageReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

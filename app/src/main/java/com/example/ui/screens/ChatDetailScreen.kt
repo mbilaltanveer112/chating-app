@@ -178,16 +178,23 @@ import androidx.compose.ui.text.AnnotatedString
 import com.example.data.local.ChatExtrasState
 import com.example.data.local.ChatExtrasStore
 import com.example.data.local.MessageReminderEntry
+import com.example.data.local.ScheduledMessageEntry
 import com.example.notifications.ReminderNotificationScheduler
+import com.example.notifications.ScheduledMessageScheduler
 import androidx.compose.material.icons.rounded.Poll
 import android.os.Build
 import com.example.ui.components.AttachmentTile
+import com.example.ui.components.ChatDetailAttachmentSheet
 import com.example.ui.components.ChatExportHelper
 import com.example.ui.components.ChatTimestampAndTicks
 import com.example.ui.components.ClickableMessageText
 import com.example.ui.components.CreatePollBottomSheet
 import com.example.ui.components.GroupMentionSuggestionsBar
 import com.example.ui.components.PollMessageBubble
+import com.example.ui.components.RichComposerFormattingBar
+import com.example.ui.components.ScheduleMessageBottomSheet
+import com.example.ui.components.ScheduledMessagesQueueSheet
+import com.example.ui.components.applyFormatMarker
 import com.example.ui.components.applyMentionSelection
 import com.example.ui.components.buildMentionCandidates
 import com.example.ui.components.extractActiveMentionQuery
@@ -321,6 +328,7 @@ fun ChatDetailScreen(
     onSetEditingMessage: (ChatMessage?) -> Unit = {},
     onSubmitEditMessage: (ChatRoom, ChatMessage, String) -> Unit = { _, _, _ -> },
     onSetForward: (ChatMessage?) -> Unit,
+    onSetForwardBatch: (List<ChatMessage>) -> Unit = { list -> list.firstOrNull()?.let(onSetForward) },
     onConfirmForward: (ChatRoom) -> Unit,
     onToggleReaction: (String, ChatMessage, String) -> Unit,
     onDeleteMessage: (String, String) -> Unit,
@@ -449,6 +457,10 @@ fun ChatDetailScreen(
     var pendingCustomStickerPackId by remember { mutableStateOf<String?>(null) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showCreatePollSheet by remember { mutableStateOf(false) }
+    var showFormattingBar by remember { mutableStateOf(false) }
+    var showScheduleSheet by remember { mutableStateOf(false) }
+    var showScheduledQueueSheet by remember { mutableStateOf(false) }
+    var editingScheduledEntry by remember { mutableStateOf<ScheduledMessageEntry?>(null) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -1186,9 +1198,15 @@ fun ChatDetailScreen(
                             selectedMessageIds = emptySet()
                         },
                         onForwardSelected = {
-                            val first = selectedMessages.firstOrNull { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
-                            if (first != null) {
-                                onSetForward(first)
+                            val forwardable = selectedMessages.filter {
+                                !it.deleted && !it.viewOnce && it.decryptionError.isBlank()
+                            }
+                            if (forwardable.isNotEmpty()) {
+                                if (forwardable.size == 1) {
+                                    onSetForward(forwardable.first())
+                                } else {
+                                    onSetForwardBatch(forwardable)
+                                }
                             }
                             selectedMessageIds = emptySet()
                         },
@@ -1677,6 +1695,69 @@ fun ChatDetailScreen(
                                 }
                             }
                         )
+                    }
+                }
+                val chatScheduledMessages = remember(chatExtras.scheduledMessagesById, chat?.id, chatId) {
+                    val activeId = chat?.id ?: chatId
+                    chatExtras.scheduledMessagesById.values
+                        .filter { it.chatId == activeId }
+                        .sortedBy { it.scheduledAtEpochMs }
+                }
+                LaunchedEffect(chatScheduledMessages, chat?.id) {
+                    val activeRoom = chat ?: return@LaunchedEffect
+                    while (chatScheduledMessages.isNotEmpty()) {
+                        val now = System.currentTimeMillis()
+                        val due = chatScheduledMessages.filter { it.scheduledAtEpochMs <= now }
+                        if (due.isNotEmpty()) {
+                            due.forEach { entry ->
+                                onSendText(activeRoom, entry.text)
+                                chatExtrasStore.deleteScheduledMessage(currentUserId, entry.id)
+                                ScheduledMessageScheduler.cancel(context, entry.id)
+                            }
+                            onNotify(
+                                if (due.size == 1) "Scheduled message sent"
+                                else "${due.size} scheduled messages sent"
+                            )
+                            break
+                        }
+                        delay(10_000L)
+                    }
+                }
+                if (chatScheduledMessages.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showScheduledQueueSheet = true }
+                            .testTag("scheduled_messages_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = effectiveAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${chatScheduledMessages.size} scheduled message${if (chatScheduledMessages.size == 1) "" else "s"} queued",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "View",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = effectiveAccent
+                            )
+                        }
                     }
                 }
                 val hasLockedMessages = remember(messagesState) {
@@ -3249,6 +3330,21 @@ fun ChatDetailScreen(
                         )
                     }
 
+                    RichComposerFormattingBar(
+                        visible = showFormattingBar,
+                        accentColor = effectiveAccent,
+                        onApplyMarker = { marker ->
+                            val next = applyFormatMarker(inputText, marker)
+                            inputText = next
+                            chat?.let { room -> onComposerTextChanged(room.id, next) }
+                        },
+                        onOpenSchedule = {
+                            editingScheduledEntry = null
+                            showScheduleSheet = true
+                        },
+                        onDismiss = { showFormattingBar = false }
+                    )
+
                     // Floating WhatsApp-style Composer Bar directly over the chat wallpaper
                     WhatsAppComposerBar(
                         inputText = inputText,
@@ -3468,133 +3564,113 @@ fun ChatDetailScreen(
     }
     }
 
-    // Attachment Action Bottom Sheet
+    // Extracted Attachment Action Bottom Sheet
     if (showAttachSheet && chat != null) {
-        ModalBottomSheet(onDismissRequest = { showAttachSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "Share or Create",
-                    style = MaterialTheme.typography.titleLarge
+        ChatDetailAttachmentSheet(
+            isGroup = chat.isGroup,
+            onPickGallery = {
+                multiPhotoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    AttachmentTile(
-                        icon = Icons.Rounded.PhotoLibrary,
-                        label = "Gallery",
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("attach_gallery_photo_button"),
-                        onClick = {
-                            showAttachSheet = false
-                            multiPhotoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        }
-                    )
-                    AttachmentTile(
-                        icon = Icons.Rounded.CameraAlt,
-                        label = "Camera",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            showAttachSheet = false
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.CAMERA
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                val uri = MediaUtils.createCameraPhotoUri(context)
-                                cameraTempUri = uri
-                                cameraLauncher.launch(uri)
-                            } else {
-                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                            }
-                        }
-                    )
+            },
+            onOpenCamera = {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    val uri = MediaUtils.createCameraPhotoUri(context)
+                    cameraTempUri = uri
+                    cameraLauncher.launch(uri)
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    AttachmentTile(
-                        icon = Icons.Rounded.Videocam,
-                        label = "Video",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            showAttachSheet = false
-                            videoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                            )
-                        }
-                    )
-                    AttachmentTile(
-                        icon = Icons.Rounded.Description,
-                        label = "Document",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            showAttachSheet = false
-                            documentPicker.launch(arrayOf("*/*"))
-                        }
-                    )
+            },
+            onPickVideo = {
+                videoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+            },
+            onPickDocument = {
+                documentPicker.launch(arrayOf("*/*"))
+            },
+            onOpenLocation = { showLocationPinDialog = true },
+            onOpenQuickReply = { showQuickRepliesSheet = true },
+            onOpenSchedule = {
+                editingScheduledEntry = null
+                showScheduleSheet = true
+            },
+            onToggleFormattingBar = { showFormattingBar = !showFormattingBar },
+            onOpenCreatePoll = { showCreatePollSheet = true },
+            onDismiss = { showAttachSheet = false }
+        )
+    }
+
+    if (showScheduleSheet && chat != null) {
+        val activeRoom = chat
+        ScheduleMessageBottomSheet(
+            initialText = inputText,
+            existingEntry = editingScheduledEntry,
+            chatTitle = roomTitle,
+            onConfirm = { text, scheduledAtMs ->
+                val id = editingScheduledEntry?.id
+                    ?: "sched_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val entry = ScheduledMessageEntry(
+                    id = id,
+                    chatId = activeRoom.id,
+                    chatTitle = roomTitle,
+                    text = text,
+                    scheduledAtEpochMs = scheduledAtMs
+                )
+                val wasEditing = editingScheduledEntry != null
+                showScheduleSheet = false
+                editingScheduledEntry = null
+                if (!wasEditing && inputText.trim() == text.trim()) {
+                    inputText = ""
+                    onComposerTextChanged(activeRoom.id, "")
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    AttachmentTile(
-                        icon = Icons.Rounded.LocationOn,
-                        label = "Location",
-                        highlight = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("attach_location_pin_button"),
-                        onClick = {
-                            showAttachSheet = false
-                            showLocationPinDialog = true
-                        }
-                    )
-                    AttachmentTile(
-                        icon = Icons.Rounded.FlashOn,
-                        label = "Quick Reply",
-                        highlight = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("attach_quick_reply_button"),
-                        onClick = {
-                            showAttachSheet = false
-                            showQuickRepliesSheet = true
-                        }
-                    )
+                scope.launch {
+                    chatExtrasStore.upsertScheduledMessage(currentUserId, entry)
+                    ScheduledMessageScheduler.schedule(context, currentUserId, entry)
+                    onNotify(if (wasEditing) "Schedule updated" else "Message scheduled")
                 }
-                if (chat.isGroup) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        AttachmentTile(
-                            icon = Icons.Rounded.Poll,
-                            label = "Poll",
-                            highlight = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("attach_poll_button"),
-                            onClick = {
-                                showAttachSheet = false
-                                showCreatePollSheet = true
-                            }
-                        )
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
-                }
+            },
+            onDismiss = {
+                showScheduleSheet = false
+                editingScheduledEntry = null
             }
-        }
+        )
+    }
+
+    if (showScheduledQueueSheet && chat != null) {
+        val activeRoom = chat
+        val queueItems = chatExtras.scheduledMessagesById.values
+            .filter { it.chatId == activeRoom.id }
+            .sortedBy { it.scheduledAtEpochMs }
+        ScheduledMessagesQueueSheet(
+            items = queueItems,
+            onSendNow = { entry ->
+                onSendText(activeRoom, entry.text)
+                scope.launch {
+                    chatExtrasStore.deleteScheduledMessage(currentUserId, entry.id)
+                    ScheduledMessageScheduler.cancel(context, entry.id)
+                }
+                onNotify("Scheduled message sent")
+            },
+            onEdit = { entry ->
+                showScheduledQueueSheet = false
+                editingScheduledEntry = entry
+                showScheduleSheet = true
+            },
+            onCancel = { entry ->
+                scope.launch {
+                    chatExtrasStore.deleteScheduledMessage(currentUserId, entry.id)
+                    ScheduledMessageScheduler.cancel(context, entry.id)
+                }
+                onNotify("Scheduled message canceled")
+            },
+            onDismiss = { showScheduledQueueSheet = false }
+        )
     }
 
     if (showCreatePollSheet && chat != null) {
