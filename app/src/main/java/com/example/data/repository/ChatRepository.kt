@@ -698,10 +698,13 @@ class ChatRepository(
         val chatId = "grp_${UUID.randomUUID().toString().replace("-", "").take(20)}"
         val cleanTitle = title.trim().ifBlank { "New Group" }.take(80)
 
+        val inviteCode = UUID.randomUUID().toString().replace("-", "").take(12)
         val payload = mapOf(
             "type" to "group",
             "title" to cleanTitle,
             "description" to "",
+            "avatarData" to "",
+            "inviteCode" to inviteCode,
             "memberUids" to memberUids,
             "memberNames" to memberNames,
             "adminUids" to listOf(uid),
@@ -1527,6 +1530,224 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
     }
 
+    suspend fun updateGroupAvatar(chatId: String, avatarData: String): Result<Unit> = runCatching {
+        requireUserId()
+        require(avatarData.length <= 250_000) { "Group photo is too large" }
+        db.collection("chats").document(chatId)
+            .update(
+                mapOf(
+                    "avatarData" to avatarData,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
+    }
+
+    suspend fun ensureOrResetGroupInviteCode(
+        chat: ChatRoom,
+        forceReset: Boolean = false
+    ): Result<String> = runCatching {
+        val uid = requireUserId()
+        val oldCode = chat.inviteCode.trim()
+        val code = if (!forceReset && oldCode.length >= 6) {
+            oldCode
+        } else {
+            UUID.randomUUID().toString().replace("-", "").take(12)
+        }
+        val chatUpdates = mapOf(
+            "inviteCode" to code,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (code != oldCode || forceReset) {
+            db.collection("chats").document(chat.id).update(chatUpdates).await()
+            if (oldCode.isNotBlank() && oldCode != code) {
+                runCatching { db.collection("group_invites").document(oldCode).delete().await() }
+            }
+        }
+        db.collection("group_invites").document(code).set(
+            mapOf(
+                "code" to code,
+                "chatId" to chat.id,
+                "title" to chat.title.ifBlank { "Group Chat" }.take(80),
+                "description" to chat.description.take(300),
+                "memberCount" to chat.memberUids.size.coerceIn(1, 20),
+                "createdBy" to uid,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+        code
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.WRITE, "group_invites")
+    }
+
+    suspend fun joinGroupByInviteCode(
+        inviteCode: String,
+        currentUser: PublicProfile
+    ): Result<String> = runCatching {
+        val uid = requireUserId()
+        val cleanCode = inviteCode.trim()
+            .removePrefix("pulsechat://group/")
+            .substringAfterLast("/")
+            .trim()
+        require(cleanCode.length >= 6) { "Enter a valid invite code" }
+        val inviteSnap = db.collection("group_invites").document(cleanCode).get().await()
+        require(inviteSnap.exists()) { "Invite link is invalid or expired" }
+        val chatId = inviteSnap.getString("chatId").orEmpty()
+        require(chatId.isNotBlank()) { "Invite link is missing group information" }
+
+        val displayName = currentUser.displayName.ifBlank { currentUser.handle.ifBlank { "Member" } }
+        val chatRef = db.collection("chats").document(chatId)
+        db.runTransaction { tx ->
+            val snap = tx.get(chatRef)
+            if (!snap.exists()) throw IllegalStateException("This group no longer exists")
+            val activeCode = snap.getString("inviteCode").orEmpty()
+            if (activeCode != cleanCode) throw IllegalStateException("This invite link was reset")
+            @Suppress("UNCHECKED_CAST")
+            val existingMembers = (snap.get("memberUids") as? List<String>).orEmpty()
+            if (existingMembers.contains(uid)) return@runTransaction
+            if (existingMembers.size >= 20) throw IllegalStateException("This group is full (20 members max)")
+            @Suppress("UNCHECKED_CAST")
+            val existingNames = (snap.get("memberNames") as? Map<String, String>).orEmpty().toMutableMap()
+            existingNames[uid] = displayName
+            tx.update(
+                chatRef,
+                mapOf(
+                    "memberUids" to (existingMembers + uid).distinct(),
+                    "memberNames" to existingNames,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+        }.await()
+        chatId
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "group_invites")
+    }
+
+    suspend fun transferGroupOwnership(
+        chat: ChatRoom,
+        newOwnerUid: String
+    ): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        require(chat.isGroup && chat.createdBy == uid) { "Only the group owner can transfer ownership" }
+        require(newOwnerUid != uid && newOwnerUid in chat.memberUids) { "Select a current group member" }
+        val nextAdmins = (chat.adminUids + newOwnerUid).filter { it.isNotBlank() && it in chat.memberUids }.distinct().take(20)
+        db.collection("chats").document(chat.id)
+            .update(
+                mapOf(
+                    "createdBy" to newOwnerUid,
+                    "adminUids" to nextAdmins,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/${chat.id}")
+    }
+
+    suspend fun leaveGroup(chat: ChatRoom): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        require(chat.isGroup) { "You can only leave group chats" }
+        require(chat.createdBy != uid) { "Transfer ownership to another member before leaving" }
+        val nextMembers = chat.memberUids.filterNot { it == uid }
+        val nextNames = chat.memberNames.filterKeys { it != uid }
+        val nextAdmins = chat.adminUids.filterNot { it == uid }
+        val updates = mutableMapOf<String, Any>(
+            "memberUids" to nextMembers,
+            "memberNames" to nextNames,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (chat.adminUids.contains(uid)) {
+            updates["adminUids"] = nextAdmins
+        }
+        db.collection("chats").document(chat.id).update(updates).await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/${chat.id}")
+    }
+
+    override suspend fun sendPoll(
+        chatId: String,
+        memberUids: List<String>,
+        senderName: String,
+        question: String,
+        options: List<String>,
+        allowMultiple: Boolean
+    ): Result<String> = runCatching {
+        val uid = requireUserId()
+        val cleanQuestion = question.trim().take(240)
+        val cleanOptions = options.map { it.trim().take(80) }.filter { it.isNotEmpty() }.distinct().take(8)
+        require(cleanQuestion.isNotEmpty()) { "Poll question cannot be empty" }
+        require(cleanOptions.size >= 2) { "Add at least 2 poll options" }
+        val messageId = "poll_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val msgRef = db.collection("chats").document(chatId).collection("messages").document(messageId)
+        val payload = mapOf(
+            "chatId" to chatId,
+            "senderId" to uid,
+            "senderName" to senderName.trim().ifBlank { "Member" }.take(50),
+            "memberUids" to memberUids.distinct().take(20),
+            "type" to MessageType.POLL.wireValue,
+            "text" to cleanQuestion,
+            "pollQuestion" to cleanQuestion,
+            "pollOptions" to cleanOptions,
+            "pollVotes" to emptyMap<String, String>(),
+            "pollAllowMultiple" to allowMultiple,
+            "deliveredByUids" to listOf(uid),
+            "deliveredTimestamps" to mapOf(uid to FieldValue.serverTimestamp()),
+            "readByUids" to listOf(uid),
+            "deleted" to false,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        msgRef.set(payload).await()
+        db.collection("chats").document(chatId).update(
+            mapOf(
+                "lastMessageText" to "Poll: $cleanQuestion".take(300),
+                "lastMessageType" to MessageType.POLL.wireValue,
+                "lastMessageSenderId" to uid,
+                "lastMessageAt" to FieldValue.serverTimestamp(),
+                "deliveredByUids" to listOf(uid),
+                "readByUids" to listOf(uid),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+        messageId
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.CREATE, "chats/$chatId/messages")
+    }
+
+    override suspend fun votePoll(
+        chatId: String,
+        messageId: String,
+        selectedIndices: Set<Int>
+    ): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        val encoded = selectedIndices.filter { it >= 0 }.sorted().joinToString(",")
+        db.collection("chats").document(chatId)
+            .collection("messages").document(messageId)
+            .update(
+                mapOf(
+                    "pollVotes.$uid" to encoded,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/$messageId")
+    }
+
     private fun buildPreviewText(
         type: MessageType,
         text: String,
@@ -1553,6 +1774,7 @@ class ChatRepository(
             MessageType.DOCUMENT -> if (fileName.isNotBlank()) "Document: $fileName" else "Document"
             MessageType.CALL -> text.ifBlank { "Call" }
             MessageType.SYSTEM -> text.ifBlank { "Security notice" }
+            MessageType.POLL -> if (text.isNotBlank()) "Poll: $text" else "Poll"
         }
     }
 

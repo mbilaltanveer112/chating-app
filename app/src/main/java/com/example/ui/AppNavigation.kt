@@ -817,9 +817,19 @@ private fun AuthenticatedPulseChatApp(
                                 },
                                 onRenameGroup = viewModel::renameGroupChat,
                                 onUpdateGroupDescription = viewModel::updateGroupDescription,
+                                onUpdateGroupAvatar = viewModel::updateGroupAvatar,
                                 onSetGroupMemberAdmin = viewModel::setGroupMemberAdmin,
                                 onAddGroupMembers = viewModel::addGroupMembers,
                                 onRemoveGroupMember = viewModel::removeGroupMember,
+                                onEnsureGroupInviteCode = viewModel::ensureOrResetGroupInviteCode,
+                                onTransferGroupOwnership = viewModel::transferGroupOwnership,
+                                onLeaveGroup = { room ->
+                                    viewModel.leaveGroup(room) {
+                                        viewModel.closeChat()
+                                    }
+                                },
+                                onSendPoll = chatViewModel::sendPoll,
+                                onVotePoll = chatViewModel::votePoll,
                                 onNotify = viewModel::notifyMessage
                             )
                         }
@@ -846,12 +856,21 @@ private fun AuthenticatedPulseChatApp(
                             onUpdateReminder = { updated ->
                                 navScope.launch {
                                     chatExtrasStore.setMessageReminder(currentUserId, updated)
+                                    com.example.notifications.ReminderNotificationScheduler.scheduleReminder(
+                                        context,
+                                        currentUserId,
+                                        updated
+                                    )
                                     viewModel.notifyMessage("Reminder updated")
                                 }
                             },
                             onClearReminder = { msgId ->
                                 navScope.launch {
                                     chatExtrasStore.clearMessageReminder(currentUserId, msgId)
+                                    com.example.notifications.ReminderNotificationScheduler.cancelReminder(
+                                        context,
+                                        msgId
+                                    )
                                     viewModel.notifyMessage("Reminder cleared")
                                 }
                             },
@@ -1162,6 +1181,11 @@ private fun AuthenticatedPulseChatApp(
                                                     showGlobalStarredScreen = true
                                                 },
                                                 onDeleteChat = { room -> viewModel.deleteChat(room.id) },
+                                                onJoinGroupByCode = { code ->
+                                                    viewModel.joinGroupByInviteCode(code) { chatId ->
+                                                        viewModel.openChat(chatId)
+                                                    }
+                                                },
                                                 onUpdateChatTheme = { room, theme ->
                                                     viewModel.updateChatTheme(room.id, theme)
                                                 },

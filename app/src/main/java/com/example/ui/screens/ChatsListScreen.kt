@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -90,6 +91,7 @@ import com.example.ui.components.ArchiveInactiveChatsBottomSheet
 import com.example.ui.components.ChatCategoryBadge
 import com.example.ui.components.ChatsListSkeleton
 import com.example.ui.components.ChatThemeBottomSheet
+import com.example.ui.components.JoinGroupByCodeDialog
 import com.example.ui.components.TypingDots
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.ChatAccentOption
@@ -131,11 +133,13 @@ fun ChatsListScreen(
     onOpenGlobalStarred: () -> Unit = {},
     onDeleteChat: (ChatRoom) -> Unit,
     onUpdateChatTheme: (ChatRoom, ChatThemePreference?) -> Unit = { _, _ -> },
+    onJoinGroupByCode: (String) -> Unit = {},
     onNewChatClick: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     var selectedTabFilter by remember { mutableStateOf(ChatListFilter.INBOX) }
     var showArchiveManager by remember { mutableStateOf(false) }
+    var showJoinGroupDialog by remember { mutableStateOf(false) }
     var themeSheetRoom by remember { mutableStateOf<ChatRoom?>(null) }
     val activeFilter = if (showArchived) ChatListFilter.ARCHIVED else selectedTabFilter
 
@@ -239,6 +243,18 @@ fun ChatsListScreen(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { showJoinGroupDialog = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("join_group_invite_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GroupAdd,
+                            contentDescription = "Join group with invite code",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(
                         onClick = onOpenGlobalStarred,
                         modifier = Modifier
@@ -754,6 +770,16 @@ fun ChatsListScreen(
             onDismiss = { themeSheetRoom = null }
         )
     }
+
+    if (showJoinGroupDialog) {
+        JoinGroupByCodeDialog(
+            onJoin = { code ->
+                showJoinGroupDialog = false
+                onJoinGroupByCode(code)
+            },
+            onDismiss = { showJoinGroupDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1195,8 +1221,8 @@ private fun ChatRoomListItem(
             ) {
                 UserAvatar(
                     name = roomTitle,
-                    avatarData = otherProfile?.avatarData.orEmpty(),
-                    photoUrl = otherProfile?.photoUrl.orEmpty(),
+                    avatarData = if (room.isGroup) room.avatarData else otherProfile?.avatarData.orEmpty(),
+                    photoUrl = if (room.isGroup) "" else otherProfile?.photoUrl.orEmpty(),
                     isOnline = isPeerOnline,
                     isGroup = room.isGroup,
                     size = 48.dp

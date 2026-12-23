@@ -101,6 +101,21 @@ interface ChatMessageDataSource {
         durationSeconds: Long
     ): Result<Unit>
 
+    suspend fun sendPoll(
+        chatId: String,
+        memberUids: List<String>,
+        senderName: String,
+        question: String,
+        options: List<String>,
+        allowMultiple: Boolean = false
+    ): Result<String> = Result.failure(UnsupportedOperationException("Polls unavailable"))
+
+    suspend fun votePoll(
+        chatId: String,
+        messageId: String,
+        selectedIndices: Set<Int>
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Polls unavailable"))
+
     companion object {
         const val DEFAULT_PAGE_SIZE = 30
     }

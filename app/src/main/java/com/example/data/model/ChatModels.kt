@@ -15,7 +15,8 @@ enum class MessageType(val wireValue: String) {
     VOICE("voice"),
     AI_IMAGE("ai_image"),
     CALL("call"),
-    SYSTEM("system");
+    SYSTEM("system"),
+    POLL("poll");
 
     companion object {
         fun fromWire(value: String): MessageType =
@@ -69,6 +70,8 @@ data class ChatRoom(
     val type: String = "direct",
     val title: String = "",
     val description: String = "",
+    val avatarData: String = "",
+    val inviteCode: String = "",
     val memberUids: List<String> = emptyList(),
     val memberNames: Map<String, String> = emptyMap(),
     val adminUids: List<String> = emptyList(),
@@ -248,11 +251,31 @@ data class ChatMessage(
     val viewOnceOpenedByUids: List<String> = emptyList(),
     val viewOnceOpenedTimestamps: Map<String, Timestamp> = emptyMap(),
     val viewOnceExpired: Boolean = false,
+    val pollQuestion: String = "",
+    val pollOptions: List<String> = emptyList(),
+    val pollVotes: Map<String, String> = emptyMap(),
+    val pollAllowMultiple: Boolean = false,
     @get:Exclude val decryptionError: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     val messageType: MessageType get() = MessageType.fromWire(type)
+
+    fun pollVotesForUser(uid: String): Set<Int> {
+        val raw = pollVotes[uid].orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.split(",").mapNotNull { it.trim().toIntOrNull() }
+            .filter { it in pollOptions.indices }
+            .toSet()
+    }
+
+    fun pollOptionVoteCount(optionIndex: Int): Int =
+        pollVotes.values.count { raw ->
+            raw.split(",").any { it.trim().toIntOrNull() == optionIndex }
+        }
+
+    fun totalPollVoters(): Int =
+        pollVotes.count { (_, raw) -> raw.isNotBlank() }
 
     @get:Exclude
     val isServerManagedEncrypted: Boolean

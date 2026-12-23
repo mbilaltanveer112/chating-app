@@ -1740,6 +1740,182 @@ test("Group Info & Admin Controls: description, promote/demote, promoted admin a
   );
 });
 
+test("Group Invites, avatar update, leave group, and ownership transfer follow zero-trust rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const grpId = "grp_invite_transfer_1";
+  const inviteCode = "abc123def456";
+
+  // Seed group with Alice (owner) and Bob (member)
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).set({
+      type: "group",
+      title: "Weekend Crew",
+      description: "Trip planning",
+      avatarData: "",
+      inviteCode,
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      adminUids: [ALICE_UID],
+      createdBy: ALICE_UID,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Admin Alice updates custom group avatar
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      avatarData: "data:image/jpeg;base64,/9j/4AAQ",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-admin Bob cannot update group avatar
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      avatarData: "data:image/jpeg;base64,BAD",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Member creates invite lookup doc; listing all invites is forbidden
+  await assertSucceeds(
+    aliceDb.collection("group_invites").doc(inviteCode).set({
+      code: inviteCode,
+      chatId: grpId,
+      title: "Weekend Crew",
+      description: "Trip planning",
+      memberCount: 2,
+      createdBy: ALICE_UID,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(charlieDb.collection("group_invites").get());
+  await assertSucceeds(charlieDb.collection("group_invites").doc(inviteCode).get());
+
+  // Charlie joins group using active invite code
+  await assertSucceeds(
+    charlieDb.collection("chats").doc(grpId).update({
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-owner Bob cannot transfer ownership
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      createdBy: BOB_UID,
+      adminUids: [ALICE_UID, BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-owner Charlie leaves voluntarily
+  await assertSucceeds(
+    charlieDb.collection("chats").doc(grpId).update({
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Owner Alice transfers ownership to Bob
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      createdBy: BOB_UID,
+      adminUids: [ALICE_UID, BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Former owner Alice (now non-owner) can leave voluntarily
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      memberUids: [BOB_UID],
+      memberNames: { [BOB_UID]: "Bob" },
+      adminUids: [BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
+test("Polls: members create polls and update only their own pollVotes entry", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const grpId = "grp_polls_1";
+  const pollId = "poll_msg_1";
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).set({
+      type: "group",
+      title: "Lunch Squad",
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      adminUids: [ALICE_UID],
+      createdBy: ALICE_UID,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).collection("messages").doc(pollId).set({
+      chatId: grpId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "poll",
+      text: "Where for lunch?",
+      pollQuestion: "Where for lunch?",
+      pollOptions: ["Tacos", "Ramen", "Pizza"],
+      pollVotes: {},
+      pollAllowMultiple: false,
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      deleted: false,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice votes option 0
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).collection("messages").doc(pollId).update({
+      [`pollVotes.${ALICE_UID}`]: "0",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob votes option 2
+  await assertSucceeds(
+    bobDb.collection("chats").doc(grpId).collection("messages").doc(pollId).update({
+      [`pollVotes.${BOB_UID}`]: "2",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob cannot overwrite Alice's vote
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).collection("messages").doc(pollId).update({
+      [`pollVotes.${ALICE_UID}`]: "1",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-member Charlie cannot vote
+  await assertFails(
+    charlieDb.collection("chats").doc(grpId).collection("messages").doc(pollId).update({
+      [`pollVotes.${CHARLIE_UID}`]: "0",
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
 
 
 

@@ -121,19 +121,23 @@ class ServerMessageRepository(
             Result.success(response.messageId)
         } catch (e: HttpException) {
             val msg = parseHttpError(e)
-            val isKeyMissing = e.code() == 503 ||
-                e.code() == 404 ||
+            val isServerEncryptionUnavailable = e.code() in listOf(404, 500, 502, 503, 504) ||
                 msg.contains("not configured", ignoreCase = true) ||
-                msg.contains("encryption key is unavailable", ignoreCase = true) ||
+                msg.contains("encryption key", ignoreCase = true) ||
+                msg.contains("master key", ignoreCase = true) ||
+                msg.contains("unavailable", ignoreCase = true) ||
                 msg.contains("MESSAGE_ENCRYPTION_MASTER_KEY", ignoreCase = true)
-            if (isKeyMissing) {
+            if (isServerEncryptionUnavailable) {
                 sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
                 Result.failure(ServerEncryptionUnavailableException(msg))
             } else {
                 Result.failure(IllegalStateException(msg))
             }
         } catch (e: IOException) {
-            Result.failure(IllegalStateException("Cannot reach encryption server. Check your connection."))
+            sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
+            Result.failure(
+                ServerEncryptionUnavailableException("Cannot reach encryption server. Switching to device encryption.")
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }

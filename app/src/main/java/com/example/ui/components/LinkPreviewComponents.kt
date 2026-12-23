@@ -135,6 +135,23 @@ fun buildMessageAnnotatedText(
             )
         }
     }
+    val mentionRegex = Regex("(?<=^|\\s)@[\\p{L}\\p{N}_.]{1,24}")
+    mentionRegex.findAll(text).forEach { match ->
+        val start = match.range.first
+        val end = match.range.last + 1
+        if (start in text.indices && end <= text.length &&
+            links.none { start < it.endIndex && end > it.startIndex }
+        ) {
+            addStyle(
+                style = SpanStyle(
+                    color = linkColor,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                start = start,
+                end = end
+            )
+        }
+    }
     val q = searchQuery.trim()
     if (q.isNotEmpty()) {
         val lowerText = text.lowercase()

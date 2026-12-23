@@ -1403,6 +1403,53 @@ class ChatViewModel(
         }
     }
 
+    fun sendPoll(
+        chat: ChatRoom,
+        question: String,
+        options: List<String>,
+        allowMultiple: Boolean
+    ) {
+        val cleanQuestion = question.trim()
+        val cleanOptions = options.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(8)
+        if (cleanQuestion.isEmpty()) {
+            emitError("Enter a poll question")
+            return
+        }
+        if (cleanOptions.size < 2) {
+            emitError("Add at least 2 poll options")
+            return
+        }
+        viewModelScope.launch {
+            dataSource.sendPoll(
+                chatId = chat.id,
+                memberUids = chat.memberUids,
+                senderName = senderDisplayNameProvider().trim().ifBlank { "Member" },
+                question = cleanQuestion,
+                options = cleanOptions,
+                allowMultiple = allowMultiple
+            ).onFailure { e ->
+                emitError(e.localizedMessage ?: "Could not create poll")
+            }
+        }
+    }
+
+    fun votePoll(chatId: String, message: ChatMessage, optionIndex: Int) {
+        if (optionIndex !in message.pollOptions.indices) return
+        val currentSelection = message.pollVotesForUser(currentUserId)
+        val nextSelection = if (message.pollAllowMultiple) {
+            if (optionIndex in currentSelection) currentSelection - optionIndex
+            else currentSelection + optionIndex
+        } else {
+            if (currentSelection == setOf(optionIndex)) emptySet() else setOf(optionIndex)
+        }
+        viewModelScope.launch {
+            dataSource.votePoll(chatId, message.id, nextSelection)
+                .onFailure { e ->
+                    emitError(e.localizedMessage ?: "Could not submit vote")
+                }
+        }
+    }
+
     fun deleteMessage(chatId: String, messageId: String) {
         val storagePath = (messagesState.value as? UiState.Success)?.data
             ?.firstOrNull { it.id == messageId }
@@ -1516,6 +1563,7 @@ class ChatViewModel(
             MessageType.VOICE -> "Voice note"
             MessageType.DOCUMENT -> if (r.mediaFileName.isNotBlank()) "Document: ${r.mediaFileName}" else "Document"
             MessageType.CALL -> r.text.ifBlank { "Call" }
+            MessageType.POLL -> "Poll: ${r.pollQuestion.ifBlank { r.text }}"
             MessageType.SYSTEM -> r.text.ifBlank { "Security notice" }
         }
     }.orEmpty()

@@ -213,6 +213,7 @@ object ChatExportHelper {
                     MessageType.VOICE -> "[Voice note]"
                     MessageType.DOCUMENT -> "[Document: ${msg.mediaFileName.ifBlank { "file" }}]"
                     MessageType.CALL -> "[Call] ${msg.displayText}".trim()
+                    MessageType.POLL -> "[Poll] ${msg.pollQuestion.ifBlank { msg.displayText }}".trim()
                     MessageType.SYSTEM -> msg.displayText
                     MessageType.TEXT -> msg.displayText
                 }

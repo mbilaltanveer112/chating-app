@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
@@ -38,6 +42,7 @@ import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -45,10 +50,12 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.RemoveModerator
 import androidx.compose.material.icons.rounded.Report
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Wallpaper
@@ -77,6 +84,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,10 +105,16 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRoom
 import com.example.data.model.MessageType
 import com.example.data.model.PublicProfile
+import com.example.ui.components.GroupInviteQrSheet
+import com.example.ui.components.LeaveGroupDialog
 import com.example.ui.components.LinkExtractor
+import com.example.ui.components.TransferOwnershipDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.ChatThemePreference
 import com.example.util.MediaUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Dedicated card-based Chat & Group Info screen displaying profile/bio details,
@@ -143,9 +157,14 @@ fun ChatInfoScreen(
     onStartDirectChatWithMember: (PublicProfile) -> Unit,
     onRenameGroup: (String) -> Unit,
     onUpdateGroupDescription: (String) -> Unit = {},
+    onUpdateGroupAvatar: (String) -> Unit = {},
     onSetGroupMemberAdmin: (String, Boolean) -> Unit = { _, _ -> },
     onAddGroupMembers: (List<PublicProfile>) -> Unit,
     onRemoveGroupMember: (String) -> Unit,
+    onEnsureGroupInviteCode: (Boolean, (String) -> Unit) -> Unit = { _, _ -> },
+    onTransferGroupOwnership: (String) -> Unit = {},
+    onLeaveGroup: () -> Unit = {},
+    onNotify: (String) -> Unit = {},
     onToggleBlock: () -> Unit,
     onOpenReport: () -> Unit,
     onExportChat: () -> Unit = {},
@@ -153,15 +172,40 @@ fun ChatInfoScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isGroupAdmin = chat.isGroupAdmin(currentUserId)
+    val isGroupOwner = chat.isGroup && chat.createdBy == currentUserId
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember(chat.title) { mutableStateOf(chat.title) }
     var showDescriptionDialog by remember { mutableStateOf(false) }
     var descriptionDraft by remember(chat.description) { mutableStateOf(chat.description) }
     var showAddMembersSheet by remember { mutableStateOf(false) }
+    var showInviteQrSheet by remember { mutableStateOf(false) }
+    var activeInviteCode by remember(chat.inviteCode) { mutableStateOf(chat.inviteCode) }
+    var isInviteLoading by remember { mutableStateOf(false) }
+    var showTransferDialog by remember { mutableStateOf(false) }
+    var showLeaveDialog by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<Pair<String, String>?>(null) }
     var memberMenuUid by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val groupAvatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null || !chat.isGroup || !isGroupAdmin) return@rememberLauncherForActivityResult
+        scope.launch {
+            val encoded = withContext(Dispatchers.IO) {
+                val bitmap = MediaUtils.uriToBitmap(context, uri, maxDimension = 320)
+                bitmap?.let { MediaUtils.encodeBitmapToBase64(it, maxDimension = 320, quality = 72) }
+            }
+            if (!encoded.isNullOrBlank() && encoded.length <= 245_000) {
+                onUpdateGroupAvatar(encoded)
+            } else {
+                onNotify("Could not load that image. Choose a smaller photo.")
+            }
+        }
+    }
 
     val mediaMessages = remember(messages) {
         messages.filter {
@@ -249,14 +293,48 @@ fun ChatInfoScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        UserAvatar(
-                            name = roomTitle,
-                            avatarData = otherProfile?.avatarData.orEmpty(),
-                            photoUrl = otherProfile?.photoUrl.orEmpty(),
-                            isOnline = peerVisibleOnline,
-                            isGroup = chat.isGroup,
-                            size = 86.dp
-                        )
+                        Box(contentAlignment = Alignment.BottomEnd) {
+                            UserAvatar(
+                                name = roomTitle,
+                                avatarData = if (chat.isGroup) chat.avatarData else otherProfile?.avatarData.orEmpty(),
+                                photoUrl = if (chat.isGroup) "" else otherProfile?.photoUrl.orEmpty(),
+                                isOnline = peerVisibleOnline,
+                                isGroup = chat.isGroup,
+                                size = 86.dp
+                            )
+                            if (chat.isGroup && isGroupAdmin) {
+                                Surface(
+                                    onClick = {
+                                        groupAvatarPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    shape = CircleShape,
+                                    color = accentColor,
+                                    shadowElevation = 2.dp,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("change_group_avatar_button")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CameraAlt,
+                                            contentDescription = "Change group photo",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (chat.isGroup && isGroupAdmin && chat.avatarData.isNotBlank()) {
+                            TextButton(
+                                onClick = { onUpdateGroupAvatar("") },
+                                modifier = Modifier.testTag("remove_group_avatar_button")
+                            ) {
+                                Text("Remove photo")
+                            }
+                        }
                         Text(
                             text = roomTitle,
                             style = MaterialTheme.typography.headlineSmall,
@@ -625,6 +703,33 @@ fun ChatInfoScreen(
                 }
             }
 
+            // Group Invite Link & QR Code Card
+            if (chat.isGroup) {
+                item(key = "group_invite_card") {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        InfoActionRow(
+                            icon = Icons.Rounded.QrCode2,
+                            title = "Invite link & QR code",
+                            subtitle = "Share a link or scannable card to invite people",
+                            tint = accentColor,
+                            onClick = {
+                                showInviteQrSheet = true
+                                isInviteLoading = true
+                                onEnsureGroupInviteCode(false) { code ->
+                                    activeInviteCode = code
+                                    isInviteLoading = false
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
             // Group Members Card
             if (chat.isGroup) {
                 item(key = "group_members_card") {
@@ -828,6 +933,27 @@ fun ChatInfoScreen(
                             )
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
                         }
+                        if (chat.isGroup && isGroupOwner && chat.memberUids.size > 1) {
+                            InfoActionRow(
+                                icon = Icons.Rounded.SwapHoriz,
+                                title = "Transfer ownership",
+                                subtitle = "Assign a new owner for this group",
+                                tint = MaterialTheme.colorScheme.primary,
+                                onClick = { showTransferDialog = true }
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                        }
+                        if (chat.isGroup) {
+                            InfoActionRow(
+                                icon = Icons.Rounded.Logout,
+                                title = "Leave group",
+                                subtitle = if (isGroupOwner) "Transfer ownership first to leave" else "Exit this group conversation",
+                                tint = MaterialTheme.colorScheme.error,
+                                isDestructive = true,
+                                onClick = { showLeaveDialog = true }
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                        }
                         InfoActionRow(
                             icon = Icons.Rounded.Delete,
                             title = "Delete chat",
@@ -967,6 +1093,50 @@ fun ChatInfoScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showInviteQrSheet && chat.isGroup) {
+        GroupInviteQrSheet(
+            chat = chat,
+            inviteCode = activeInviteCode,
+            isLoading = isInviteLoading,
+            isGroupAdmin = isGroupAdmin,
+            onResetInvite = {
+                isInviteLoading = true
+                onEnsureGroupInviteCode(true) { code ->
+                    activeInviteCode = code
+                    isInviteLoading = false
+                }
+            },
+            onNotify = onNotify,
+            onDismiss = { showInviteQrSheet = false }
+        )
+    }
+
+    if (showTransferDialog && chat.isGroup && isGroupOwner) {
+        TransferOwnershipDialog(
+            chat = chat,
+            currentUserId = currentUserId,
+            usersMap = usersMap,
+            onConfirm = { newOwnerUid ->
+                showTransferDialog = false
+                onTransferGroupOwnership(newOwnerUid)
+            },
+            onDismiss = { showTransferDialog = false }
+        )
+    }
+
+    if (showLeaveDialog && chat.isGroup) {
+        LeaveGroupDialog(
+            chatTitle = roomTitle,
+            isOwner = isGroupOwner,
+            onConfirmLeave = {
+                showLeaveDialog = false
+                onLeaveGroup()
+            },
+            onOpenTransfer = { showTransferDialog = true },
+            onDismiss = { showLeaveDialog = false }
         )
     }
 

@@ -1193,6 +1193,92 @@ class PulseChatViewModel(
         }
     }
 
+    fun updateGroupAvatar(chat: ChatRoom, avatarBase64: String) {
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId)) return
+        viewModelScope.launch {
+            chatRepository.updateGroupAvatar(chat.id, avatarBase64)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (avatarBase64.isBlank()) "Group photo removed" else "Group photo updated"
+                    )
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not update group photo")
+                }
+        }
+    }
+
+    fun ensureOrResetGroupInviteCode(
+        chat: ChatRoom,
+        forceReset: Boolean = false,
+        onResult: (String) -> Unit
+    ) {
+        if (!chat.isGroup) return
+        if (forceReset && !chat.isGroupAdmin(currentUserId)) {
+            _snackbarEvents.tryEmit("Only group admins can reset the invite link")
+            return
+        }
+        viewModelScope.launch {
+            chatRepository.ensureOrResetGroupInviteCode(chat, forceReset = forceReset)
+                .onSuccess { code ->
+                    if (forceReset) _snackbarEvents.tryEmit("Invite link reset")
+                    onResult(code)
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not load invite link")
+                }
+        }
+    }
+
+    fun joinGroupByInviteCode(code: String, onJoined: (String) -> Unit) {
+        viewModelScope.launch {
+            val me = currentPublicProfile()
+            chatRepository.joinGroupByInviteCode(code, me)
+                .onSuccess { chatId ->
+                    _snackbarEvents.tryEmit("Joined group")
+                    onJoined(chatId)
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not join group")
+                }
+        }
+    }
+
+    fun transferGroupOwnership(chat: ChatRoom, newOwnerUid: String) {
+        if (!chat.isGroup || chat.createdBy != currentUserId) {
+            _snackbarEvents.tryEmit("Only the group owner can transfer ownership")
+            return
+        }
+        viewModelScope.launch {
+            chatRepository.transferGroupOwnership(chat, newOwnerUid)
+                .onSuccess {
+                    val memberName = chat.memberNames[newOwnerUid].orEmpty().ifBlank { "Member" }
+                    _snackbarEvents.tryEmit("Ownership transferred to $memberName")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not transfer ownership")
+                }
+        }
+    }
+
+    fun leaveGroup(chat: ChatRoom, onLeft: () -> Unit) {
+        if (!chat.isGroup) return
+        if (chat.createdBy == currentUserId) {
+            _snackbarEvents.tryEmit("Transfer ownership before leaving the group")
+            return
+        }
+        viewModelScope.launch {
+            chatRepository.leaveGroup(chat)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Left ${chat.title.ifBlank { "group" }}")
+                    onLeft()
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not leave group")
+                }
+        }
+    }
+
     fun sendTextMessage(chat: ChatRoom, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
@@ -1353,6 +1439,7 @@ class PulseChatViewModel(
                     MessageType.VOICE -> "Voice note"
                     MessageType.DOCUMENT -> if (r.mediaFileName.isNotBlank()) "Document: ${r.mediaFileName}" else "Document"
                     MessageType.CALL -> r.text.ifBlank { "Call" }
+                    MessageType.POLL -> "Poll: ${r.pollQuestion.ifBlank { r.text }}"
                     MessageType.SYSTEM -> r.text.ifBlank { "Security notice" }
                 }
             }.orEmpty()
@@ -1418,6 +1505,7 @@ class PulseChatViewModel(
                     MessageType.VOICE -> "Voice note"
                     MessageType.DOCUMENT -> if (r.mediaFileName.isNotBlank()) "Document: ${r.mediaFileName}" else "Document"
                     MessageType.CALL -> r.text.ifBlank { "Call" }
+                    MessageType.POLL -> "Poll: ${r.pollQuestion.ifBlank { r.text }}"
                     MessageType.SYSTEM -> r.text.ifBlank { "Security notice" }
                 }
             }.orEmpty()

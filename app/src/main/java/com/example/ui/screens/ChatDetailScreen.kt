@@ -178,10 +178,19 @@ import androidx.compose.ui.text.AnnotatedString
 import com.example.data.local.ChatExtrasState
 import com.example.data.local.ChatExtrasStore
 import com.example.data.local.MessageReminderEntry
+import com.example.notifications.ReminderNotificationScheduler
+import androidx.compose.material.icons.rounded.Poll
+import android.os.Build
 import com.example.ui.components.AttachmentTile
 import com.example.ui.components.ChatExportHelper
 import com.example.ui.components.ChatTimestampAndTicks
 import com.example.ui.components.ClickableMessageText
+import com.example.ui.components.CreatePollBottomSheet
+import com.example.ui.components.GroupMentionSuggestionsBar
+import com.example.ui.components.PollMessageBubble
+import com.example.ui.components.applyMentionSelection
+import com.example.ui.components.buildMentionCandidates
+import com.example.ui.components.extractActiveMentionQuery
 import com.example.ui.components.LocationPinDialog
 import com.example.ui.components.MessageReminderSheet
 import com.example.ui.components.QuickRepliesBottomSheet
@@ -343,9 +352,15 @@ fun ChatDetailScreen(
     onStartDirectChatWithMember: (PublicProfile) -> Unit = {},
     onRenameGroup: (ChatRoom, String) -> Unit = { _, _ -> },
     onUpdateGroupDescription: (ChatRoom, String) -> Unit = { _, _ -> },
+    onUpdateGroupAvatar: (ChatRoom, String) -> Unit = { _, _ -> },
     onSetGroupMemberAdmin: (ChatRoom, String, Boolean) -> Unit = { _, _, _ -> },
     onAddGroupMembers: (ChatRoom, List<PublicProfile>) -> Unit = { _, _ -> },
     onRemoveGroupMember: (ChatRoom, String) -> Unit = { _, _ -> },
+    onEnsureGroupInviteCode: (ChatRoom, Boolean, (String) -> Unit) -> Unit = { _, _, _ -> },
+    onTransferGroupOwnership: (ChatRoom, String) -> Unit = { _, _ -> },
+    onLeaveGroup: (ChatRoom) -> Unit = {},
+    onSendPoll: (ChatRoom, String, List<String>, Boolean) -> Unit = { _, _, _, _ -> },
+    onVotePoll: (String, ChatMessage, Int) -> Unit = { _, _, _ -> },
     onSendViewOnceBitmap: (ChatRoom, Bitmap) -> Unit = { room, bmp -> onSendBitmap(room, bmp, "", false) },
     onSendViewOnceVoice: (
         chat: ChatRoom,
@@ -433,6 +448,14 @@ fun ChatDetailScreen(
     var pickerTab by remember { mutableStateOf(PickerTab.EMOJI) }
     var pendingCustomStickerPackId by remember { mutableStateOf<String?>(null) }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showCreatePollSheet by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            onNotify("Reminder saved. Enable notifications in Settings for alerts.")
+        }
+    }
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showCallMenu by remember { mutableStateOf(false) }
     var showThemeSheet by remember { mutableStateOf(false) }
@@ -1055,9 +1078,21 @@ fun ChatDetailScreen(
             },
             onRenameGroup = { newTitle -> onRenameGroup(activeChatRoom, newTitle) },
             onUpdateGroupDescription = { desc -> onUpdateGroupDescription(activeChatRoom, desc) },
+            onUpdateGroupAvatar = { avatarB64 -> onUpdateGroupAvatar(activeChatRoom, avatarB64) },
             onSetGroupMemberAdmin = { uid, promote -> onSetGroupMemberAdmin(activeChatRoom, uid, promote) },
             onAddGroupMembers = { members -> onAddGroupMembers(activeChatRoom, members) },
             onRemoveGroupMember = { uid -> onRemoveGroupMember(activeChatRoom, uid) },
+            onEnsureGroupInviteCode = { forceReset, cb ->
+                onEnsureGroupInviteCode(activeChatRoom, forceReset, cb)
+            },
+            onTransferGroupOwnership = { newOwnerUid ->
+                onTransferGroupOwnership(activeChatRoom, newOwnerUid)
+            },
+            onLeaveGroup = {
+                showChatInfo = false
+                onLeaveGroup(activeChatRoom)
+            },
+            onNotify = onNotify,
             onToggleBlock = {
                 if (isPeerBlocked && otherUid != null) {
                     onUnblockUser(otherUid, roomTitle)
@@ -2753,6 +2788,21 @@ fun ChatDetailScreen(
                                                                                 )
                                                                             }
                                                                         }
+                                                                        MessageType.POLL -> {
+                                                                            PollMessageBubble(
+                                                                                message = msg,
+                                                                                currentUserId = currentUserId,
+                                                                                accentColor = effectiveAccent,
+                                                                                textColor = textColor,
+                                                                                metaColor = metaColor,
+                                                                                isOutgoing = isFromMe && !useClassicLightChat,
+                                                                                onVoteOption = { optionIdx ->
+                                                                                    chat?.let { activeRoom ->
+                                                                                        onVotePoll(activeRoom.id, msg, optionIdx)
+                                                                                    }
+                                                                                }
+                                                                            )
+                                                                        }
                                                                         MessageType.SYSTEM -> {
                                                                             Text(
                                                                                 text = msg.text,
@@ -3176,6 +3226,29 @@ fun ChatDetailScreen(
                         }
                     }
 
+                    if (chat?.isGroup == true) {
+                        val activeRoom = chat
+                        val mentionCandidates = remember(activeRoom.memberUids, activeRoom.memberNames, usersMap, currentUserId) {
+                            buildMentionCandidates(
+                                memberUids = activeRoom.memberUids,
+                                memberNames = activeRoom.memberNames,
+                                usersMap = usersMap,
+                                currentUserId = currentUserId
+                            )
+                        }
+                        val mentionQuery = remember(inputText) { extractActiveMentionQuery(inputText) }
+                        GroupMentionSuggestionsBar(
+                            members = mentionCandidates,
+                            query = mentionQuery,
+                            accentColor = effectiveAccent,
+                            onSelectMember = { candidate ->
+                                val next = applyMentionSelection(inputText, candidate.displayName)
+                                inputText = next
+                                onComposerTextChanged(activeRoom.id, next)
+                            }
+                        )
+                    }
+
                     // Floating WhatsApp-style Composer Bar directly over the chat wallpaper
                     WhatsAppComposerBar(
                         inputText = inputText,
@@ -3500,8 +3573,39 @@ fun ChatDetailScreen(
                         }
                     )
                 }
+                if (chat.isGroup) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AttachmentTile(
+                            icon = Icons.Rounded.Poll,
+                            label = "Poll",
+                            highlight = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("attach_poll_button"),
+                            onClick = {
+                                showAttachSheet = false
+                                showCreatePollSheet = true
+                            }
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
             }
         }
+    }
+
+    if (showCreatePollSheet && chat != null) {
+        val activeRoom = chat
+        CreatePollBottomSheet(
+            onCreatePoll = { question, options, allowMultiple ->
+                showCreatePollSheet = false
+                onSendPoll(activeRoom, question, options, allowMultiple)
+            },
+            onDismiss = { showCreatePollSheet = false }
+        )
     }
 
     if (showQuickRepliesSheet && chat != null) {
@@ -3551,23 +3655,32 @@ fun ChatDetailScreen(
             previewText = pendingReminderMsg.displayText,
             existingReminderEpochMs = existing?.remindAtEpochMs,
             onSelectReminderTime = { remindAt ->
+                val entry = MessageReminderEntry(
+                    messageId = pendingReminderMsg.id,
+                    chatId = room.id,
+                    chatTitle = roomTitle,
+                    previewText = pendingReminderMsg.displayText.ifBlank { "Message" },
+                    remindAtEpochMs = remindAt
+                )
                 scope.launch {
                     chatExtrasStore.setMessageReminder(
                         userId = currentUserId,
-                        entry = MessageReminderEntry(
-                            messageId = pendingReminderMsg.id,
-                            chatId = room.id,
-                            chatTitle = roomTitle,
-                            previewText = pendingReminderMsg.displayText.ifBlank { "Message" },
-                            remindAtEpochMs = remindAt
-                        )
+                        entry = entry
                     )
-                    onNotify("Reminder saved to Starred & Reminders")
+                    ReminderNotificationScheduler.scheduleReminder(context, currentUserId, entry)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        onNotify("Reminder scheduled")
+                    }
                 }
             },
             onClearReminder = {
                 scope.launch {
                     chatExtrasStore.clearMessageReminder(currentUserId, pendingReminderMsg.id)
+                    ReminderNotificationScheduler.cancelReminder(context, pendingReminderMsg.id)
                     onNotify("Reminder cleared")
                 }
             },
