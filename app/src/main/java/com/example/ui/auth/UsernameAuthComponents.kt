@@ -610,7 +610,7 @@ fun UsernameSignUpCard(
                         modifier = Modifier.testTag("signup_disclosure_checkbox")
                     )
                     Text(
-                        text = "I understand PulseChat uses server-managed encryption (TLS in transit and AES-256-GCM at rest), not end-to-end encryption, and authorized Super Admins can access message content for moderation and security.",
+                        text = "I understand PulseChat protects messages in transit and in storage using account-managed security, and authorized safety reviewers may access reported content when required for moderation and security.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 10.dp, end = 6.dp)

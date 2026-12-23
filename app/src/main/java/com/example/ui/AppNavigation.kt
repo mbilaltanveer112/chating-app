@@ -816,6 +816,8 @@ private fun AuthenticatedPulseChatApp(
                                     viewModel.startDirectChat(profile) { }
                                 },
                                 onRenameGroup = viewModel::renameGroupChat,
+                                onUpdateGroupDescription = viewModel::updateGroupDescription,
+                                onSetGroupMemberAdmin = viewModel::setGroupMemberAdmin,
                                 onAddGroupMembers = viewModel::addGroupMembers,
                                 onRemoveGroupMember = viewModel::removeGroupMember,
                                 onNotify = viewModel::notifyMessage
@@ -839,6 +841,12 @@ private fun AuthenticatedPulseChatApp(
                                 navScope.launch {
                                     chatExtrasStore.removeStar(currentUserId, msgId)
                                     viewModel.notifyMessage("Removed from starred")
+                                }
+                            },
+                            onUpdateReminder = { updated ->
+                                navScope.launch {
+                                    chatExtrasStore.setMessageReminder(currentUserId, updated)
+                                    viewModel.notifyMessage("Reminder updated")
                                 }
                             },
                             onClearReminder = { msgId ->
@@ -993,12 +1001,12 @@ private fun AuthenticatedPulseChatApp(
                                                             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)
                                                         ) {
                                                             Text(
-                                                                text = "Encryption Policy Update (Not End-to-End)",
+                                                                text = "Encryption Policy Update",
                                                                 style = MaterialTheme.typography.labelLarge,
                                                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                                                             )
                                                             Text(
-                                                                text = "PulseChat now uses server-managed encryption (TLS + AES-256-GCM at rest). Verified Super Admins can access message content for moderation. Choose whether to migrate existing legacy chats:",
+                                                                text = "PulseChat protects messages in transit and on our servers. Authorized moderators can review reported content for safety. Choose whether to update your older chats:",
                                                                 style = MaterialTheme.typography.bodySmall,
                                                                 color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
                                                             )

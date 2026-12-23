@@ -342,6 +342,8 @@ fun ChatDetailScreen(
     onStartVideoCall: (ChatRoom, PublicProfile) -> Unit = { _, _ -> },
     onStartDirectChatWithMember: (PublicProfile) -> Unit = {},
     onRenameGroup: (ChatRoom, String) -> Unit = { _, _ -> },
+    onUpdateGroupDescription: (ChatRoom, String) -> Unit = { _, _ -> },
+    onSetGroupMemberAdmin: (ChatRoom, String, Boolean) -> Unit = { _, _, _ -> },
     onAddGroupMembers: (ChatRoom, List<PublicProfile>) -> Unit = { _, _ -> },
     onRemoveGroupMember: (ChatRoom, String) -> Unit = { _, _ -> },
     onSendViewOnceBitmap: (ChatRoom, Bitmap) -> Unit = { room, bmp -> onSendBitmap(room, bmp, "", false) },
@@ -634,6 +636,9 @@ fun ChatDetailScreen(
                 if (!stillPlaying && prog == 0f) {
                     pendingSeekByMessageId.remove(id)
                     playingMessageId = null
+                    if (activeViewOnceVoiceId == id) {
+                        activeViewOnceVoiceId = null
+                    }
                 }
             }
         }
@@ -1049,6 +1054,8 @@ fun ChatDetailScreen(
                 onStartDirectChatWithMember(profile)
             },
             onRenameGroup = { newTitle -> onRenameGroup(activeChatRoom, newTitle) },
+            onUpdateGroupDescription = { desc -> onUpdateGroupDescription(activeChatRoom, desc) },
+            onSetGroupMemberAdmin = { uid, promote -> onSetGroupMemberAdmin(activeChatRoom, uid, promote) },
             onAddGroupMembers = { members -> onAddGroupMembers(activeChatRoom, members) },
             onRemoveGroupMember = { uid -> onRemoveGroupMember(activeChatRoom, uid) },
             onToggleBlock = {
@@ -2543,7 +2550,11 @@ fun ChatDetailScreen(
                                                                                             return@ViewOnceMessageBubble
                                                                                         }
                                                                                         if (activeViewOnceVoiceId == msg.id) {
-                                                                                            onNotify("View once voice playback cannot be paused or replayed")
+                                                                                            onNotify("View once voice playback cannot be paused, sought, or replayed")
+                                                                                            return@ViewOnceMessageBubble
+                                                                                        }
+                                                                                        if (voicePlayer.isOneShotPlaying() || activeViewOnceVoiceId != null) {
+                                                                                            onNotify("Finish listening to the current View Once voice message first")
                                                                                             return@ViewOnceMessageBubble
                                                                                         }
                                                                                         if (!msg.canOpenViewOnce(currentUserId, chatExtras.consumedViewOnceMessageIds)) {
@@ -2616,6 +2627,10 @@ fun ChatDetailScreen(
                                                                                 isPlaying = isThisActive && isAudioPlaying,
                                                                                 progress = shownBubbleProgress,
                                                                                 onTogglePlay = {
+                                                                                    if (voicePlayer.isOneShotPlaying() || activeViewOnceVoiceId != null) {
+                                                                                        onNotify("Finish listening to the View Once voice message first")
+                                                                                        return@VoiceNoteContent
+                                                                                    }
                                                                                     isPreviewPlaying = false
                                                                                     val startAt = if (isThisActive) {
                                                                                         playingProgress
@@ -3223,6 +3238,10 @@ fun ChatDetailScreen(
                             }
                         },
                         onTogglePreviewRecording = {
+                            if (voicePlayer.isOneShotPlaying() || activeViewOnceVoiceId != null) {
+                                onNotify("Finish listening to the View Once voice message first")
+                                return@WhatsAppComposerBar
+                            }
                             val file = previewVoiceFile ?: return@WhatsAppComposerBar
                             playingMessageId = null
                             isAudioPlaying = false
@@ -3338,6 +3357,10 @@ fun ChatDetailScreen(
                                 Manifest.permission.RECORD_AUDIO
                             ) == PackageManager.PERMISSION_GRANTED
                             if (granted) {
+                                if (voicePlayer.isOneShotPlaying() || activeViewOnceVoiceId != null) {
+                                    onNotify("Finish listening to the View Once voice message first")
+                                    return@WhatsAppComposerBar
+                                }
                                 voicePlayer.stop()
                                 isPreviewPlaying = false
                                 previewProgress = 0f
@@ -3491,6 +3514,12 @@ fun ChatDetailScreen(
                 scope.launch {
                     chatExtrasStore.addQuickReply(currentUserId, snippet)
                     onNotify("Quick reply saved")
+                }
+            },
+            onUpdateReply = { oldText, newText ->
+                scope.launch {
+                    chatExtrasStore.updateQuickReply(currentUserId, oldText, newText)
+                    onNotify("Quick reply updated")
                 }
             },
             onDeleteReply = { snippet ->

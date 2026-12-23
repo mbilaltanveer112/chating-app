@@ -68,8 +68,10 @@ data class ChatRoom(
     @DocumentId val id: String = "",
     val type: String = "direct",
     val title: String = "",
+    val description: String = "",
     val memberUids: List<String> = emptyList(),
     val memberNames: Map<String, String> = emptyMap(),
+    val adminUids: List<String> = emptyList(),
     val createdBy: String = "",
     val lastMessageText: String = "",
     val lastMessageType: String = "text",
@@ -88,6 +90,13 @@ data class ChatRoom(
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     val isGroup: Boolean get() = type == "group"
+
+    fun isGroupAdmin(uid: String): Boolean =
+        isGroup && uid.isNotBlank() && (uid == createdBy || adminUids.contains(uid))
+
+    fun effectiveGroupAdmins(): Set<String> =
+        if (!isGroup) emptySet()
+        else (adminUids + createdBy).filter { it.isNotBlank() }.toSet()
 
     val disappearingOption: DisappearingTimerOption
         get() = DisappearingTimerOption.fromSeconds(disappearingDurationSeconds)

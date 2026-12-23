@@ -701,8 +701,10 @@ class ChatRepository(
         val payload = mapOf(
             "type" to "group",
             "title" to cleanTitle,
+            "description" to "",
             "memberUids" to memberUids,
             "memberNames" to memberNames,
+            "adminUids" to listOf(uid),
             "createdBy" to uid,
             "lastMessageText" to "${currentUser.displayName} created group \"$cleanTitle\"",
             "lastMessageType" to "text",
@@ -1460,22 +1462,64 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
     }
 
+    suspend fun updateGroupDescription(chatId: String, description: String): Result<Unit> = runCatching {
+        requireUserId()
+        val clean = description.trim().take(300)
+        db.collection("chats").document(chatId)
+            .update(
+                mapOf(
+                    "description" to clean,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
+    }
+
+    suspend fun setGroupMemberAdmin(
+        chatId: String,
+        targetUid: String,
+        promote: Boolean
+    ): Result<Unit> = runCatching {
+        requireUserId()
+        require(targetUid.isNotBlank()) { "Member ID cannot be empty" }
+        val op = if (promote) FieldValue.arrayUnion(targetUid) else FieldValue.arrayRemove(targetUid)
+        db.collection("chats").document(chatId)
+            .update(
+                mapOf(
+                    "adminUids" to op,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
+    }
+
     suspend fun updateGroupMembers(
         chatId: String,
         memberUids: List<String>,
-        memberNames: Map<String, String>
+        memberNames: Map<String, String>,
+        adminUids: List<String>? = null
     ): Result<Unit> = runCatching {
         val uid = requireUserId()
         val uniqueMembers = (memberUids + uid).distinct().take(20)
         val filteredNames = memberNames.filterKeys { it in uniqueMembers }
+        val updates = mutableMapOf<String, Any>(
+            "memberUids" to uniqueMembers,
+            "memberNames" to filteredNames,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (adminUids != null) {
+            updates["adminUids"] = adminUids.filter { it in uniqueMembers }.distinct().take(20)
+        }
         db.collection("chats").document(chatId)
-            .update(
-                mapOf(
-                    "memberUids" to uniqueMembers,
-                    "memberNames" to filteredNames,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
+            .update(updates)
             .await()
         Unit
     }.onFailure { e ->

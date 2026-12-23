@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
@@ -37,12 +38,14 @@ import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.RemoveModerator
 import androidx.compose.material.icons.rounded.Report
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
@@ -52,6 +55,8 @@ import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -137,6 +142,8 @@ fun ChatInfoScreen(
     onOpenRecoveryCode: () -> Unit,
     onStartDirectChatWithMember: (PublicProfile) -> Unit,
     onRenameGroup: (String) -> Unit,
+    onUpdateGroupDescription: (String) -> Unit = {},
+    onSetGroupMemberAdmin: (String, Boolean) -> Unit = { _, _ -> },
     onAddGroupMembers: (List<PublicProfile>) -> Unit,
     onRemoveGroupMember: (String) -> Unit,
     onToggleBlock: () -> Unit,
@@ -146,11 +153,14 @@ fun ChatInfoScreen(
 ) {
     BackHandler(onBack = onBack)
 
-    val isGroupCreator = chat.isGroup && chat.createdBy == currentUserId
+    val isGroupAdmin = chat.isGroupAdmin(currentUserId)
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember(chat.title) { mutableStateOf(chat.title) }
+    var showDescriptionDialog by remember { mutableStateOf(false) }
+    var descriptionDraft by remember(chat.description) { mutableStateOf(chat.description) }
     var showAddMembersSheet by remember { mutableStateOf(false) }
     var memberToRemove by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var memberMenuUid by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val mediaMessages = remember(messages) {
@@ -196,7 +206,7 @@ fun ChatInfoScreen(
                     }
                 },
                 actions = {
-                    if (isGroupCreator) {
+                    if (isGroupAdmin) {
                         IconButton(
                             onClick = {
                                 renameDraft = chat.title
@@ -270,6 +280,7 @@ fun ChatInfoScreen(
                             )
                         }
                         val bioText = otherProfile?.bio?.takeIf { !chat.isGroup && it.isNotBlank() }
+                        val groupDesc = chat.description.takeIf { chat.isGroup && it.isNotBlank() }
                         if (bioText != null) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -283,6 +294,51 @@ fun ChatInfoScreen(
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                 )
+                            }
+                        } else if (chat.isGroup && (groupDesc != null || isGroupAdmin)) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (isGroupAdmin) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    descriptionDraft = chat.description
+                                                    showDescriptionDialog = true
+                                                }
+                                                .testTag("chat_info_edit_group_description")
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = groupDesc ?: "Add group description",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (groupDesc != null) MaterialTheme.colorScheme.onSurface
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = if (isGroupAdmin) TextAlign.Start else TextAlign.Center,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isGroupAdmin) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Edit group description",
+                                            tint = accentColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -591,7 +647,7 @@ fun ChatInfoScreen(
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                if (isGroupCreator) {
+                                if (isGroupAdmin) {
                                     TextButton(
                                         onClick = { showAddMembersSheet = true },
                                         modifier = Modifier.testTag("group_add_members_button")
@@ -615,7 +671,8 @@ fun ChatInfoScreen(
                                     !chat.memberNames[uid].isNullOrBlank() -> chat.memberNames[uid].orEmpty()
                                     else -> "Member"
                                 }
-                                val isAdmin = uid == chat.createdBy
+                                val isOwner = uid == chat.createdBy
+                                val isMemberAdmin = chat.isGroupAdmin(uid)
                                 if (idx > 0) {
                                     HorizontalDivider(
                                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -651,13 +708,13 @@ fun ChatInfoScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            if (isAdmin) {
+                                            if (isMemberAdmin) {
                                                 Surface(
                                                     shape = RoundedCornerShape(6.dp),
-                                                    color = accentColor.copy(alpha = 0.14f)
+                                                    color = accentColor.copy(alpha = if (isOwner) 0.2f else 0.14f)
                                                 ) {
                                                     Text(
-                                                        text = "Admin",
+                                                        text = if (isOwner) "Owner" else "Admin",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = accentColor,
@@ -677,16 +734,60 @@ fun ChatInfoScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    if (isGroupCreator && uid != currentUserId) {
-                                        IconButton(
-                                            onClick = { memberToRemove = uid to displayName },
-                                            modifier = Modifier.testTag("remove_member_$uid")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.PersonRemove,
-                                                contentDescription = "Remove $displayName",
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
+                                    if (isGroupAdmin && uid != currentUserId && !isOwner) {
+                                        Box {
+                                            IconButton(
+                                                onClick = { memberMenuUid = uid },
+                                                modifier = Modifier.testTag("group_member_actions_$uid")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.MoreVert,
+                                                    contentDescription = "Manage $displayName"
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = memberMenuUid == uid,
+                                                onDismissRequest = { memberMenuUid = null }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(if (isMemberAdmin) "Remove admin" else "Make admin")
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = if (isMemberAdmin) Icons.Rounded.RemoveModerator else Icons.Rounded.AdminPanelSettings,
+                                                            contentDescription = null
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        memberMenuUid = null
+                                                        onSetGroupMemberAdmin(uid, !isMemberAdmin)
+                                                    },
+                                                    modifier = Modifier.testTag(
+                                                        if (isMemberAdmin) "demote_member_$uid" else "promote_member_$uid"
+                                                    )
+                                                )
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            text = "Remove from group",
+                                                            color = MaterialTheme.colorScheme.error
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.PersonRemove,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.error
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        memberMenuUid = null
+                                                        memberToRemove = uid to displayName
+                                                    },
+                                                    modifier = Modifier.testTag("remove_member_$uid")
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -772,6 +873,50 @@ fun ChatInfoScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDescriptionDialog) {
+        AlertDialog(
+            onDismissRequest = { showDescriptionDialog = false },
+            title = { Text("Group description") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = descriptionDraft,
+                        onValueChange = { descriptionDraft = it.take(300) },
+                        label = { Text("Description") },
+                        placeholder = { Text("Tell members what this group is about") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("group_description_input")
+                    )
+                    Text(
+                        text = "${descriptionDraft.length}/300",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.End)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateGroupDescription(descriptionDraft.trim())
+                        showDescriptionDialog = false
+                    },
+                    modifier = Modifier.testTag("group_description_save_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDescriptionDialog = false }) {
                     Text("Cancel")
                 }
             }

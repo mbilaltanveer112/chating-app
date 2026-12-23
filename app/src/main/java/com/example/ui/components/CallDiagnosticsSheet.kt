@@ -73,27 +73,27 @@ fun CallDiagnosticsSheet(
             }
 
             DiagnosticStatusCard(
-                title = "STUN Discovery Servers",
-                detail = "${diagnostics.stunServerCount} servers configured for direct peer connections.",
+                title = "Direct Connection Discovery",
+                detail = "${diagnostics.stunServerCount} routing endpoints ready for direct peer-to-peer calls.",
                 isHealthy = diagnostics.stunServerCount > 0
             )
 
             DiagnosticStatusCard(
                 title = if (diagnostics.turnConfigured) {
-                    "TURN Relay Configured (${diagnostics.turnServerCount})"
+                    "Relay Fallback Ready (${diagnostics.turnServerCount})"
                 } else {
-                    "TURN Relay Not Configured"
+                    "Relay Fallback Unavailable"
                 },
                 detail = if (diagnostics.turnConfigured) {
                     val hosts = diagnostics.turnHostSummaries.joinToString(", ")
                     val credsNote = if (diagnostics.turnCredentialsPresent) {
-                        "Credentials loaded."
+                        "Relay authentication ready."
                     } else {
-                        "No username/credential set."
+                        "Relay authentication missing."
                     }
-                    "Relay hosts: $hosts. $credsNote"
+                    "Active relay hosts: $hosts. $credsNote"
                 } else {
-                    "Calls work on Wi-Fi and open networks via STUN, but may drop on strict cellular or corporate firewalls until a TURN server is configured."
+                    "Calls connect smoothly on Wi-Fi and open networks, but may drop on strict cellular or office firewalls without a relay route."
                 },
                 isHealthy = diagnostics.turnConfigured && diagnostics.turnCredentialsPresent
             )
@@ -115,7 +115,7 @@ fun CallDiagnosticsSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Tip: If calls get stuck on Reconnecting over mobile data, switching briefly to Wi-Fi or adding TURN_SERVER_URL, TURN_USERNAME, and TURN_CREDENTIAL enables relay fallback.",
+                        text = "Tip: If a call stays on Reconnecting over mobile data, try switching to Wi-Fi or moving to an area with stronger signal.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

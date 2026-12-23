@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -65,12 +66,15 @@ fun QuickRepliesBottomSheet(
     replies: List<String>,
     onSelectReply: (String) -> Unit,
     onAddReply: (String) -> Unit,
+    onUpdateReply: (String, String) -> Unit = { _, _ -> },
     onDeleteReply: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptics = LocalHapticFeedback.current
     var draftSnippet by remember { mutableStateOf("") }
+    var editingOriginal by remember { mutableStateOf<String?>(null) }
+    var editingDraft by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -188,8 +192,25 @@ fun QuickRepliesBottomSheet(
                                     modifier = Modifier.weight(1f)
                                 )
                                 IconButton(
+                                    onClick = {
+                                        editingOriginal = snippet
+                                        editingDraft = snippet
+                                    },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("quick_reply_edit_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = "Edit quick reply",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
                                     onClick = { onDeleteReply(snippet) },
-                                    modifier = Modifier.size(48.dp)
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("quick_reply_delete_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.DeleteOutline,
@@ -203,6 +224,48 @@ fun QuickRepliesBottomSheet(
                 }
             }
         }
+    }
+
+    val pendingEdit = editingOriginal
+    if (pendingEdit != null) {
+        AlertDialog(
+            onDismissRequest = { editingOriginal = null },
+            title = { Text("Edit Quick Reply") },
+            text = {
+                OutlinedTextField(
+                    value = editingDraft,
+                    onValueChange = { if (it.length <= 160) editingDraft = it },
+                    label = { Text("Reply text") },
+                    singleLine = false,
+                    maxLines = 3,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("quick_reply_edit_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = editingDraft.trim()
+                        if (clean.isNotEmpty()) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onUpdateReply(pendingEdit, clean)
+                            editingOriginal = null
+                        }
+                    },
+                    enabled = editingDraft.trim().isNotEmpty(),
+                    modifier = Modifier.testTag("quick_reply_edit_save_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingOriginal = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

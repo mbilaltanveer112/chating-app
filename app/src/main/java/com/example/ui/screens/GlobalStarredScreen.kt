@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
@@ -52,6 +53,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ChatExtrasState
+import com.example.data.local.MessageReminderEntry
+import com.example.ui.components.MessageReminderSheet
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -66,6 +69,7 @@ fun GlobalStarredScreen(
     onBack: () -> Unit,
     onOpenChatById: (String) -> Unit,
     onRemoveStar: (String) -> Unit,
+    onUpdateReminder: (MessageReminderEntry) -> Unit = {},
     onClearReminder: (String) -> Unit,
     onNotify: (String) -> Unit
 ) {
@@ -74,6 +78,7 @@ fun GlobalStarredScreen(
     val clipboard = LocalClipboardManager.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
+    var editingReminder by remember { mutableStateOf<MessageReminderEntry?>(null) }
     val dateFormat = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
     val starredItems = remember(chatExtras.starredMetaByMessageId, searchQuery) {
@@ -311,13 +316,33 @@ fun GlobalStarredScreen(
                                         modifier = Modifier.weight(1f),
                                         verticalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Text(
-                                            text = item.chatTitle,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = item.chatTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isDue) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                ) {
+                                                    Text(
+                                                        text = "Due now",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
                                             text = item.previewText.ifBlank { "Message reminder" },
                                             style = MaterialTheme.typography.bodySmall,
@@ -331,8 +356,22 @@ fun GlobalStarredScreen(
                                         )
                                     }
                                     IconButton(
+                                        onClick = { editingReminder = item },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("reminder_edit_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Edit reminder",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
                                         onClick = { onClearReminder(item.messageId) },
-                                        modifier = Modifier.size(48.dp)
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("reminder_clear_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
@@ -347,6 +386,23 @@ fun GlobalStarredScreen(
                 }
             }
         }
+    }
+
+    val pendingReminder = editingReminder
+    if (pendingReminder != null) {
+        MessageReminderSheet(
+            previewText = pendingReminder.previewText,
+            existingReminderEpochMs = pendingReminder.remindAtEpochMs,
+            onSelectReminderTime = { nextEpochMs ->
+                onUpdateReminder(pendingReminder.copy(remindAtEpochMs = nextEpochMs))
+                editingReminder = null
+            },
+            onClearReminder = {
+                onClearReminder(pendingReminder.messageId)
+                editingReminder = null
+            },
+            onDismiss = { editingReminder = null }
+        )
     }
 }
 

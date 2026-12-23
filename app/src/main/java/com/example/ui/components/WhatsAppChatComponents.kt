@@ -772,6 +772,9 @@ fun WhatsAppComposerBar(
                 Surface(
                     shape = RoundedCornerShape(28.dp),
                     color = ChatIncomingWhite,
+                    border = if (viewOnceVoiceEnabled) {
+                        androidx.compose.foundation.BorderStroke(1.2.dp, actionButtonColor.copy(alpha = 0.65f))
+                    } else null,
                     shadowElevation = 1.5.dp,
                     modifier = Modifier
                         .weight(1f)
@@ -885,14 +888,15 @@ fun WhatsAppComposerBar(
                                 )
                                 Text(
                                     text = when {
-                                        isPreviewReady && isScrubbingPreview -> "Scrubbing"
-                                        isPreviewReady && isPreviewPlaying -> "Playing"
-                                        isPreviewReady -> "Tap bar to scrub"
-                                        isRecordingPaused -> "Paused"
-                                        else -> "Recording..."
+                                        isPreviewReady && isScrubbingPreview -> if (viewOnceVoiceEnabled) "View Once • Scrubbing" else "Scrubbing"
+                                        isPreviewReady && isPreviewPlaying -> if (viewOnceVoiceEnabled) "View Once • Playing" else "Playing"
+                                        isPreviewReady -> if (viewOnceVoiceEnabled) "View Once • Ready" else "Tap bar to scrub"
+                                        isRecordingPaused -> if (viewOnceVoiceEnabled) "View Once • Paused" else "Paused"
+                                        else -> if (viewOnceVoiceEnabled) "View Once • Recording..." else "Recording..."
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = ChatMutedSecondary,
+                                    color = if (viewOnceVoiceEnabled) actionButtonColor else ChatMutedSecondary,
+                                    fontWeight = if (viewOnceVoiceEnabled) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -936,7 +940,7 @@ fun WhatsAppComposerBar(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "Send voice note",
+                            contentDescription = if (viewOnceVoiceEnabled) "Send View Once voice note" else "Send voice note",
                             tint = actionIconColor,
                             modifier = Modifier.size(22.dp)
                         )

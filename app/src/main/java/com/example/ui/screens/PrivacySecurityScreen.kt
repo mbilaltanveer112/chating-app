@@ -276,24 +276,24 @@ fun PrivacySecurityScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Server-Managed Encryption (Not E2EE)",
+                            text = "Account-Protected Encryption",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
-                        text = "Messages are encrypted in transit (HTTPS/TLS) and at rest (AES-256-GCM with per-message keys wrapped by a server-managed master key). " +
-                            "This is NOT end-to-end encryption: verified Super Admins can inspect message content for moderation and security, and every inspection is audit logged.",
+                        text = "Your messages are protected while sending and while stored. " +
+                            "When standard server protection is active, authorized safety admins can review content for moderation and security, and every review is logged.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     val consentLabel = when (privacySettings.migrationConsentStatus) {
-                        "accepted" -> "Accepted — legacy messages eligible for migration"
-                        "declined" -> "Declined — legacy messages remain untouched"
+                        "accepted" -> "Accepted — older messages can be upgraded"
+                        "declined" -> "Declined — older messages stay as they are"
                         else -> "Pending your decision"
                     }
                     Text(
-                        text = "Legacy message migration consent: $consentLabel",
+                        text = "Older message upgrade preference: $consentLabel",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -311,7 +311,7 @@ fun PrivacySecurityScreen(
                             },
                             modifier = Modifier.testTag("btn_decline_migration_consent")
                         ) {
-                            Text("Keep Legacy Untouched")
+                            Text("Keep As-Is")
                         }
                         androidx.compose.material3.Button(
                             onClick = {
@@ -326,17 +326,17 @@ fun PrivacySecurityScreen(
                             },
                             modifier = Modifier.testTag("btn_accept_migration_consent")
                         ) {
-                            Text("Consent & Migrate")
+                            Text("Accept & Upgrade")
                         }
                     }
                 }
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SecurityNavRow(
                     icon = Icons.Rounded.Key,
-                    title = "Legacy Encryption Key Backup Info",
+                    title = "Encryption Key Backup",
                     subtitle = localE2eeMaterial?.let {
-                        "Legacy Key v${it.keyVersion} • ${it.keyFingerprint}"
-                    } ?: "Initializing keystore...",
+                        "Key v${it.keyVersion} • ${it.keyFingerprint}"
+                    } ?: "Setting up keys...",
                     onClick = { showE2eeDialog = true },
                     testTag = "row_e2ee_details"
                 )

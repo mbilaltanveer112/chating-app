@@ -437,6 +437,12 @@ class VoicePlayerManager(private val context: Context) {
     private var activeDeleteOnStop: Boolean = false
     private var activeIsOneShot: Boolean = false
 
+    fun isOneShotPlaying(): Boolean = activeIsOneShot && try {
+        player?.isPlaying == true
+    } catch (_: Exception) {
+        false
+    }
+
     fun setPlaybackSpeed(speed: Float) {
         if (activeIsOneShot) return
         activeSpeed = speed.coerceIn(0.5f, 2.5f)

@@ -1381,6 +1381,367 @@ test("Admin logs: authorized admins record immutable admin_logs entries; non-adm
   }
 });
 
+test("View Once photo & voice: Kotlin create payload succeeds, public URLs rejected, atomic per-recipient consume and wipe enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+
+  const dmId = "dm_view_once_1";
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).set({
+      type: "direct",
+      title: "Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      createdBy: ALICE_UID,
+      lastMessageText: "",
+      lastMessageType: "text",
+      lastMessageSenderId: "",
+      pinnedBy: [],
+      archivedBy: [],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Valid E2EE View Once photo create (mirrors ChatRepository.sendMessage)
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("vo_photo_1").set({
+      chatId: dmId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "image",
+      text: "",
+      mediaFileName: "vo_photo_1.jpg",
+      mediaMimeType: "image/jpeg",
+      mediaSizeBytes: 1234,
+      deliveredByUids: [ALICE_UID],
+      deliveredTimestamps: { [ALICE_UID]: pastTimestamp() },
+      readByUids: [ALICE_UID],
+      deleted: false,
+      isEncrypted: true,
+      encryptionVersion: 1,
+      encryptedPayload: "enc_payload_base64",
+      encryptedMediaData: "enc_media_base64",
+      wrappedKeys: {
+        [ALICE_UID]: { ek: "a", wk: "b" },
+        [BOB_UID]: { ek: "c", wk: "d" },
+      },
+      viewOnce: true,
+      viewOnceOpenedByUids: [],
+      viewOnceOpenedTimestamps: {},
+      viewOnceExpired: false,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Valid inline View Once voice create (mirrors non-E2EE ChatRepository.sendMessage)
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("vo_voice_1").set({
+      chatId: dmId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "voice",
+      text: "",
+      mediaData: "base64_audio_data",
+      mediaMimeType: "audio/mp4",
+      durationMs: 4200,
+      waveform: [12, 34, 56, 20],
+      deliveredByUids: [ALICE_UID],
+      deliveredTimestamps: { [ALICE_UID]: pastTimestamp() },
+      readByUids: [ALICE_UID],
+      deleted: false,
+      viewOnce: true,
+      viewOnceOpenedByUids: [],
+      viewOnceOpenedTimestamps: {},
+      viewOnceExpired: false,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Reject View Once message with public mediaUrl
+  await assertFails(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("vo_bad_url").set({
+      chatId: dmId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "image",
+      text: "",
+      mediaUrl: "https://storage.googleapis.com/bucket/public.jpg",
+      deliveredByUids: [ALICE_UID],
+      deliveredTimestamps: { [ALICE_UID]: pastTimestamp() },
+      readByUids: [ALICE_UID],
+      deleted: false,
+      viewOnce: true,
+      viewOnceOpenedByUids: [],
+      viewOnceOpenedTimestamps: {},
+      viewOnceExpired: false,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Sender cannot mark own View Once message consumed
+  await assertFails(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("vo_photo_1").update({
+      viewOnceOpenedByUids: [ALICE_UID],
+      [`viewOnceOpenedTimestamps.${ALICE_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-member Charlie cannot consume
+  await assertFails(
+    charlieDb.collection("chats").doc(dmId).collection("messages").doc("vo_photo_1").update({
+      viewOnceOpenedByUids: [CHARLIE_UID],
+      [`viewOnceOpenedTimestamps.${CHARLIE_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Recipient Bob consumes 1:1 View Once photo and wipes media/ciphertext
+  await assertSucceeds(
+    bobDb.collection("chats").doc(dmId).collection("messages").doc("vo_photo_1").update({
+      viewOnceOpenedByUids: [BOB_UID],
+      [`viewOnceOpenedTimestamps.${BOB_UID}`]: pastTimestamp(),
+      viewOnceExpired: true,
+      mediaData: "",
+      mediaUrl: "",
+      mediaStoragePath: "",
+      encryptedPayload: "",
+      encryptedMediaData: "",
+      wrappedKeys: {},
+      serverEncryptedPayload: "",
+      serverEncryptedMedia: "",
+      serverWrappedDek: "",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Replay attempt by Bob fails
+  await assertFails(
+    bobDb.collection("chats").doc(dmId).collection("messages").doc("vo_photo_1").update({
+      viewOnceOpenedByUids: [BOB_UID],
+      [`viewOnceOpenedTimestamps.${BOB_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Group chat: Bob consumes first without wiping; early wipe rejected; Charlie consumes second & wipes
+  const grpId = "grp_view_once_1";
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).set({
+      type: "group",
+      title: "VO Group",
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      createdBy: ALICE_UID,
+      lastMessageText: "",
+      lastMessageType: "text",
+      lastMessageSenderId: "",
+      pinnedBy: [],
+      archivedBy: [],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).collection("messages").doc("vo_grp_1").set({
+      chatId: grpId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      type: "voice",
+      text: "",
+      mediaData: "group_audio_base64",
+      deliveredByUids: [ALICE_UID],
+      deliveredTimestamps: { [ALICE_UID]: pastTimestamp() },
+      readByUids: [ALICE_UID],
+      deleted: false,
+      viewOnce: true,
+      viewOnceOpenedByUids: [],
+      viewOnceOpenedTimestamps: {},
+      viewOnceExpired: false,
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob cannot wipe before Charlie has opened
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).collection("messages").doc("vo_grp_1").update({
+      viewOnceOpenedByUids: [BOB_UID],
+      [`viewOnceOpenedTimestamps.${BOB_UID}`]: pastTimestamp(),
+      viewOnceExpired: true,
+      mediaData: "",
+      mediaUrl: "",
+      mediaStoragePath: "",
+      encryptedPayload: "",
+      encryptedMediaData: "",
+      wrappedKeys: {},
+      serverEncryptedPayload: "",
+      serverEncryptedMedia: "",
+      serverWrappedDek: "",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob records only his own consumption
+  await assertSucceeds(
+    bobDb.collection("chats").doc(grpId).collection("messages").doc("vo_grp_1").update({
+      viewOnceOpenedByUids: [BOB_UID],
+      [`viewOnceOpenedTimestamps.${BOB_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Charlie consumes last and wipes payload
+  await assertSucceeds(
+    charlieDb.collection("chats").doc(grpId).collection("messages").doc("vo_grp_1").update({
+      viewOnceOpenedByUids: [BOB_UID, CHARLIE_UID],
+      [`viewOnceOpenedTimestamps.${CHARLIE_UID}`]: pastTimestamp(),
+      viewOnceExpired: true,
+      mediaData: "",
+      mediaUrl: "",
+      mediaStoragePath: "",
+      encryptedPayload: "",
+      encryptedMediaData: "",
+      wrappedKeys: {},
+      serverEncryptedPayload: "",
+      serverEncryptedMedia: "",
+      serverWrappedDek: "",
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
+test("Group Info & Admin Controls: description, promote/demote, promoted admin actions, non-admin denial, and creator protection", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const grpId = "grp_admin_controls_1";
+
+  // Owner Alice creates group with description and adminUids
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).set({
+      type: "group",
+      title: "Product Team",
+      description: "Weekly planning and releases",
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      adminUids: [ALICE_UID],
+      createdBy: ALICE_UID,
+      lastMessageText: "",
+      lastMessageType: "text",
+      lastMessageSenderId: "",
+      pinnedBy: [],
+      archivedBy: [],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-admin Bob cannot edit description or promote himself
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      description: "Unauthorized edit",
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      adminUids: [ALICE_UID, BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Owner Alice updates description and promotes Bob to admin
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      description: "Sprint updates and design reviews",
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      adminUids: [ALICE_UID, BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Promoted admin Bob can update title, description, and remove Charlie
+  await assertSucceeds(
+    bobDb.collection("chats").doc(grpId).update({
+      title: "Core Product Team",
+      description: "Updated by admin Bob",
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("chats").doc(grpId).update({
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Promoted admin Bob cannot remove or demote owner Alice
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      memberUids: [BOB_UID],
+      memberNames: { [BOB_UID]: "Bob" },
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      adminUids: [BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Owner Alice demotes Bob; Bob loses admin edit permission
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).update({
+      adminUids: [ALICE_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      description: "Should fail after demotion",
+      updatedAt: pastTimestamp(),
+    })
+  );
+  // Removed member Charlie cannot edit
+  await assertFails(
+    charlieDb.collection("chats").doc(grpId).update({
+      title: "Hijack",
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
+
+
 
 
 

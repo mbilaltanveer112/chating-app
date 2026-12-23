@@ -116,7 +116,7 @@ class AdminRepository(
         val cleanUrl = MongoAuthRepository.normalizeBaseUrl(baseUrl)
             ?: return@lazy Result.failure(
                 IllegalStateException(
-                    "Backend URL not configured. Set AUTH_BACKEND_BASE_URL in AI Studio Secrets."
+                    "Admin server connection is not configured yet."
                 )
             )
         val okHttp = OkHttpClient.Builder()

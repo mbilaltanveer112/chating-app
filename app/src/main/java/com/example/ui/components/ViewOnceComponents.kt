@@ -226,6 +226,8 @@ fun ViewOnceMessageBubble(
     modifier: Modifier = Modifier
 ) {
     val isVoice = message.messageType == MessageType.VOICE
+    val isVisuallyConsumed = isConsumedForViewer && !isPlayingVoice
+    val isSenderFullyConsumed = isFromMe && message.isViewOnceConsumedByAllRecipients()
     val canTapToOpen = !isFromMe && !isConsumedForViewer && !isLoading && !isPlayingVoice
     val primaryLabel = when {
         isPlayingVoice -> "Playing once..."
@@ -234,11 +236,20 @@ fun ViewOnceMessageBubble(
         else -> message.viewOnceUnopenedLabel()
     }
     val secondaryLabel = when {
-        isPlayingVoice -> "Cannot pause, seek, or replay"
+        isPlayingVoice -> {
+            if (message.durationMs > 0L) {
+                val elapsedMs = (message.durationMs * playingProgress.coerceIn(0f, 1f))
+                    .toLong()
+                    .coerceIn(0L, message.durationMs)
+                "${MediaUtils.formatDuration(elapsedMs)} / ${MediaUtils.formatDuration(message.durationMs)} • Single play"
+            } else {
+                "Single play • Cannot pause, seek, or replay"
+            }
+        }
         isLoading -> "Opening securely..."
-        isFromMe && message.isViewOnceConsumedByAllRecipients() -> "No longer available"
+        isSenderFullyConsumed -> "No longer available"
         isFromMe -> if (isVoice) "Sent • Voice" else "Sent • Photo"
-        isConsumedForViewer -> if (isVoice) "Voice message expired" else "Photo expired"
+        isVisuallyConsumed -> if (isVoice) "Voice message expired" else "Photo expired"
         isVoice -> {
             val dur = if (message.durationMs > 0L) "${MediaUtils.formatDuration(message.durationMs)} • " else ""
             "${dur}Tap to listen once"
@@ -247,12 +258,12 @@ fun ViewOnceMessageBubble(
     }
 
     val badgeColor = when {
-        isConsumedForViewer || (isFromMe && message.isViewOnceConsumedByAllRecipients()) -> metaColor
+        isVisuallyConsumed || isSenderFullyConsumed -> metaColor
         else -> accentColor
     }
     val containerColor = when {
-        isConsumedForViewer -> Color.Transparent
-        isPlayingVoice -> accentColor.copy(alpha = 0.14f)
+        isPlayingVoice -> accentColor.copy(alpha = 0.16f)
+        isVisuallyConsumed -> Color.Transparent
         else -> accentColor.copy(alpha = if (isFromMe) 0.10f else 0.13f)
     }
 
@@ -262,8 +273,11 @@ fun ViewOnceMessageBubble(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = canTapToOpen || (!isFromMe && isConsumedForViewer)) {
+            .clickable(enabled = canTapToOpen || isPlayingVoice || (!isFromMe && isConsumedForViewer)) {
                 onOpen()
+            }
+            .semantics {
+                contentDescription = "$primaryLabel. $secondaryLabel"
             }
             .testTag("view_once_bubble_${message.id}")
     ) {
@@ -290,12 +304,12 @@ fun ViewOnceMessageBubble(
                             isActive = true
                         )
                         else -> ViewOnceRingBadge(
-                            isFilled = !isConsumedForViewer && !isFromMe,
+                            isFilled = !isVisuallyConsumed && !isFromMe,
                             ringColor = badgeColor,
                             fillColor = accentColor,
-                            textColor = if (!isConsumedForViewer && !isFromMe) Color.White else badgeColor,
+                            textColor = if (!isVisuallyConsumed && !isFromMe) Color.White else badgeColor,
                             size = 26.dp,
-                            isConsumed = isConsumedForViewer || (isFromMe && message.isViewOnceConsumedByAllRecipients())
+                            isConsumed = isVisuallyConsumed || isSenderFullyConsumed
                         )
                     }
                 }
@@ -308,7 +322,7 @@ fun ViewOnceMessageBubble(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        if (!isConsumedForViewer) {
+                        if (!isVisuallyConsumed) {
                             Icon(
                                 imageVector = if (isVoice) Icons.Rounded.Mic else Icons.Rounded.PhotoCamera,
                                 contentDescription = null,
@@ -319,9 +333,9 @@ fun ViewOnceMessageBubble(
                         Text(
                             text = primaryLabel,
                             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
-                            fontWeight = if (isConsumedForViewer) FontWeight.Normal else FontWeight.SemiBold,
-                            fontStyle = if (isConsumedForViewer) FontStyle.Italic else FontStyle.Normal,
-                            color = if (isConsumedForViewer) metaColor else textColor,
+                            fontWeight = if (isVisuallyConsumed) FontWeight.Normal else FontWeight.SemiBold,
+                            fontStyle = if (isVisuallyConsumed) FontStyle.Italic else FontStyle.Normal,
+                            color = if (isVisuallyConsumed) metaColor else textColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -329,13 +343,13 @@ fun ViewOnceMessageBubble(
                     Text(
                         text = secondaryLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = metaColor,
+                        color = if (isPlayingVoice) accentColor else metaColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                if (!isConsumedForViewer && !isPlayingVoice && !isLoading) {
+                if (!isVisuallyConsumed && !isPlayingVoice && !isLoading) {
                     Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = "Protected View Once media",

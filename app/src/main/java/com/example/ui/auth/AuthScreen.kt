@@ -131,7 +131,7 @@ fun AuthScreen(
                     e164Phone = initialProfileSetupPhone.orEmpty()
                 )
             } else {
-                AuthStep.PhoneEntry
+                AuthStep.UsernameLogin
             }
         )
     }
@@ -725,7 +725,7 @@ fun AuthScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Private, real-time messaging",
+                            text = "Fast, private conversations that feel effortless",
                             style = MaterialTheme.typography.bodySmall,
                             color = ElectricTeal,
                             fontWeight = FontWeight.SemiBold
@@ -1078,7 +1078,7 @@ fun AuthScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Encrypted in transit · Protected account recovery",
+                        text = "Protected sign-in · Easy account recovery",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                         textAlign = TextAlign.Center
@@ -1124,16 +1124,6 @@ private fun AuthModeSwitcher(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             AuthModeTab(
-                label = "Phone",
-                icon = Icons.Rounded.PhoneAndroid,
-                selected = isPhoneSelected,
-                enabled = enabled,
-                onClick = onSelectPhone,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("phone_auth_mode_button")
-            )
-            AuthModeTab(
                 label = "Username",
                 icon = Icons.Rounded.AlternateEmail,
                 selected = !isPhoneSelected,
@@ -1142,6 +1132,16 @@ private fun AuthModeSwitcher(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("username_auth_mode_button")
+            )
+            AuthModeTab(
+                label = "Phone",
+                icon = Icons.Rounded.PhoneAndroid,
+                selected = isPhoneSelected,
+                enabled = enabled,
+                onClick = onSelectPhone,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("phone_auth_mode_button")
             )
         }
     }

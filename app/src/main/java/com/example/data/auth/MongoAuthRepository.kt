@@ -61,7 +61,7 @@ class MongoAuthRepository(
         val cleanUrl = normalizeBaseUrl(baseUrl)
             ?: return@lazy Result.failure(
                 IllegalStateException(
-                    "MongoDB Auth Backend URL is not configured. Deploy auth-backend-mongodb and set AUTH_BACKEND_BASE_URL in AI Studio Secrets."
+                    "Sign-in service is temporarily unavailable. Please try again later or use Google Sign-In or Phone."
                 )
             )
         val okHttp = OkHttpClient.Builder()

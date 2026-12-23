@@ -1102,7 +1102,7 @@ class PulseChatViewModel(
 
     fun renameGroupChat(chat: ChatRoom, newTitle: String) {
         val clean = newTitle.trim()
-        if (!chat.isGroup || chat.createdBy != currentUserId || clean.isEmpty()) return
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId) || clean.isEmpty()) return
         viewModelScope.launch {
             chatRepository.updateGroupTitle(chat.id, clean)
                 .onSuccess {
@@ -1114,8 +1114,45 @@ class PulseChatViewModel(
         }
     }
 
+    fun updateGroupDescription(chat: ChatRoom, newDescription: String) {
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId)) return
+        val clean = newDescription.trim().take(300)
+        viewModelScope.launch {
+            chatRepository.updateGroupDescription(chat.id, clean)
+                .onSuccess {
+                    _snackbarEvents.tryEmit(
+                        if (clean.isEmpty()) "Group description cleared" else "Group description updated"
+                    )
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not update group description")
+                }
+        }
+    }
+
+    fun setGroupMemberAdmin(chat: ChatRoom, targetUid: String, promote: Boolean) {
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId)) return
+        if (targetUid == chat.createdBy && !promote) {
+            _snackbarEvents.tryEmit("Group owner cannot be demoted")
+            return
+        }
+        if (targetUid !in chat.memberUids) return
+        viewModelScope.launch {
+            chatRepository.setGroupMemberAdmin(chat.id, targetUid, promote)
+                .onSuccess {
+                    val memberName = chat.memberNames[targetUid].orEmpty().ifBlank { "Member" }
+                    _snackbarEvents.tryEmit(
+                        if (promote) "$memberName is now an admin" else "$memberName is no longer an admin"
+                    )
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not update admin role")
+                }
+        }
+    }
+
     fun addGroupMembers(chat: ChatRoom, membersToAdd: List<PublicProfile>) {
-        if (!chat.isGroup || chat.createdBy != currentUserId || membersToAdd.isEmpty()) return
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId) || membersToAdd.isEmpty()) return
         viewModelScope.launch {
             val nextUids = (chat.memberUids + membersToAdd.map { it.userId }).distinct().take(20)
             val nextNames = chat.memberNames.toMutableMap().apply {
@@ -1135,11 +1172,18 @@ class PulseChatViewModel(
     }
 
     fun removeGroupMember(chat: ChatRoom, memberUid: String) {
-        if (!chat.isGroup || chat.createdBy != currentUserId || memberUid == currentUserId) return
+        if (!chat.isGroup || !chat.isGroupAdmin(currentUserId) || memberUid == currentUserId) return
+        if (memberUid == chat.createdBy) {
+            _snackbarEvents.tryEmit("Group owner cannot be removed")
+            return
+        }
         viewModelScope.launch {
             val nextUids = chat.memberUids.filterNot { it == memberUid }
             val nextNames = chat.memberNames.filterKeys { it != memberUid }
-            chatRepository.updateGroupMembers(chat.id, nextUids, nextNames)
+            val nextAdmins = if (chat.adminUids.contains(memberUid)) {
+                (chat.adminUids - memberUid + chat.createdBy).filter { it.isNotBlank() && it in nextUids }.distinct()
+            } else null
+            chatRepository.updateGroupMembers(chat.id, nextUids, nextNames, nextAdmins)
                 .onSuccess {
                     _snackbarEvents.tryEmit("Member removed")
                 }
@@ -2024,7 +2068,7 @@ class PulseChatViewModel(
         return blockedUserIds.value.contains(other)
     }
 
-    // --- Typing, Reactions, Themes, AI Studio, Calling (Existing Features Preserved) ---
+    // --- Typing, Reactions, Themes & Calling ---
 
     fun onComposerTextChanged(chatId: String, text: String) {
         if (text.isBlank()) {

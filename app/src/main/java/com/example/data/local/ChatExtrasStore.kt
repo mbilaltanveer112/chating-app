@@ -190,6 +190,24 @@ class ChatExtrasStore(context: Context) {
         }
     }
 
+    suspend fun updateQuickReply(userId: String, oldText: String, newText: String) {
+        val clean = newText.trim().take(160)
+        if (userId.isBlank() || clean.isEmpty()) return
+        val quickRepliesKey = stringPreferencesKey("quick_replies_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            val current = prefs[quickRepliesKey]?.let(::parseStringList) ?: DEFAULT_QUICK_REPLIES
+            val replaced = current.mapNotNull { item ->
+                when {
+                    item == oldText -> clean
+                    item.equals(clean, ignoreCase = true) -> null
+                    else -> item
+                }
+            }
+            val next = if (replaced.contains(clean)) replaced else listOf(clean) + replaced
+            prefs[quickRepliesKey] = JSONArray(next.take(20)).toString()
+        }
+    }
+
     suspend fun removeQuickReply(userId: String, text: String) {
         if (userId.isBlank()) return
         val quickRepliesKey = stringPreferencesKey("quick_replies_$userId")

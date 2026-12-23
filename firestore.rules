@@ -382,7 +382,9 @@ service cloud.firestore {
     function isValidChat(data) {
       return data.type in ['direct', 'group'] &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
              isBoundedStringList(data.memberUids, 1, 20) &&
+             (!('adminUids' in data) || isBoundedStringList(data.adminUids, 0, 20)) &&
              data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              (!('memberNames' in data) || (data.memberNames is map && data.memberNames.size() <= 20)) &&
@@ -462,42 +464,82 @@ service cloud.firestore {
              );
     }
 
-    function isViewOnceConsumptionUpdate() {
-      return existing().get('viewOnce', false) == true &&
-             request.auth.uid != existing().senderId &&
-             request.auth.uid in existing().memberUids &&
-             !(request.auth.uid in existing().get('viewOnceOpenedByUids', [])) &&
-             request.auth.uid in incoming().viewOnceOpenedByUids &&
-             incoming().viewOnceOpenedByUids.hasAll(existing().get('viewOnceOpenedByUids', [])) &&
-             incoming().viewOnceOpenedByUids.size() == existing().get('viewOnceOpenedByUids', []).size() + 1 &&
-             incoming().viewOnceOpenedTimestamps is map &&
-             request.auth.uid in incoming().viewOnceOpenedTimestamps &&
-             incoming().viewOnceOpenedTimestamps[request.auth.uid] is timestamp &&
-             incoming().viewOnceOpenedTimestamps[request.auth.uid] <= request.time &&
-             (
-               (incoming().diff(existing()).affectedKeys().hasOnly([
+    function isViewOnceConsumptionUpdate(inc, ex, changed) {
+      let exOpened = ex.get('viewOnceOpenedByUids', []);
+      let incOpened = inc.viewOnceOpenedByUids;
+      let incTs = inc.viewOnceOpenedTimestamps;
+      let baseOk = ex.get('viewOnce', false) == true &&
+             request.auth.uid != ex.senderId &&
+             request.auth.uid in ex.memberUids &&
+             !(request.auth.uid in exOpened) &&
+             incOpened is list &&
+             incOpened.size() >= 1 &&
+             incOpened.size() <= 20 &&
+             request.auth.uid in incOpened &&
+             incOpened.hasAll(exOpened) &&
+             incOpened.size() == exOpened.size() + 1 &&
+             incTs is map &&
+             incTs.size() <= 20 &&
+             request.auth.uid in incTs &&
+             incTs[request.auth.uid] is timestamp &&
+             incTs[request.auth.uid] <= request.time &&
+             (!('updatedAt' in inc) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+      return baseOk && (
+               (changed.hasOnly([
                   'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'updatedAt'
                 ]) &&
-                incoming().get('viewOnceExpired', false) == existing().get('viewOnceExpired', false))
+                inc.get('viewOnceExpired', false) == ex.get('viewOnceExpired', false))
                ||
-               (incoming().diff(existing()).affectedKeys().hasOnly([
+               (changed.hasOnly([
                   'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'viewOnceExpired',
                   'mediaData', 'mediaUrl', 'mediaStoragePath',
                   'encryptedPayload', 'encryptedMediaData', 'wrappedKeys',
                   'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
                   'updatedAt'
                 ]) &&
-                incoming().viewOnceExpired == true &&
-                incoming().viewOnceOpenedByUids.size() >= (existing().memberUids.size() - 1) &&
-                incoming().get('mediaData', '') == '' &&
-                incoming().get('mediaUrl', '') == '' &&
-                incoming().get('mediaStoragePath', '') == '' &&
-                incoming().get('encryptedPayload', '') == '' &&
-                incoming().get('encryptedMediaData', '') == '' &&
-                incoming().get('wrappedKeys', {}).size() == 0 &&
-                incoming().get('serverEncryptedPayload', '') == '' &&
-                incoming().get('serverEncryptedMedia', '') == '' &&
-                incoming().get('serverWrappedDek', '') == '')
+                inc.viewOnceExpired == true &&
+                incOpened.size() >= (ex.memberUids.size() - 1) &&
+                inc.get('mediaData', '') == '' &&
+                inc.get('mediaUrl', '') == '' &&
+                inc.get('mediaStoragePath', '') == '' &&
+                inc.get('encryptedPayload', '') == '' &&
+                inc.get('encryptedMediaData', '') == '' &&
+                inc.get('wrappedKeys', {}).size() == 0 &&
+                inc.get('serverEncryptedPayload', '') == '' &&
+                inc.get('serverEncryptedMedia', '') == '' &&
+                inc.get('serverWrappedDek', '') == '')
+             );
+    }
+
+    function isReceiptMessageUpdate(inc, changed) {
+      return changed.hasOnly([
+        'deliveredByUids', 'deliveredTimestamps',
+        'readByUids', 'readTimestamps', 'reactions', 'updatedAt'
+      ]) &&
+      (!('deliveredByUids' in inc) || isBoundedStringList(inc.deliveredByUids, 0, 20)) &&
+      (!('deliveredTimestamps' in inc) || (inc.deliveredTimestamps is map && inc.deliveredTimestamps.size() <= 20)) &&
+      (!('readByUids' in inc) || isBoundedStringList(inc.readByUids, 0, 20)) &&
+      (!('readTimestamps' in inc) || (inc.readTimestamps is map && inc.readTimestamps.size() <= 20)) &&
+      (!('reactions' in inc) || (inc.reactions is map && inc.reactions.size() <= 20)) &&
+      (!('updatedAt' in inc) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+    }
+
+    function canUpdateMessage(inc, ex) {
+      let changed = inc.diff(ex).affectedKeys();
+      return request.auth.uid in ex.memberUids &&
+             inc.chatId == ex.chatId &&
+             inc.senderId == ex.senderId &&
+             inc.createdAt == ex.createdAt &&
+             inc.get('viewOnce', false) == ex.get('viewOnce', false) &&
+             (
+               isReceiptMessageUpdate(inc, changed) ||
+               (request.auth.uid == ex.senderId &&
+                changed.hasOnly([
+                  'text', 'deleted', 'mediaData', 'mediaUrl', 'mediaStoragePath', 'encryptedPayload',
+                  'encryptedMediaData', 'wrappedKeys', 'updatedAt'
+                ]) &&
+                isValidMessage(inc)) ||
+               isViewOnceConsumptionUpdate(inc, ex, changed)
              );
     }
 
@@ -946,7 +988,7 @@ service cloud.firestore {
                        request.auth.uid in incoming().memberUids &&
                        incoming().keys().hasAll(['type', 'title', 'memberUids', 'createdBy', 'createdAt']) &&
                        incoming().keys().hasOnly([
-                         'type', 'title', 'memberUids', 'memberNames', 'createdBy',
+                         'type', 'title', 'description', 'memberUids', 'memberNames', 'adminUids', 'createdBy',
                          'lastMessageText', 'lastMessageType', 'lastMessageSenderId',
                          'lastMessageAt', 'pinnedBy', 'archivedBy', 'typingUids',
                          'typingTimestamps', 'deliveredByUids', 'readByUids',
@@ -971,10 +1013,16 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'pinnedBy', 'archivedBy', 'deliveredByUids', 'readByUids', 'typingUids', 'typingTimestamps', 'updatedAt'
                          ]) ||
-                         // Action 3: Creator updates group title or members
-                         (existing().createdBy == request.auth.uid &&
+                         // Action 3: Group owner or admin updates title, description, members, or admin roles
+                         ((existing().createdBy == request.auth.uid ||
+                           request.auth.uid in existing().get('adminUids', [])) &&
+                          existing().createdBy in incoming().memberUids &&
+                          (!('adminUids' in incoming()) ||
+                           !('adminUids' in existing()) ||
+                           existing().createdBy in incoming().adminUids ||
+                           !(existing().createdBy in existing().get('adminUids', []))) &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
-                            'title', 'memberUids', 'memberNames', 'updatedAt'
+                            'title', 'description', 'memberUids', 'memberNames', 'adminUids', 'updatedAt'
                           ])) ||
                          // Action 4: Any chat member updates disappearing message timer
                          incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1031,24 +1079,7 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
-                         isValidMessage(incoming()) &&
-                         request.auth.uid in existing().memberUids &&
-                         incoming().chatId == existing().chatId &&
-                         incoming().senderId == existing().senderId &&
-                         incoming().createdAt == existing().createdAt &&
-                         incoming().get('viewOnce', false) == existing().get('viewOnce', false) &&
-                         (
-                           (request.auth.uid == existing().senderId &&
-                            incoming().diff(existing()).affectedKeys().hasOnly([
-                              'text', 'deleted', 'mediaData', 'mediaUrl', 'mediaStoragePath', 'encryptedPayload',
-                              'encryptedMediaData', 'wrappedKeys', 'updatedAt'
-                            ])) ||
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'deliveredByUids', 'deliveredTimestamps',
-                             'readByUids', 'readTimestamps', 'reactions', 'updatedAt'
-                           ]) ||
-                           isViewOnceConsumptionUpdate()
-                         );
+                         canUpdateMessage(request.resource.data, resource.data);
 
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) &&
                          (
