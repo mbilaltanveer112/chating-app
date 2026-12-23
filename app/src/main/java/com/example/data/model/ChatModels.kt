@@ -235,6 +235,10 @@ data class ChatMessage(
     val expiresAtEpochMs: Long = 0L,
     val systemEventType: String = "",
     val screenshotActorId: String = "",
+    val viewOnce: Boolean = false,
+    val viewOnceOpenedByUids: List<String> = emptyList(),
+    val viewOnceOpenedTimestamps: Map<String, Timestamp> = emptyMap(),
+    val viewOnceExpired: Boolean = false,
     @get:Exclude val decryptionError: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -248,6 +252,14 @@ data class ChatMessage(
     @get:Exclude
     val isUnrecoverableLegacy: Boolean
         get() = encryptionMode == "unrecoverable_legacy_e2ee"
+
+    @get:Exclude
+    val isEditedMessage: Boolean
+        get() = text.endsWith(EDITED_TEXT_MARKER)
+
+    @get:Exclude
+    val displayText: String
+        get() = text.removeSuffix(EDITED_TEXT_MARKER)
 
     /** True when this image message carries a PulseChat sticker payload. */
     @get:Exclude
@@ -263,6 +275,72 @@ data class ChatMessage(
 
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         expiresAtEpochMs > 0L && nowMillis >= expiresAtEpochMs
+
+    @get:Exclude
+    val isViewOncePhoto: Boolean
+        get() = viewOnce && (messageType == MessageType.IMAGE || messageType == MessageType.AI_IMAGE)
+
+    @get:Exclude
+    val isViewOnceVoice: Boolean
+        get() = viewOnce && messageType == MessageType.VOICE
+
+    @get:Exclude
+    val isViewOnceMedia: Boolean
+        get() = isViewOncePhoto || isViewOnceVoice
+
+    fun hasRecipientConsumedViewOnce(uid: String): Boolean =
+        uid.isNotBlank() && (viewOnceOpenedByUids.contains(uid) || viewOnceOpenedTimestamps.containsKey(uid))
+
+    fun expectedViewOnceRecipientUids(): List<String> =
+        memberUids.filter { it.isNotBlank() && it != senderId }.distinct()
+
+    fun isViewOnceConsumedByAllRecipients(): Boolean {
+        val recipients = expectedViewOnceRecipientUids()
+        return recipients.isNotEmpty() && recipients.all { hasRecipientConsumedViewOnce(it) }
+    }
+
+    fun isViewOnceConsumedFor(currentUid: String, locallyConsumedIds: Set<String> = emptySet()): Boolean {
+        if (!viewOnce) return false
+        if (deleted || viewOnceExpired) return true
+        if (currentUid == senderId) return isViewOnceConsumedByAllRecipients()
+        return hasRecipientConsumedViewOnce(currentUid) || locallyConsumedIds.contains(id)
+    }
+
+    fun canOpenViewOnce(currentUid: String, locallyConsumedIds: Set<String> = emptySet()): Boolean {
+        if (!isViewOnceMedia || deleted || viewOnceExpired) return false
+        if (currentUid.isBlank() || currentUid == senderId) return false
+        if (!memberUids.contains(currentUid)) return false
+        return !hasRecipientConsumedViewOnce(currentUid) && !locallyConsumedIds.contains(id)
+    }
+
+    fun viewOnceUnopenedLabel(): String = when (messageType) {
+        MessageType.VOICE -> "Voice Message • View Once"
+        MessageType.IMAGE, MessageType.AI_IMAGE -> "Photo • View Once"
+        else -> "View Once"
+    }
+
+    fun viewOnceOpenedLabel(): String = when (messageType) {
+        MessageType.VOICE -> "Listened"
+        MessageType.IMAGE, MessageType.AI_IMAGE -> "Opened"
+        else -> "Opened"
+    }
+
+    fun viewOncePreviewLabel(): String = when (messageType) {
+        MessageType.VOICE -> "Voice Message • View Once"
+        MessageType.IMAGE, MessageType.AI_IMAGE -> "Photo • View Once"
+        else -> "View Once"
+    }
+
+    fun viewOnceStatusLabelForSender(): String {
+        val recipients = expectedViewOnceRecipientUids()
+        if (recipients.isEmpty()) return viewOnceUnopenedLabel()
+        val openedCount = recipients.count { hasRecipientConsumedViewOnce(it) }
+        return when {
+            viewOnceExpired || openedCount >= recipients.size -> viewOnceOpenedLabel()
+            openedCount > 0 -> "${viewOnceOpenedLabel()} ($openedCount/${recipients.size})"
+            else -> viewOnceUnopenedLabel()
+        }
+    }
 
     fun readerUidsExcluding(currentUid: String): List<String> =
         (readByUids + readTimestamps.keys)
@@ -340,5 +418,9 @@ data class ChatMessage(
         } else {
             if (formattedReadTime.isNotBlank()) "Read $formattedReadTime" else "Read"
         }
+    }
+
+    companion object {
+        const val EDITED_TEXT_MARKER = "\u2063"
     }
 }

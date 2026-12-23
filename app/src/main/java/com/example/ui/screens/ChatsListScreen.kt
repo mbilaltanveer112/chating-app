@@ -25,7 +25,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
@@ -34,6 +33,8 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
@@ -80,8 +81,14 @@ import com.example.data.model.PublicProfile
 import com.example.data.model.ReadReceiptStatus
 import com.example.security.PresenceFormatter
 import com.example.security.PrivacyVisibilityResolver
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.material.icons.rounded.MarkChatUnread
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import com.example.ui.components.ArchiveInactiveChatsBottomSheet
 import com.example.ui.components.ChatCategoryBadge
+import com.example.ui.components.ChatsListSkeleton
 import com.example.ui.components.ChatThemeBottomSheet
 import com.example.ui.components.TypingDots
 import com.example.ui.components.UserAvatar
@@ -105,6 +112,8 @@ fun ChatsListScreen(
     isDarkTheme: Boolean = true,
     chatThemes: Map<String, String> = emptyMap(),
     lockedChatIds: Set<String> = emptySet(),
+    mutedChatIds: Set<String> = emptySet(),
+    draftByChat: Map<String, String> = emptyMap(),
     blockedUserIds: Set<String> = emptySet(),
     extraUsersMap: Map<String, PublicProfile> = emptyMap(),
     blockedEitherWayUserIds: Set<String> = blockedUserIds,
@@ -117,21 +126,18 @@ fun ChatsListScreen(
     onBatchArchiveChats: (List<String>) -> Unit = {},
     onBatchUnarchiveChats: (List<String>) -> Unit = {},
     onToggleLockChat: (ChatRoom) -> Unit = {},
+    onToggleMuteChat: (ChatRoom) -> Unit = {},
     onOpenLockedChatsVault: () -> Unit = {},
+    onOpenGlobalStarred: () -> Unit = {},
     onDeleteChat: (ChatRoom) -> Unit,
     onUpdateChatTheme: (ChatRoom, ChatThemePreference?) -> Unit = { _, _ -> },
-    onNewChatClick: () -> Unit,
-    onOpenAiStudioClick: () -> Unit
+    onNewChatClick: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
-    var showGroupsOnly by remember { mutableStateOf(false) }
+    var selectedTabFilter by remember { mutableStateOf(ChatListFilter.INBOX) }
     var showArchiveManager by remember { mutableStateOf(false) }
     var themeSheetRoom by remember { mutableStateOf<ChatRoom?>(null) }
-    val activeFilter = when {
-        showArchived -> ChatListFilter.ARCHIVED
-        showGroupsOnly -> ChatListFilter.GROUPS
-        else -> ChatListFilter.INBOX
-    }
+    val activeFilter = if (showArchived) ChatListFilter.ARCHIVED else selectedTabFilter
 
     val allContacts = remember(usersState) {
         (usersState as? UiState.Success)?.data.orEmpty()
@@ -220,6 +226,8 @@ fun ChatsListScreen(
                     Text(
                         text = when (activeFilter) {
                             ChatListFilter.ARCHIVED -> "Archived conversations (messages preserved)"
+                            ChatListFilter.UNREAD -> "Unread conversations"
+                            ChatListFilter.MUTED -> "Muted conversations"
                             ChatListFilter.GROUPS -> "Active group conversations"
                             ChatListFilter.INBOX -> "Real-time messages"
                         },
@@ -232,6 +240,18 @@ fun ChatsListScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = onOpenGlobalStarred,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("open_global_starred_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Star,
+                            contentDescription = "Starred messages and reminders",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(
                         onClick = { showArchiveManager = true },
                         modifier = Modifier
                             .size(48.dp)
@@ -240,18 +260,6 @@ fun ChatsListScreen(
                         Icon(
                             imageVector = Icons.Rounded.Archive,
                             contentDescription = "Archive old or inactive chats",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenAiStudioClick,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("header_ai_studio_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "Open AI Image Studio",
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -305,64 +313,126 @@ fun ChatsListScreen(
                     .testTag("search_chats_input")
             )
 
-            // Filter Pills
-            Row(
+            // Scrollable Filter Pills
+            val unreadCount = remember(activeInboxRooms, currentUserId) {
+                activeInboxRooms.count { it.isUnreadFor(currentUserId) }
+            }
+            val mutedCount = remember(activeInboxRooms, mutedChatIds) {
+                activeInboxRooms.count { mutedChatIds.contains(it.id) }
+            }
+            LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(bottom = 10.dp)
             ) {
-                FilterChip(
-                    selected = activeFilter == ChatListFilter.INBOX,
-                    onClick = {
-                        showGroupsOnly = false
-                        onToggleArchived(false)
-                    },
-                    label = { Text("Inbox") },
-                    modifier = Modifier.testTag("filter_chip_inbox")
-                )
-                FilterChip(
-                    selected = activeFilter == ChatListFilter.GROUPS,
-                    onClick = {
-                        showGroupsOnly = true
-                        onToggleArchived(false)
-                    },
-                    label = { Text("Groups") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Group,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    modifier = Modifier.testTag("filter_chip_groups")
-                )
-                FilterChip(
-                    selected = activeFilter == ChatListFilter.ARCHIVED,
-                    onClick = {
-                        showGroupsOnly = false
-                        onToggleArchived(true)
-                    },
-                    label = {
-                        Text(
-                            if (archivedRooms.isNotEmpty()) "Archived (${archivedRooms.size})"
-                            else "Archived"
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Archive,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    modifier = Modifier.testTag("filter_chip_archived")
-                )
+                item(key = "chip_inbox") {
+                    FilterChip(
+                        selected = activeFilter == ChatListFilter.INBOX,
+                        onClick = {
+                            selectedTabFilter = ChatListFilter.INBOX
+                            onToggleArchived(false)
+                        },
+                        label = { Text("Inbox") },
+                        modifier = Modifier.testTag("filter_chip_inbox")
+                    )
+                }
+                item(key = "chip_unread") {
+                    FilterChip(
+                        selected = activeFilter == ChatListFilter.UNREAD,
+                        onClick = {
+                            selectedTabFilter = if (activeFilter == ChatListFilter.UNREAD) {
+                                ChatListFilter.INBOX
+                            } else {
+                                ChatListFilter.UNREAD
+                            }
+                            onToggleArchived(false)
+                        },
+                        label = {
+                            Text(if (unreadCount > 0) "Unread ($unreadCount)" else "Unread")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.MarkChatUnread,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("filter_chip_unread")
+                    )
+                }
+                item(key = "chip_muted") {
+                    FilterChip(
+                        selected = activeFilter == ChatListFilter.MUTED,
+                        onClick = {
+                            selectedTabFilter = if (activeFilter == ChatListFilter.MUTED) {
+                                ChatListFilter.INBOX
+                            } else {
+                                ChatListFilter.MUTED
+                            }
+                            onToggleArchived(false)
+                        },
+                        label = {
+                            Text(if (mutedCount > 0) "Muted ($mutedCount)" else "Muted")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("filter_chip_muted")
+                    )
+                }
+                item(key = "chip_groups") {
+                    FilterChip(
+                        selected = activeFilter == ChatListFilter.GROUPS,
+                        onClick = {
+                            selectedTabFilter = if (activeFilter == ChatListFilter.GROUPS) {
+                                ChatListFilter.INBOX
+                            } else {
+                                ChatListFilter.GROUPS
+                            }
+                            onToggleArchived(false)
+                        },
+                        label = { Text("Groups") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Group,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("filter_chip_groups")
+                    )
+                }
+                item(key = "chip_archived") {
+                    FilterChip(
+                        selected = activeFilter == ChatListFilter.ARCHIVED,
+                        onClick = {
+                            selectedTabFilter = ChatListFilter.INBOX
+                            onToggleArchived(true)
+                        },
+                        label = {
+                            Text(
+                                if (archivedRooms.isNotEmpty()) "Archived (${archivedRooms.size})"
+                                else "Archived"
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Archive,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("filter_chip_archived")
+                    )
+                }
             }
 
             when (chatsState) {
                 is UiState.Loading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
+                    ChatsListSkeleton(itemCount = 6)
                 }
                 is UiState.Error -> {
                     Surface(
@@ -383,20 +453,21 @@ fun ChatsListScreen(
                     val lockedCount = remember(chatsState.data, lockedChatIds) {
                         chatsState.data.count { lockedChatIds.contains(it.id) }
                     }
-                    val flatFilteredChats = remember(chatsState.data, searchQuery, activeFilter, currentUserId, usersMap, lockedChatIds) {
+                    val flatFilteredChats = remember(chatsState.data, searchQuery, activeFilter, currentUserId, usersMap, lockedChatIds, mutedChatIds) {
                         ChatSearchMatcher.filterChats(
                             chats = chatsState.data,
                             currentUserId = currentUserId,
                             query = searchQuery,
                             filter = activeFilter,
                             usersMap = usersMap,
-                            lockedChatIds = lockedChatIds
+                            lockedChatIds = lockedChatIds,
+                            mutedChatIds = mutedChatIds
                         )
                     }
                     val combinedBlockedIds = remember(blockedUserIds, blockedEitherWayUserIds) {
                         blockedUserIds + blockedEitherWayUserIds
                     }
-                    val searchResults = remember(chatsState.data, allContacts, searchQuery, activeFilter, currentUserId, usersMap, lockedChatIds, combinedBlockedIds) {
+                    val searchResults = remember(chatsState.data, allContacts, searchQuery, activeFilter, currentUserId, usersMap, lockedChatIds, mutedChatIds, combinedBlockedIds) {
                         ChatSearchMatcher.searchAcrossChatsAndContacts(
                             chats = chatsState.data,
                             contacts = allContacts,
@@ -405,6 +476,7 @@ fun ChatsListScreen(
                             filter = activeFilter,
                             usersMap = usersMap,
                             lockedChatIds = lockedChatIds,
+                            mutedChatIds = mutedChatIds,
                             blockedUserIds = combinedBlockedIds
                         )
                     }
@@ -424,7 +496,7 @@ fun ChatsListScreen(
                             archivedCount = archivedRooms.size,
                             unreadCount = archivedUnreadCount,
                             onClick = {
-                                showGroupsOnly = false
+                                selectedTabFilter = ChatListFilter.INBOX
                                 onToggleArchived(true)
                             }
                         )
@@ -465,6 +537,9 @@ fun ChatsListScreen(
                                             imageVector = when {
                                                 isSearching -> Icons.Rounded.SearchOff
                                                 activeFilter == ChatListFilter.ARCHIVED -> Icons.Rounded.Archive
+                                                activeFilter == ChatListFilter.UNREAD -> Icons.Rounded.MarkChatUnread
+                                                activeFilter == ChatListFilter.MUTED -> Icons.Rounded.NotificationsOff
+                                                activeFilter == ChatListFilter.GROUPS -> Icons.Rounded.Group
                                                 else -> Icons.Rounded.Forum
                                             },
                                             contentDescription = "No conversations",
@@ -477,6 +552,8 @@ fun ChatsListScreen(
                                     text = when {
                                         isSearching -> "No matches for \"${searchQuery.trim()}\""
                                         activeFilter == ChatListFilter.ARCHIVED -> "No archived chats"
+                                        activeFilter == ChatListFilter.UNREAD -> "You're all caught up!"
+                                        activeFilter == ChatListFilter.MUTED -> "No muted chats"
                                         activeFilter == ChatListFilter.GROUPS -> "No active group conversations"
                                         else -> "Start your first conversation"
                                     },
@@ -486,6 +563,8 @@ fun ChatsListScreen(
                                     text = when {
                                         isSearching -> "Try another contact name, group title, or message keyword."
                                         activeFilter == ChatListFilter.ARCHIVED -> "Swipe left on any conversation or tap Archive Inactive Chats to tuck old threads away without deleting messages."
+                                        activeFilter == ChatListFilter.UNREAD -> "Unread messages from friends and groups appear here."
+                                        activeFilter == ChatListFilter.MUTED -> "Chats you mute in Chat Info appear here."
                                         activeFilter == ChatListFilter.GROUPS -> "Tap + to create a group conversation with your contacts."
                                         else -> "Tap + to message someone, create a group, or open Saved Notes."
                                     },
@@ -508,6 +587,13 @@ fun ChatsListScreen(
                                         TextButton(onClick = { onToggleArchived(false) }) {
                                             Text("Back to Inbox")
                                         }
+                                    }
+                                } else if (activeFilter == ChatListFilter.UNREAD || activeFilter == ChatListFilter.MUTED) {
+                                    TextButton(
+                                        onClick = { selectedTabFilter = ChatListFilter.INBOX },
+                                        modifier = Modifier.testTag("empty_filter_back_to_inbox_button")
+                                    ) {
+                                        Text("Back to Inbox")
                                     }
                                 } else {
                                     TextButton(onClick = onNewChatClick) {
@@ -535,6 +621,8 @@ fun ChatsListScreen(
                                             blockedUserIds = blockedUserIds,
                                             blockedEitherWayUserIds = blockedEitherWayUserIds,
                                             isLocked = lockedChatIds.contains(room.id),
+                                            isMuted = mutedChatIds.contains(room.id),
+                                            draftText = draftByChat[room.id].orEmpty(),
                                             isDarkTheme = isDarkTheme,
                                             themeSpec = chatThemes[room.id],
                                             typingClockMs = typingClockMs,
@@ -544,6 +632,7 @@ fun ChatsListScreen(
                                             onTogglePin = onTogglePin,
                                             onToggleArchive = onToggleArchive,
                                             onToggleLock = onToggleLockChat,
+                                            onToggleMute = onToggleMuteChat,
                                             onCustomizeTheme = { themeSheetRoom = it },
                                             onDeleteChat = onDeleteChat
                                         )
@@ -563,6 +652,8 @@ fun ChatsListScreen(
                                             blockedUserIds = blockedUserIds,
                                             blockedEitherWayUserIds = blockedEitherWayUserIds,
                                             isLocked = lockedChatIds.contains(room.id),
+                                            isMuted = mutedChatIds.contains(room.id),
+                                            draftText = draftByChat[room.id].orEmpty(),
                                             isDarkTheme = isDarkTheme,
                                             themeSpec = chatThemes[room.id],
                                             typingClockMs = typingClockMs,
@@ -572,6 +663,7 @@ fun ChatsListScreen(
                                             onTogglePin = onTogglePin,
                                             onToggleArchive = onToggleArchive,
                                             onToggleLock = onToggleLockChat,
+                                            onToggleMute = onToggleMuteChat,
                                             onCustomizeTheme = { themeSheetRoom = it },
                                             onDeleteChat = onDeleteChat
                                         )
@@ -615,6 +707,8 @@ fun ChatsListScreen(
                                         blockedUserIds = blockedUserIds,
                                         blockedEitherWayUserIds = blockedEitherWayUserIds,
                                         isLocked = lockedChatIds.contains(room.id),
+                                        isMuted = mutedChatIds.contains(room.id),
+                                        draftText = draftByChat[room.id].orEmpty(),
                                         isDarkTheme = isDarkTheme,
                                         themeSpec = chatThemes[room.id],
                                         typingClockMs = typingClockMs,
@@ -624,6 +718,7 @@ fun ChatsListScreen(
                                         onTogglePin = onTogglePin,
                                         onToggleArchive = onToggleArchive,
                                         onToggleLock = onToggleLockChat,
+                                        onToggleMute = onToggleMuteChat,
                                         onCustomizeTheme = { themeSheetRoom = it },
                                         onDeleteChat = onDeleteChat
                                     )
@@ -649,7 +744,7 @@ fun ChatsListScreen(
     val targetThemeRoom = themeSheetRoom
     if (targetThemeRoom != null) {
         val currentPref = remember(targetThemeRoom.id, chatThemes) {
-            ChatThemePreference.fromWireString(chatThemes[targetThemeRoom.id])
+            ChatThemePreference.resolveForChat(chatThemes, targetThemeRoom.id)
         }
         ChatThemeBottomSheet(
             chatTitle = targetThemeRoom.displayTitleFor(currentUserId),
@@ -917,6 +1012,8 @@ private fun ChatRoomListItem(
     blockedUserIds: Set<String>,
     blockedEitherWayUserIds: Set<String>,
     isLocked: Boolean,
+    isMuted: Boolean = false,
+    draftText: String = "",
     isDarkTheme: Boolean,
     themeSpec: String?,
     typingClockMs: Long,
@@ -926,6 +1023,7 @@ private fun ChatRoomListItem(
     onTogglePin: (ChatRoom) -> Unit,
     onToggleArchive: (ChatRoom) -> Unit,
     onToggleLock: (ChatRoom) -> Unit,
+    onToggleMute: (ChatRoom) -> Unit,
     onCustomizeTheme: (ChatRoom) -> Unit,
     onDeleteChat: (ChatRoom) -> Unit
 ) {
@@ -989,10 +1087,19 @@ private fun ChatRoomListItem(
     } else {
         "is typing..."
     }
+    val haptics = LocalHapticFeedback.current
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart) {
-                onToggleArchive(room)
+            when (value) {
+                SwipeToDismissBoxValue.EndToStart -> {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onToggleArchive(room)
+                }
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onTogglePin(room)
+                }
+                SwipeToDismissBoxValue.Settled -> Unit
             }
             false
         }
@@ -1001,37 +1108,61 @@ private fun ChatRoomListItem(
     Box {
         SwipeToDismissBox(
             state = dismissState,
-            enableDismissFromStartToEnd = false,
+            enableDismissFromStartToEnd = true,
             enableDismissFromEndToStart = true,
             backgroundContent = {
+                val isPinSwipe = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd ||
+                    dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(20.dp))
                         .background(
-                            if (isArchived) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.secondaryContainer
+                            when {
+                                isPinSwipe -> roomAccent.copy(alpha = 0.2f)
+                                isArchived -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            }
                         )
                         .padding(horizontal = 20.dp),
-                    contentAlignment = Alignment.CenterEnd
+                    contentAlignment = if (isPinSwipe) Alignment.CenterStart else Alignment.CenterEnd
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = if (isArchived) "Unarchive" else "Archive",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Icon(
-                            imageVector = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
-                            contentDescription = if (isArchived) "Unarchive chat" else "Archive chat",
-                            tint = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSecondaryContainer
-                        )
+                    if (isPinSwipe) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = if (isPinned) "Unpin chat" else "Pin chat",
+                                tint = roomAccent
+                            )
+                            Text(
+                                text = if (isPinned) "Unpin" else "Pin",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = roomAccent
+                            )
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (isArchived) "Unarchive" else "Archive",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Icon(
+                                imageVector = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
+                                contentDescription = if (isArchived) "Unarchive chat" else "Archive chat",
+                                tint = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
                     }
                 }
             }
@@ -1058,9 +1189,9 @@ private fun ChatRoomListItem(
                     .testTag("chat_item_${room.id}")
             ) {
             Row(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 UserAvatar(
                     name = roomTitle,
@@ -1068,12 +1199,12 @@ private fun ChatRoomListItem(
                     photoUrl = otherProfile?.photoUrl.orEmpty(),
                     isOnline = isPeerOnline,
                     isGroup = room.isGroup,
-                    size = 52.dp
+                    size = 48.dp
                 )
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1125,6 +1256,14 @@ private fun ChatRoomListItem(
                                     imageVector = Icons.Rounded.Block,
                                     contentDescription = "Blocked user",
                                     tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            if (isMuted) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NotificationsOff,
+                                    contentDescription = "Chat muted",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(13.dp)
                                 )
                             }
@@ -1226,23 +1365,36 @@ private fun ChatRoomListItem(
                                     modifier = Modifier.size(13.dp)
                                 )
                             }
-                            Text(
-                                text = when {
-                                    othersTyping -> typingText
-                                    normalizedPreview.isNotBlank() -> normalizedPreview
-                                    else -> "Say hello!"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (othersTyping) FontWeight.Medium else FontWeight.Normal,
-                                color = if (othersTyping) roomAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = if (othersTyping) {
-                                    Modifier.testTag("chat_list_typing_${room.id}")
-                                } else {
-                                    Modifier
-                                }
-                            )
+                            val hasDraft = !othersTyping && draftText.isNotBlank()
+                            if (hasDraft) {
+                                Text(
+                                    text = "Draft: ${draftText.trim().replace('\n', ' ')}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = roomAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("chat_list_draft_${room.id}")
+                                )
+                            } else {
+                                Text(
+                                    text = when {
+                                        othersTyping -> typingText
+                                        normalizedPreview.isNotBlank() -> normalizedPreview
+                                        else -> "Say hello!"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (othersTyping) FontWeight.Medium else FontWeight.Normal,
+                                    color = if (othersTyping) roomAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = if (othersTyping) {
+                                        Modifier.testTag("chat_list_typing_${room.id}")
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
                         }
 
                         if (isArchived) {
@@ -1296,6 +1448,19 @@ private fun ChatRoomListItem(
                 onClick = {
                     menuExpanded = false
                     onTogglePin(room)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text(if (isMuted) "Unmute chat" else "Mute chat") },
+                leadingIcon = {
+                    Icon(
+                        if (isMuted) Icons.Rounded.Notifications else Icons.Rounded.NotificationsOff,
+                        contentDescription = null
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onToggleMute(room)
                 }
             )
             DropdownMenuItem(

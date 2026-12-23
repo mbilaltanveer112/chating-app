@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -26,7 +28,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -53,9 +57,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.ui.theme.ElectricTeal
 import com.example.data.auth.AuthSessionStore
 import com.example.data.auth.MongoAuthRepository
 import com.example.data.auth.PulseAuthFactory
@@ -125,7 +131,7 @@ fun AuthScreen(
                     e164Phone = initialProfileSetupPhone.orEmpty()
                 )
             } else {
-                AuthStep.UsernameLogin
+                AuthStep.PhoneEntry
             }
         )
     }
@@ -625,7 +631,7 @@ fun AuthScreen(
         }
     }
 
-    if (authStep != AuthStep.UsernameLogin && authStep !is AuthStep.VerifiedSuccess && authStep !is AuthStep.ProfileSetup) {
+    if (authStep != AuthStep.PhoneEntry && authStep != AuthStep.UsernameLogin && authStep !is AuthStep.VerifiedSuccess && authStep !is AuthStep.ProfileSetup) {
         BackHandler(enabled = !isUsernameAuthLoading && !isPhoneSending && !isVerifyingOtp) {
             errorMessage = null
             forgotInfoMessage = null
@@ -660,11 +666,11 @@ fun AuthScreen(
                 .padding(horizontal = 24.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // App Hero Header
+            // App Hero Header — dark scrim keeps white text legible in both Light & Dark themes
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(150.dp)
+                    .height(144.dp)
                     .clip(RoundedCornerShape(26.dp))
                     .border(
                         width = 1.dp,
@@ -684,8 +690,8 @@ fun AuthScreen(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color.Transparent,
-                                    MaterialTheme.colorScheme.background.copy(alpha = 0.90f)
+                                    Color.Black.copy(alpha = 0.12f),
+                                    Color.Black.copy(alpha = 0.82f)
                                 )
                             )
                         )
@@ -699,14 +705,14 @@ fun AuthScreen(
                 ) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = ElectricTeal,
                         modifier = Modifier.size(44.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Rounded.Bolt,
                                 contentDescription = "PulseChat logo",
-                                tint = MaterialTheme.colorScheme.onPrimary,
+                                tint = Color(0xFF042F2E),
                                 modifier = Modifier.size(26.dp)
                             )
                         }
@@ -715,17 +721,35 @@ fun AuthScreen(
                         Text(
                             text = "PulseChat",
                             style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground,
+                            color = Color.White,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Server-Managed Encrypted Messaging",
+                            text = "Private, real-time messaging",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = ElectricTeal,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
+            }
+
+            if (authStep == AuthStep.PhoneEntry || authStep == AuthStep.UsernameLogin) {
+                val anyBusy = isUsernameAuthLoading || isGoogleLoading || isPhoneSending || isCheckingAutoSignIn
+                AuthModeSwitcher(
+                    isPhoneSelected = authStep == AuthStep.PhoneEntry,
+                    enabled = !anyBusy,
+                    onSelectPhone = {
+                        errorMessage = null
+                        infoMessage = null
+                        authStep = AuthStep.PhoneEntry
+                    },
+                    onSelectUsername = {
+                        errorMessage = null
+                        infoMessage = null
+                        authStep = AuthStep.UsernameLogin
+                    }
+                )
             }
 
             AnimatedContent(
@@ -734,143 +758,39 @@ fun AuthScreen(
             ) { step ->
                 when (step) {
                     AuthStep.UsernameLogin -> {
-                        val anyBusy = isUsernameAuthLoading || isGoogleLoading || isPhoneSending || isCheckingAutoSignIn
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            UsernameLoginCard(
-                                username = loginUsername,
-                                password = loginPassword,
-                                rememberMe = rememberMe,
-                                isLoading = isUsernameAuthLoading,
-                                errorMessage = errorMessage,
-                                infoMessage = infoMessage ?: if (showColdStartHint) {
-                                    "Waking up the authentication server. First request can take up to a minute..."
-                                } else {
-                                    null
-                                },
-                                onUsernameChange = {
-                                    loginUsername = it
-                                    errorMessage = null
-                                },
-                                onPasswordChange = {
-                                    loginPassword = it
-                                    errorMessage = null
-                                },
-                                onRememberMeChange = { rememberMe = it },
-                                onLoginClick = { submitUsernameLogin() },
-                                onForgotPasswordClick = {
-                                    errorMessage = null
-                                    infoMessage = null
-                                    forgotUsername = loginUsername
-                                    authStep = AuthStep.ForgotPassword
-                                },
-                                onCreateAccountClick = {
-                                    errorMessage = null
-                                    infoMessage = null
-                                    authStep = AuthStep.UsernameSignUp
-                                }
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                HorizontalDivider(
-                                    modifier = Modifier.weight(1f),
-                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                                )
-                                Text(
-                                    text = "or continue with",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                HorizontalDivider(
-                                    modifier = Modifier.weight(1f),
-                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                                )
+                        UsernameLoginCard(
+                            username = loginUsername,
+                            password = loginPassword,
+                            rememberMe = rememberMe,
+                            isLoading = isUsernameAuthLoading,
+                            errorMessage = errorMessage,
+                            infoMessage = infoMessage ?: if (showColdStartHint) {
+                                "Taking a moment to connect. Hang tight..."
+                            } else {
+                                null
+                            },
+                            onUsernameChange = {
+                                loginUsername = it
+                                errorMessage = null
+                            },
+                            onPasswordChange = {
+                                loginPassword = it
+                                errorMessage = null
+                            },
+                            onRememberMeChange = { rememberMe = it },
+                            onLoginClick = { submitUsernameLogin() },
+                            onForgotPasswordClick = {
+                                errorMessage = null
+                                infoMessage = null
+                                forgotUsername = loginUsername
+                                authStep = AuthStep.ForgotPassword
+                            },
+                            onCreateAccountClick = {
+                                errorMessage = null
+                                infoMessage = null
+                                authStep = AuthStep.UsernameSignUp
                             }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        errorMessage = null
-                                        authStep = AuthStep.PhoneEntry
-                                    },
-                                    enabled = !anyBusy,
-                                    shape = RoundedCornerShape(16.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("phone_auth_mode_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PhoneAndroid,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Phone", fontWeight = FontWeight.SemiBold)
-                                }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        errorMessage = null
-                                        isGoogleLoading = true
-                                        onHoldAuthNavigation(true)
-                                        onGoogleSignInClicked(
-                                            context = context,
-                                            credentialManager = credentialManager,
-                                            onAuthSuccess = {
-                                                scope.launch {
-                                                    isGoogleLoading = false
-                                                    completeSignInRouting(
-                                                        successTitle = "Welcome back!",
-                                                        userSubtitle = "",
-                                                        showVerifiedCard = false
-                                                    )
-                                                }
-                                            },
-                                            onAuthError = { msg ->
-                                                onHoldAuthNavigation(false)
-                                                isGoogleLoading = false
-                                                errorMessage = msg
-                                            },
-                                            scope = scope,
-                                            onAuthCancelled = {
-                                                onHoldAuthNavigation(false)
-                                                isGoogleLoading = false
-                                            }
-                                        )
-                                    },
-                                    enabled = !anyBusy,
-                                    shape = RoundedCornerShape(16.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("google_sign_in_button")
-                                ) {
-                                    if (isGoogleLoading || isCheckingAutoSignIn) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(18.dp),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            strokeWidth = 2.dp
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (isCheckingAutoSignIn) "Checking..." else "Google...",
-                                            style = MaterialTheme.typography.labelLarge
-                                        )
-                                    } else {
-                                        Text("Google", fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                        }
+                        )
                     }
 
                     AuthStep.UsernameSignUp -> {
@@ -885,7 +805,7 @@ fun AuthScreen(
                             isLoading = isUsernameAuthLoading,
                             errorMessage = errorMessage,
                             infoMessage = if (showColdStartHint) {
-                                "Waking up the authentication server. First request can take up to a minute..."
+                                "Taking a moment to connect. Hang tight..."
                             } else {
                                 null
                             },
@@ -970,6 +890,7 @@ fun AuthScreen(
                             isPhoneSending = isPhoneSending,
                             isOtherBusy = isGoogleLoading || isCheckingAutoSignIn,
                             errorMessage = errorMessage,
+                            showBackButton = false,
                             onBackToLogin = {
                                 errorMessage = null
                                 authStep = AuthStep.UsernameLogin
@@ -1058,6 +979,112 @@ fun AuthScreen(
                     }
                 }
             }
+
+            if (authStep == AuthStep.PhoneEntry || authStep == AuthStep.UsernameLogin) {
+                val anyBusy = isUsernameAuthLoading || isGoogleLoading || isPhoneSending || isCheckingAutoSignIn
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    )
+                    Text(
+                        text = "or continue with",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        errorMessage = null
+                        isGoogleLoading = true
+                        onHoldAuthNavigation(true)
+                        onGoogleSignInClicked(
+                            context = context,
+                            credentialManager = credentialManager,
+                            onAuthSuccess = {
+                                scope.launch {
+                                    isGoogleLoading = false
+                                    completeSignInRouting(
+                                        successTitle = "Welcome back!",
+                                        userSubtitle = "",
+                                        showVerifiedCard = false
+                                    )
+                                }
+                            },
+                            onAuthError = { msg ->
+                                onHoldAuthNavigation(false)
+                                isGoogleLoading = false
+                                errorMessage = msg
+                            },
+                            scope = scope,
+                            onAuthCancelled = {
+                                onHoldAuthNavigation(false)
+                                isGoogleLoading = false
+                            }
+                        )
+                    },
+                    enabled = !anyBusy,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("google_sign_in_button")
+                ) {
+                    if (isGoogleLoading || isCheckingAutoSignIn) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isCheckingAutoSignIn) "Checking session..." else "Signing in with Google...",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    } else {
+                        Text(
+                            text = "Sign in with Google",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.weight(1f, fill = true))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Encrypted in transit · Protected account recovery",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
         }
     }
 
@@ -1070,5 +1097,95 @@ fun AuthScreen(
             },
             onDismiss = { showCountryPicker = false }
         )
+    }
+}
+
+@Composable
+private fun AuthModeSwitcher(
+    isPhoneSelected: Boolean,
+    enabled: Boolean,
+    onSelectPhone: () -> Unit,
+    onSelectUsername: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                shape = RoundedCornerShape(18.dp)
+            )
+            .padding(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            AuthModeTab(
+                label = "Phone",
+                icon = Icons.Rounded.PhoneAndroid,
+                selected = isPhoneSelected,
+                enabled = enabled,
+                onClick = onSelectPhone,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("phone_auth_mode_button")
+            )
+            AuthModeTab(
+                label = "Username",
+                icon = Icons.Rounded.AlternateEmail,
+                selected = !isPhoneSelected,
+                enabled = enabled,
+                onClick = onSelectUsername,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("username_auth_mode_button")
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuthModeTab(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent
+    val fgColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bgColor,
+        tonalElevation = if (selected) 2.dp else 0.dp,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fgColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = fgColor
+            )
+        }
     }
 }

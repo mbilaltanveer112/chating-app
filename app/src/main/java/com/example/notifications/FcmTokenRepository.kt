@@ -31,7 +31,8 @@ interface PushNotificationDispatcher {
         preview: String,
         messageType: MessageType,
         isEncrypted: Boolean,
-        sentAtEpochMs: Long = System.currentTimeMillis()
+        sentAtEpochMs: Long = System.currentTimeMillis(),
+        isViewOnce: Boolean = false
     )
 
     suspend fun notifyCallEvent(
@@ -50,7 +51,8 @@ object NoOpPushNotificationDispatcher : PushNotificationDispatcher {
         preview: String,
         messageType: MessageType,
         isEncrypted: Boolean,
-        sentAtEpochMs: Long
+        sentAtEpochMs: Long,
+        isViewOnce: Boolean
     ) = Unit
 }
 
@@ -197,20 +199,27 @@ class FcmTokenRepository(
         preview: String,
         messageType: MessageType,
         isEncrypted: Boolean,
-        sentAtEpochMs: Long
+        sentAtEpochMs: Long,
+        isViewOnce: Boolean
     ) {
         if (normalizedBaseUrl.isBlank()) return
         if (chatId.isBlank() || messageId.isBlank()) return
         try {
             val idToken = currentFirebaseIdToken() ?: return
-            val safePreview = if (isEncrypted) "" else preview.trim().take(220)
+            val safePreview = when {
+                isViewOnce && messageType == MessageType.VOICE -> "Voice Message • View Once"
+                isViewOnce -> "Photo • View Once"
+                isEncrypted -> ""
+                else -> preview.trim().take(220)
+            }
             val payload = JSONObject()
                 .put("chatId", chatId)
                 .put("messageId", messageId)
                 .put("preview", safePreview)
                 .put("messageType", messageType.wireValue)
-                .put("isEncrypted", isEncrypted)
+                .put("isEncrypted", isEncrypted || isViewOnce)
                 .put("sentAtEpochMs", sentAtEpochMs)
+                .put("viewOnce", isViewOnce)
 
             executeAuthenticatedJsonRequest(
                 method = "POST",

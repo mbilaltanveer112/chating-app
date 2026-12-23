@@ -93,6 +93,8 @@ fun UpdatesScreen(
     onPostPhotoStatus: (bitmap: Bitmap, caption: String, onDone: () -> Unit) -> Unit,
     onMarkStatusViewed: (StatusUpdate) -> Unit,
     onDeleteStatus: (StatusUpdate, onDone: () -> Unit) -> Unit,
+    onReplyToStatus: (ownerUid: String, ownerName: String, statusPreview: String, replyText: String) -> Unit = { _, _, _, _ -> },
+    onReactToStatus: (ownerUid: String, ownerName: String, statusPreview: String, emoji: String) -> Unit = { _, _, _, _ -> },
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -409,6 +411,14 @@ fun UpdatesScreen(
                         activeViewer = null
                     }
                 }
+            },
+            onReplyToStatus = { status, reply ->
+                val preview = status.text.ifBlank { "Photo status" }.take(60)
+                onReplyToStatus(status.userId, syncedViewer.ownerName, preview, reply)
+            },
+            onReactToStatus = { status, emoji ->
+                val preview = status.text.ifBlank { "Photo status" }.take(60)
+                onReactToStatus(status.userId, syncedViewer.ownerName, preview, emoji)
             },
             onDismiss = { activeViewer = null }
         )

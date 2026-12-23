@@ -1,12 +1,16 @@
 package com.example.ui.components
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,7 +40,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
@@ -56,10 +59,14 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -311,73 +318,119 @@ fun VoiceNoteContent(
     progress: Float,
     onTogglePlay: () -> Unit,
     modifier: Modifier = Modifier,
-    activeColorOverride: Color? = null
+    activeColorOverride: Color? = null,
+    playbackSpeed: Float = 1f,
+    onCycleSpeed: (() -> Unit)? = null,
+    onSeekTo: ((Float) -> Unit)? = null
 ) {
     val activeColor = activeColorOverride
         ?: if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
     val trackColor = activeColor.copy(alpha = 0.28f)
-    val bars = remember(message.waveform) {
-        if (message.waveform.isNotEmpty()) message.waveform
-        else listOf(22, 45, 78, 35, 64, 92, 50, 74, 30, 82, 48, 60, 42, 70, 38, 55, 65, 28)
+    val bars = remember(message.waveform) { message.waveform }
+    val speedLabel = when {
+        playbackSpeed >= 1.9f -> "2x"
+        playbackSpeed >= 1.4f -> "1.5x"
+        else -> "1x"
+    }
+
+    var isScrubbing by remember(message.id) { mutableStateOf(false) }
+    var scrubProgress by remember(message.id) { mutableFloatStateOf(progress.coerceIn(0f, 1f)) }
+    val shownProgress = (if (isScrubbing) scrubProgress else progress).coerceIn(0f, 1f)
+    val totalMs = message.durationMs.coerceAtLeast(0L)
+    val durationLabel = if (isPlaying || isScrubbing || shownProgress > 0.01f) {
+        val elapsedMs = (totalMs * shownProgress).toLong().coerceIn(0L, totalMs)
+        "${MediaUtils.formatDuration(elapsedMs)} / ${MediaUtils.formatDuration(totalMs)}"
+    } else {
+        MediaUtils.formatDuration(totalMs)
     }
 
     Row(
         modifier = modifier
-            .widthIn(min = 210.dp, max = 270.dp)
-            .padding(vertical = 4.dp),
+            .widthIn(min = 224.dp, max = 284.dp)
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Surface(
             shape = CircleShape,
             color = activeColor.copy(alpha = 0.16f),
             modifier = Modifier
-                .size(44.dp)
+                .size(48.dp)
                 .clickable(onClick = onTogglePlay)
                 .testTag("voice_play_button_${message.id}")
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
-                    tint = activeColor,
-                    modifier = Modifier.size(24.dp)
-                )
+                AnimatedContent(
+                    targetState = isPlaying,
+                    transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(120)) },
+                    label = "voice_play_icon_transition"
+                ) { playing ->
+                    Icon(
+                        imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playing) "Pause voice note" else "Play voice note",
+                        tint = activeColor,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
         }
 
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(0.dp)
         ) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(26.dp)
+            InteractiveAudioWaveform(
+                bars = bars,
+                progress = shownProgress,
+                isPlaying = isPlaying,
+                activeColor = activeColor,
+                trackColor = trackColor,
+                barCount = 26,
+                waveformHeight = 28.dp,
+                onSeekPreview = if (onSeekTo != null) {
+                    { frac ->
+                        isScrubbing = true
+                        scrubProgress = frac
+                    }
+                } else null,
+                onSeekCommit = if (onSeekTo != null) {
+                    { frac ->
+                        isScrubbing = false
+                        scrubProgress = frac
+                        onSeekTo(frac)
+                    }
+                } else null,
+                scrubbingTestTag = "voice_waveform_seek_${message.id}"
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val barCount = bars.size
-                val gap = 3.dp.toPx()
-                val totalGap = gap * (barCount - 1)
-                val barWidth = ((size.width - totalGap) / barCount).coerceAtLeast(2.dp.toPx())
-                bars.forEachIndexed { idx, amp ->
-                    val frac = (amp.coerceIn(10, 100) / 100f)
-                    val barHeight = (size.height * frac).coerceAtLeast(4.dp.toPx())
-                    val x = idx * (barWidth + gap)
-                    val y = (size.height - barHeight) / 2f
-                    val isPlayed = (idx.toFloat() / barCount.toFloat()) <= progress && (isPlaying || progress > 0f)
-                    drawRoundRect(
-                        color = if (isPlayed) activeColor else trackColor,
-                        topLeft = Offset(x, y),
-                        size = Size(barWidth, barHeight),
-                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
-                    )
+                Text(
+                    text = durationLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = activeColor.copy(alpha = 0.85f)
+                )
+                if (onCycleSpeed != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = activeColor.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onCycleSpeed)
+                            .testTag("voice_speed_button_${message.id}")
+                    ) {
+                        Text(
+                            text = speedLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = activeColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
                 }
             }
-            Text(
-                text = MediaUtils.formatDuration(message.durationMs),
-                style = MaterialTheme.typography.labelSmall,
-                color = activeColor.copy(alpha = 0.85f)
-            )
         }
     }
 }
@@ -522,8 +575,7 @@ fun FullScreenImageDialog(
     caption: String,
     isAiImage: Boolean,
     onDismiss: () -> Unit,
-    onSaveToGallery: () -> Unit,
-    onEditWithAi: () -> Unit
+    onSaveToGallery: () -> Unit
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -563,32 +615,7 @@ fun FullScreenImageDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (isAiImage) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = "AI Generated",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Gemini AI Image",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
+                Spacer(modifier = Modifier.width(8.dp))
 
                 IconButton(
                     onClick = onDismiss,
@@ -624,7 +651,7 @@ fun FullScreenImageDialog(
                     OutlinedButton(
                         onClick = onSaveToGallery,
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .height(48.dp)
                     ) {
                         Icon(
@@ -633,22 +660,7 @@ fun FullScreenImageDialog(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Save")
-                    }
-                    Button(
-                        onClick = onEditWithAi,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("viewer_edit_with_ai_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "Edit with AI",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Edit with AI")
+                        Text("Save to Gallery")
                     }
                 }
             }

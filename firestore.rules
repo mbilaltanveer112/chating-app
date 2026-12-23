@@ -443,7 +443,62 @@ service cloud.firestore {
              (!('expiresAtEpochMs' in data) || (data.expiresAtEpochMs is int && data.expiresAtEpochMs >= 0)) &&
              (!('systemEventType' in data) || (data.systemEventType is string && data.systemEventType.size() <= 40)) &&
              (!('screenshotActorId' in data) || (data.screenshotActorId is string && data.screenshotActorId.size() <= 128)) &&
+             (!('viewOnce' in data) || data.viewOnce is bool) &&
+             (!('viewOnceOpenedByUids' in data) || isBoundedStringList(data.viewOnceOpenedByUids, 0, 20)) &&
+             (!('viewOnceOpenedTimestamps' in data) || (data.viewOnceOpenedTimestamps is map && data.viewOnceOpenedTimestamps.size() <= 20)) &&
+             (!('viewOnceExpired' in data) || data.viewOnceExpired is bool) &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidViewOnceCreate(data) {
+      return data.get('viewOnce', false) == false ||
+             (
+               data.type in ['image', 'ai_image', 'voice'] &&
+               data.get('mediaUrl', '') == '' &&
+               data.get('mediaStoragePath', '') == '' &&
+               data.get('viewOnceOpenedByUids', []).size() == 0 &&
+               data.get('viewOnceOpenedTimestamps', {}).size() == 0 &&
+               data.get('viewOnceExpired', false) == false
+             );
+    }
+
+    function isViewOnceConsumptionUpdate() {
+      return existing().get('viewOnce', false) == true &&
+             request.auth.uid != existing().senderId &&
+             request.auth.uid in existing().memberUids &&
+             !(request.auth.uid in existing().get('viewOnceOpenedByUids', [])) &&
+             request.auth.uid in incoming().viewOnceOpenedByUids &&
+             incoming().viewOnceOpenedByUids.hasAll(existing().get('viewOnceOpenedByUids', [])) &&
+             incoming().viewOnceOpenedByUids.size() == existing().get('viewOnceOpenedByUids', []).size() + 1 &&
+             incoming().viewOnceOpenedTimestamps is map &&
+             request.auth.uid in incoming().viewOnceOpenedTimestamps &&
+             incoming().viewOnceOpenedTimestamps[request.auth.uid] is timestamp &&
+             incoming().viewOnceOpenedTimestamps[request.auth.uid] <= request.time &&
+             (
+               (incoming().diff(existing()).affectedKeys().hasOnly([
+                  'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'updatedAt'
+                ]) &&
+                incoming().get('viewOnceExpired', false) == existing().get('viewOnceExpired', false))
+               ||
+               (incoming().diff(existing()).affectedKeys().hasOnly([
+                  'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'viewOnceExpired',
+                  'mediaData', 'mediaUrl', 'mediaStoragePath',
+                  'encryptedPayload', 'encryptedMediaData', 'wrappedKeys',
+                  'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
+                  'updatedAt'
+                ]) &&
+                incoming().viewOnceExpired == true &&
+                incoming().viewOnceOpenedByUids.size() >= (existing().memberUids.size() - 1) &&
+                incoming().get('mediaData', '') == '' &&
+                incoming().get('mediaUrl', '') == '' &&
+                incoming().get('mediaStoragePath', '') == '' &&
+                incoming().get('encryptedPayload', '') == '' &&
+                incoming().get('encryptedMediaData', '') == '' &&
+                incoming().get('wrappedKeys', {}).size() == 0 &&
+                incoming().get('serverEncryptedPayload', '') == '' &&
+                incoming().get('serverEncryptedMedia', '') == '' &&
+                incoming().get('serverWrappedDek', '') == '')
+             );
     }
 
     function isValidCallType(t) {
@@ -965,9 +1020,11 @@ service cloud.firestore {
                            'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
                            'migratedFromLegacy', 'migratedAt', 'expiresAtEpochMs',
                            'systemEventType', 'screenshotActorId',
+                           'viewOnce', 'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'viewOnceExpired',
                            'createdAt', 'updatedAt'
                          ]) &&
                          isValidMessage(incoming()) &&
+                         isValidViewOnceCreate(incoming()) &&
                          exists(/databases/$(database)/documents/chats/$(chatId)) &&
                          isChatMessagingAllowed(chatId, request.auth.uid);
 
@@ -979,6 +1036,7 @@ service cloud.firestore {
                          incoming().chatId == existing().chatId &&
                          incoming().senderId == existing().senderId &&
                          incoming().createdAt == existing().createdAt &&
+                         incoming().get('viewOnce', false) == existing().get('viewOnce', false) &&
                          (
                            (request.auth.uid == existing().senderId &&
                             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -988,7 +1046,8 @@ service cloud.firestore {
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'deliveredByUids', 'deliveredTimestamps',
                              'readByUids', 'readTimestamps', 'reactions', 'updatedAt'
-                           ])
+                           ]) ||
+                           isViewOnceConsumptionUpdate()
                          );
 
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) &&

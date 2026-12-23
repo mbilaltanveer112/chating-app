@@ -89,7 +89,6 @@ class TypingIndicatorUiTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }
@@ -173,7 +172,6 @@ class TypingIndicatorUiTest {
                     onToggleArchive = {},
                     onDeleteChat = {},
                     onNewChatClick = {},
-                    onOpenAiStudioClick = {}
                 )
             }
         }
@@ -237,7 +235,6 @@ class TypingIndicatorUiTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }

@@ -128,6 +128,33 @@ class DeviceSecurityStore(private val context: Context) {
         }
     }
 
+    suspend fun saveRecoveryCodeLocally(userId: String, recoveryCode: String) {
+        if (userId.isBlank() || recoveryCode.isBlank()) return
+        val key = stringPreferencesKey("e2ee_recovery_code_$userId")
+        val wrapped = E2eeCryptoManager.wrapSecretStringForStorage(
+            E2eeCryptoManager.formatRecoveryCode(recoveryCode)
+        )
+        appContext.securityDataStore.edit { prefs ->
+            prefs[key] = wrapped
+        }
+    }
+
+    suspend fun loadRecoveryCodeLocally(userId: String): String? {
+        if (userId.isBlank()) return null
+        val key = stringPreferencesKey("e2ee_recovery_code_$userId")
+        val wrapped = appContext.securityDataStore.data.map { prefs -> prefs[key] }.first()
+            ?: return null
+        return E2eeCryptoManager.unwrapSecretStringFromStorage(wrapped)
+    }
+
+    suspend fun clearRecoveryCodeLocally(userId: String) {
+        if (userId.isBlank()) return
+        val key = stringPreferencesKey("e2ee_recovery_code_$userId")
+        appContext.securityDataStore.edit { prefs ->
+            prefs.remove(key)
+        }
+    }
+
     companion object {
         private val KEY_DEVICE_ID = stringPreferencesKey("device_installation_id")
         private val KEY_APP_LOCK_ENABLED = androidx.datastore.preferences.core.booleanPreferencesKey("app_lock_enabled")

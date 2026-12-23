@@ -30,6 +30,15 @@ class MessageSecurityBridge {
             if (msg.deleted) {
                 return@map msg.copy(decryptionError = "")
             }
+            if (msg.viewOnce && msg.viewOnceExpired) {
+                evictMessage(msg.id)
+                return@map msg.copy(
+                    text = "",
+                    mediaData = "",
+                    mediaUrl = "",
+                    decryptionError = ""
+                )
+            }
             if (msg.isUnrecoverableLegacy) {
                 return@map msg.copy(
                     isEncrypted = true,
@@ -194,6 +203,15 @@ class MessageSecurityBridge {
     fun hasCachedServerMessage(message: ChatMessage): Boolean {
         val serverCacheKey = "srv|${message.id}|${message.serverKeyId}|${message.serverEncryptedPayload.hashCode()}"
         return decryptedCache.containsKey(serverCacheKey) || sentInSessionCache.containsKey(message.id)
+    }
+
+    fun evictMessage(messageId: String) {
+        if (messageId.isBlank()) return
+        sentInSessionCache.remove(messageId)
+        val keysToRemove = decryptedCache.keys.filter { key ->
+            key.startsWith("$messageId|") || key.startsWith("srv|$messageId|")
+        }
+        keysToRemove.forEach { decryptedCache.remove(it) }
     }
 
     fun clearCache() {

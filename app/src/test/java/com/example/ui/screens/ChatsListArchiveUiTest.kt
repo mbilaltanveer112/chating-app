@@ -92,7 +92,6 @@ class ChatsListArchiveUiTest {
                     onBatchUnarchiveChats = { batchUnarchivedCalls += it },
                     onDeleteChat = {},
                     onNewChatClick = {},
-                    onOpenAiStudioClick = {}
                 )
             }
         }
@@ -170,7 +169,6 @@ class ChatsListArchiveUiTest {
                     onBatchUnarchiveChats = { batchUnarchivedCalls += it },
                     onDeleteChat = {},
                     onNewChatClick = {},
-                    onOpenAiStudioClick = {}
                 )
             }
         }

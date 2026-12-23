@@ -110,7 +110,6 @@ class ReadReceiptUiTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }
@@ -261,7 +260,6 @@ class ReadReceiptUiTest {
                     onToggleArchive = {},
                     onDeleteChat = {},
                     onNewChatClick = {},
-                    onOpenAiStudioClick = {}
                 )
             }
         }

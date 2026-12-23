@@ -122,8 +122,12 @@ class SecurityRepository(
 
     data class E2eeKeyBackup(
         val activeFingerprint: String,
-        val materials: List<com.example.security.LocalE2eeKeyMaterial>
-    )
+        val materials: List<com.example.security.LocalE2eeKeyMaterial>,
+        val protectedEntries: List<String> = emptyList(),
+        val unprotectedCount: Int = materials.size
+    ) {
+        val hasProtectedEntries: Boolean get() = protectedEntries.isNotEmpty()
+    }
 
     suspend fun getE2eeKeyBackup(userId: String): E2eeKeyBackup? {
         if (userId.isBlank()) return null
@@ -136,11 +140,23 @@ class SecurityRepository(
             val rawList = (snap.get("materials") as? List<*>)
                 .orEmpty()
                 .filterIsInstance<String>()
+            val protected = rawList.filter {
+                com.example.security.E2eeCryptoManager.isProtectedCloudBackupEntry(it)
+            }
             val decoded = rawList.mapNotNull { encoded ->
                 com.example.security.E2eeCryptoManager.decodeMaterialFromCloudBackup(encoded)
                     ?.takeIf { it.userId == userId }
             }
-            if (decoded.isEmpty()) null else E2eeKeyBackup(activeFp, decoded)
+            if (decoded.isEmpty() && protected.isEmpty()) {
+                null
+            } else {
+                E2eeKeyBackup(
+                    activeFingerprint = activeFp,
+                    materials = decoded,
+                    protectedEntries = protected,
+                    unprotectedCount = decoded.size
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -164,6 +180,39 @@ class SecurityRepository(
             com.example.security.E2eeCryptoManager.encodeMaterialForCloudBackup(it)
         }.filter { it.length <= 4000 }
         require(encoded.isNotEmpty()) { "Encoded E2EE key backup exceeds size limits" }
+        val resolvedActiveFp = activeFingerprint.ifBlank { ownMaterials.first().keyFingerprint }.take(64)
+        val ref = db.collection("users").document(uid)
+            .collection("security").document("e2ee_key_backup")
+        val payload = hashMapOf<String, Any>(
+            "docType" to "e2ee_key_backup",
+            "activeFingerprint" to resolvedActiveFp,
+            "materials" to encoded,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        upsertSecurityDoc(ref, payload)
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+    }
+
+    suspend fun saveProtectedE2eeKeyBackup(
+        activeFingerprint: String,
+        materials: List<com.example.security.LocalE2eeKeyMaterial>,
+        recoveryCode: String
+    ): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        val ownMaterials = materials
+            .filter { it.userId == uid }
+            .distinctBy { it.keyFingerprint }
+            .sortedByDescending { it.keyVersion }
+            .take(20)
+        require(ownMaterials.isNotEmpty()) { "No E2EE key material to back up" }
+        val encoded = ownMaterials.map {
+            com.example.security.E2eeCryptoManager.encodeMaterialWithRecoveryCode(it, recoveryCode)
+        }.filter { it.length <= 4000 }
+        require(encoded.size == ownMaterials.size && encoded.isNotEmpty()) {
+            "Protected E2EE key backup exceeds size limits"
+        }
         val resolvedActiveFp = activeFingerprint.ifBlank { ownMaterials.first().keyFingerprint }.take(64)
         val ref = db.collection("users").document(uid)
             .collection("security").document("e2ee_key_backup")

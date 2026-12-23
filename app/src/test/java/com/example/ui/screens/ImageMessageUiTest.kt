@@ -94,7 +94,6 @@ class ImageMessageUiTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }

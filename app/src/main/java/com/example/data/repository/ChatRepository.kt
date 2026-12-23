@@ -1084,9 +1084,14 @@ class ChatRepository(
         expiresAtEpochMs: Long,
         systemEventType: String?,
         screenshotActorId: String?,
-        chatPreviewOverride: String?
+        chatPreviewOverride: String?,
+        viewOnce: Boolean
     ): Result<String> = runCatching {
         val uid = requireUserId()
+        val isViewOnceMedia = viewOnce && (type == MessageType.IMAGE || type == MessageType.AI_IMAGE || type == MessageType.VOICE)
+        if (isViewOnceMedia && (!mediaUrl.isNullOrBlank() || !mediaStoragePath.isNullOrBlank())) {
+            throw IllegalArgumentException("View once media cannot be stored as a public URL.")
+        }
         val messageId = messageIdOverride?.takeIf { it.isNotBlank() }
             ?: "msg_${UUID.randomUUID().toString().replace("-", "").take(20)}"
         val msgRef = db.collection("chats").document(chatId).collection("messages").document(messageId)
@@ -1097,7 +1102,7 @@ class ChatRepository(
             "senderName" to senderName.trim().ifBlank { "User" }.take(50),
             "memberUids" to memberUids.distinct().take(20),
             "type" to type.wireValue,
-            "text" to text.take(4000),
+            "text" to if (isViewOnceMedia) "" else text.take(4000),
             "deliveredByUids" to listOf(uid),
             "deliveredTimestamps" to mapOf(uid to FieldValue.serverTimestamp()),
             "readByUids" to listOf(uid),
@@ -1105,14 +1110,22 @@ class ChatRepository(
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
+        if (isViewOnceMedia) {
+            payload["viewOnce"] = true
+            payload["viewOnceOpenedByUids"] = emptyList<String>()
+            payload["viewOnceOpenedTimestamps"] = emptyMap<String, Any>()
+            payload["viewOnceExpired"] = false
+        }
         mediaData?.takeIf { it.isNotBlank() && it.length <= 450000 }?.let {
             payload["mediaData"] = it
         }
-        mediaUrl?.takeIf { it.isNotBlank() && it.length <= 2048 }?.let {
-            payload["mediaUrl"] = it
-        }
-        mediaStoragePath?.takeIf { it.isNotBlank() && it.length <= 300 }?.let {
-            payload["mediaStoragePath"] = it
+        if (!isViewOnceMedia) {
+            mediaUrl?.takeIf { it.isNotBlank() && it.length <= 2048 }?.let {
+                payload["mediaUrl"] = it
+            }
+            mediaStoragePath?.takeIf { it.isNotBlank() && it.length <= 300 }?.let {
+                payload["mediaStoragePath"] = it
+            }
         }
         mediaFileName?.takeIf { it.isNotBlank() }?.let {
             payload["mediaFileName"] = it.take(200)
@@ -1132,10 +1145,10 @@ class ChatRepository(
         if (replyTo != null && replyTo.id.isNotBlank()) {
             payload["replyToMessageId"] = replyTo.id.take(128)
             payload["replyToSenderName"] = replyTo.senderName.take(50)
-            payload["replyToPreview"] = if (isEncrypted) {
-                ""
-            } else {
-                buildPreviewText(replyTo.messageType, replyTo.text, replyTo.mediaFileName).take(200)
+            payload["replyToPreview"] = when {
+                isEncrypted -> ""
+                replyTo.viewOnce -> buildPreviewText(replyTo.messageType, "", "", true).take(200)
+                else -> buildPreviewText(replyTo.messageType, replyTo.text, replyTo.mediaFileName, false).take(200)
             }
         }
         forwardedFrom?.takeIf { it.isNotBlank() }?.let {
@@ -1166,7 +1179,7 @@ class ChatRepository(
 
         msgRef.set(payload).await()
 
-        val preview = (chatPreviewOverride ?: buildPreviewText(type, text, mediaFileName.orEmpty())).take(300)
+        val preview = (chatPreviewOverride ?: buildPreviewText(type, text, mediaFileName.orEmpty(), isViewOnceMedia)).take(300)
         db.collection("chats").document(chatId).update(
             mapOf(
                 "lastMessageText" to preview,
@@ -1328,11 +1341,91 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/$messageId")
     }
 
+    override suspend fun editMessage(
+        chatId: String,
+        messageId: String,
+        newText: String,
+        encryptedPayload: String?,
+        wrappedKeys: Map<String, Map<String, String>>?
+    ): Result<Unit> = runCatching {
+        requireUserId()
+        val updates = mutableMapOf<String, Any>(
+            "text" to newText,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (encryptedPayload != null && wrappedKeys != null) {
+            updates["encryptedPayload"] = encryptedPayload
+            updates["wrappedKeys"] = wrappedKeys
+        }
+        db.collection("chats").document(chatId)
+            .collection("messages").document(messageId)
+            .update(updates)
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/$messageId")
+    }
+
+    override suspend fun consumeViewOnceMessage(
+        chatId: String,
+        messageId: String
+    ): Result<Boolean> = runCatching {
+        val uid = requireUserId()
+        val msgRef = db.collection("chats").document(chatId).collection("messages").document(messageId)
+        db.runTransaction { tx ->
+            val snap = tx.get(msgRef)
+            if (!snap.exists()) return@runTransaction false
+            val isViewOnce = snap.getBoolean("viewOnce") == true
+            if (!isViewOnce) return@runTransaction false
+            if (snap.getBoolean("deleted") == true) return@runTransaction false
+            if (snap.getBoolean("viewOnceExpired") == true) return@runTransaction false
+            val senderId = snap.getString("senderId").orEmpty()
+            if (senderId == uid) return@runTransaction false
+            @Suppress("UNCHECKED_CAST")
+            val memberUids = (snap.get("memberUids") as? List<String>).orEmpty()
+            if (!memberUids.contains(uid)) return@runTransaction false
+            @Suppress("UNCHECKED_CAST")
+            val alreadyOpened = (snap.get("viewOnceOpenedByUids") as? List<String>).orEmpty()
+            if (alreadyOpened.contains(uid)) return@runTransaction false
+
+            val nextOpened = (alreadyOpened + uid).distinct()
+            val expectedRecipients = memberUids.filter { it.isNotBlank() && it != senderId }.distinct()
+            val allConsumed = expectedRecipients.isNotEmpty() && expectedRecipients.all { nextOpened.contains(it) }
+
+            val updates = mutableMapOf<String, Any>(
+                "viewOnceOpenedByUids" to nextOpened,
+                "viewOnceOpenedTimestamps.$uid" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (allConsumed) {
+                updates["viewOnceExpired"] = true
+                updates["mediaData"] = ""
+                updates["mediaUrl"] = ""
+                updates["mediaStoragePath"] = ""
+                updates["encryptedPayload"] = ""
+                updates["encryptedMediaData"] = ""
+                updates["wrappedKeys"] = emptyMap<String, Any>()
+                updates["serverEncryptedPayload"] = ""
+                updates["serverEncryptedMedia"] = ""
+                updates["serverWrappedDek"] = ""
+            }
+            tx.update(msgRef, updates)
+            true
+        }.await()
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/$messageId")
+    }
+
     suspend fun forwardMessage(
         targetChat: ChatRoom,
         senderName: String,
         original: ChatMessage
     ): Result<String> {
+        if (original.viewOnce) {
+            return Result.failure(IllegalStateException("View once messages cannot be forwarded."))
+        }
         return sendMessage(
             chatId = targetChat.id,
             memberUids = targetChat.memberUids,
@@ -1349,7 +1442,60 @@ class ChatRepository(
         )
     }
 
-    private fun buildPreviewText(type: MessageType, text: String, fileName: String): String {
+    suspend fun updateGroupTitle(chatId: String, newTitle: String): Result<Unit> = runCatching {
+        requireUserId()
+        val clean = newTitle.trim().take(80)
+        require(clean.isNotEmpty()) { "Group name cannot be empty" }
+        db.collection("chats").document(chatId)
+            .update(
+                mapOf(
+                    "title" to clean,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
+    }
+
+    suspend fun updateGroupMembers(
+        chatId: String,
+        memberUids: List<String>,
+        memberNames: Map<String, String>
+    ): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        val uniqueMembers = (memberUids + uid).distinct().take(20)
+        val filteredNames = memberNames.filterKeys { it in uniqueMembers }
+        db.collection("chats").document(chatId)
+            .update(
+                mapOf(
+                    "memberUids" to uniqueMembers,
+                    "memberNames" to filteredNames,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
+    }
+
+    private fun buildPreviewText(
+        type: MessageType,
+        text: String,
+        fileName: String,
+        isViewOnce: Boolean = false
+    ): String {
+        if (isViewOnce) {
+            return when (type) {
+                MessageType.VOICE -> "Voice Message • View Once"
+                MessageType.IMAGE, MessageType.AI_IMAGE -> "Photo • View Once"
+                else -> "View Once"
+            }
+        }
         return when (type) {
             MessageType.TEXT -> text.ifBlank { "Message" }
             MessageType.IMAGE -> when {

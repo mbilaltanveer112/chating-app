@@ -130,7 +130,6 @@ class EmojiStickerPickerTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }
@@ -220,7 +219,6 @@ class EmojiStickerPickerTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }

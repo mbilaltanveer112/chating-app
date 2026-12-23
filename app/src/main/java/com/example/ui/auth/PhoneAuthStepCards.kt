@@ -51,6 +51,7 @@ fun PhoneEntryCard(
     isPhoneSending: Boolean,
     isOtherBusy: Boolean,
     errorMessage: String?,
+    showBackButton: Boolean = true,
     onBackToLogin: () -> Unit,
     onOpenCountryPicker: () -> Unit,
     onPhoneInputChange: (String) -> Unit,
@@ -76,17 +77,19 @@ fun PhoneEntryCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(
-                    onClick = onBackToLogin,
-                    enabled = !isPhoneSending && !isOtherBusy,
-                    modifier = Modifier.testTag("phone_back_to_login_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to Login"
-                    )
+                if (showBackButton) {
+                    IconButton(
+                        onClick = onBackToLogin,
+                        enabled = !isPhoneSending && !isOtherBusy,
+                        modifier = Modifier.testTag("phone_back_to_login_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Login"
+                        )
+                    }
                 }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -109,7 +112,7 @@ fun PhoneEntryCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Sign in or create an account via SMS OTP",
+                        text = "Sign in or create an account with a quick SMS code",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -210,8 +213,8 @@ fun PhoneEntryCard(
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
-                    text = "Verified by Firebase SMS Auth with rate-limit & expiry protection",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = "Protected by one-time SMS verification",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

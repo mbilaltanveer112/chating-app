@@ -24,6 +24,8 @@ import retrofit2.converter.moshi.MoshiConverterFactory
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+class ServerEncryptionUnavailableException(message: String) : IllegalStateException(message)
+
 /**
  * Client gateway for PulseChat's Server-Managed Encryption backend.
  * Zero encryption keys are stored on or transmitted to the Android client.
@@ -60,6 +62,36 @@ class ServerMessageRepository(
 
     fun isConfigured(): Boolean = api != null
 
+    /**
+     * Returns true when the backend URL is configured AND the backend encryption key
+     * was not recently reported missing (HTTP 503 / 404 / configured=false).
+     */
+    fun isServerEncryptionReady(): Boolean =
+        api != null && System.currentTimeMillis() >= sharedKeyUnavailableUntilEpochMs
+
+    suspend fun refreshEncryptionStatus(): Boolean = withContext(Dispatchers.IO) {
+        val service = api ?: return@withContext false
+        try {
+            val status = service.getEncryptionStatus()
+            if (status.configured) {
+                sharedKeyUnavailableUntilEpochMs = 0L
+                true
+            } else {
+                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
+                false
+            }
+        } catch (e: HttpException) {
+            if (e.code() == 404 || e.code() == 503) {
+                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
+                false
+            } else {
+                isServerEncryptionReady()
+            }
+        } catch (_: Exception) {
+            isServerEncryptionReady()
+        }
+    }
+
     private suspend fun requireBearer(): String {
         val user = auth.currentUser ?: throw IllegalStateException("Please sign in first.")
         val token = user.getIdToken(false).await().token
@@ -77,7 +109,7 @@ class ServerMessageRepository(
         request: SendServerEncryptedMessageRequestDto
     ): Result<String> = withContext(Dispatchers.IO) {
         val service = api ?: return@withContext Result.failure(
-            IllegalStateException("Message encryption backend is not configured.")
+            ServerEncryptionUnavailableException("Message encryption backend is not configured.")
         )
         try {
             val bearer = requireBearer()
@@ -85,9 +117,21 @@ class ServerMessageRepository(
             if (!response.ok || response.messageId.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Failed to store encrypted message."))
             }
+            sharedKeyUnavailableUntilEpochMs = 0L
             Result.success(response.messageId)
         } catch (e: HttpException) {
-            Result.failure(IllegalStateException(parseHttpError(e)))
+            val msg = parseHttpError(e)
+            val isKeyMissing = e.code() == 503 ||
+                e.code() == 404 ||
+                msg.contains("not configured", ignoreCase = true) ||
+                msg.contains("encryption key is unavailable", ignoreCase = true) ||
+                msg.contains("MESSAGE_ENCRYPTION_MASTER_KEY", ignoreCase = true)
+            if (isKeyMissing) {
+                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
+                Result.failure(ServerEncryptionUnavailableException(msg))
+            } else {
+                Result.failure(IllegalStateException(msg))
+            }
         } catch (e: IOException) {
             Result.failure(IllegalStateException("Cannot reach encryption server. Check your connection."))
         } catch (e: Exception) {
@@ -155,6 +199,11 @@ class ServerMessageRepository(
     }
 
     companion object {
+        private const val KEY_RETRY_COOLDOWN_MS = 120_000L
+
+        @Volatile
+        private var sharedKeyUnavailableUntilEpochMs: Long = 0L
+
         const val MODE_SERVER_MANAGED_V1 = "server_managed_v1"
         const val MODE_LEGACY_E2EE_V1 = "legacy_e2ee_v1"
         const val MODE_UNRECOVERABLE_LEGACY = "unrecoverable_legacy_e2ee"

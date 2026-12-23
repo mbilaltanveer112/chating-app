@@ -76,7 +76,6 @@ class PresenceUiTest {
                     onDeleteChat = {},
                     onUpdateChatTheme = { _, _ -> },
                     onNewChatClick = {},
-                    onOpenAiStudioClick = {}
                 )
             }
         }
@@ -147,7 +146,6 @@ class PresenceUiTest {
                     onTogglePin = {},
                     onToggleArchive = {},
                     onDeleteChat = {},
-                    onOpenAiStudioWithBitmap = { _, _ -> },
                     onNotify = {}
                 )
             }
@@ -275,7 +273,6 @@ class PresenceUiTest {
                             onDeleteChat = {},
                             onUpdateChatTheme = { _, _ -> },
                             onNewChatClick = {},
-                            onOpenAiStudioClick = {}
                         )
                     }
                     androidx.compose.foundation.layout.Box(
@@ -307,7 +304,6 @@ class PresenceUiTest {
                             onTogglePin = {},
                             onToggleArchive = {},
                             onDeleteChat = {},
-                            onOpenAiStudioWithBitmap = { _, _ -> },
                             onNotify = {}
                         )
                     }

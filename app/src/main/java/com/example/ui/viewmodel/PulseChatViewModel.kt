@@ -31,13 +31,11 @@ import com.example.data.model.TwoStepSecurityConfig
 import com.example.data.model.UserKeyBundle
 import com.example.data.model.UserPrivate
 import com.example.data.model.UserReport
-import com.example.data.repository.AiAspectRatio
-import com.example.data.repository.AiImageRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
-import com.example.data.repository.FirebaseAiImageRepository
 import com.example.data.auth.SendServerEncryptedMessageRequestDto
 import com.example.data.repository.SecurityRepository
+import com.example.data.repository.ServerEncryptionUnavailableException
 import com.example.data.repository.ServerMessageRepository
 import com.example.security.AppLockConfig
 import com.example.security.AppLockController
@@ -102,17 +100,6 @@ sealed interface UiState<out T> {
     data class Error(val message: String) : UiState<Nothing>
 }
 
-sealed interface AiStudioUiState {
-    data object Idle : AiStudioUiState
-    data class Loading(val isEditing: Boolean) : AiStudioUiState
-    data class Success(
-        val bitmap: Bitmap,
-        val prompt: String,
-        val isEdited: Boolean
-    ) : AiStudioUiState
-    data class Error(val message: String) : AiStudioUiState
-}
-
 data class ArchiveUndoPrompt(
     val message: String,
     val chatIds: List<String>,
@@ -124,7 +111,6 @@ class PulseChatViewModel(
     private val chatRepository: ChatRepository,
     private val callRepository: CallRepository,
     private val securityRepository: SecurityRepository,
-    private val aiImageRepository: AiImageRepository,
     private val deviceSecurityStore: DeviceSecurityStore,
     private val currentUserId: String,
     private val appContext: Context,
@@ -196,15 +182,6 @@ class PulseChatViewModel(
     private val _forwardingMessage = MutableStateFlow<ChatMessage?>(null)
     val forwardingMessage: StateFlow<ChatMessage?> = _forwardingMessage.asStateFlow()
 
-    private val _aiSourceBitmap = MutableStateFlow<Bitmap?>(null)
-    val aiSourceBitmap: StateFlow<Bitmap?> = _aiSourceBitmap.asStateFlow()
-
-    private val _aiSuggestedPrompt = MutableStateFlow("")
-    val aiSuggestedPrompt: StateFlow<String> = _aiSuggestedPrompt.asStateFlow()
-
-    private val _aiUiState = MutableStateFlow<AiStudioUiState>(AiStudioUiState.Idle)
-    val aiUiState: StateFlow<AiStudioUiState> = _aiUiState.asStateFlow()
-
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
@@ -224,11 +201,21 @@ class PulseChatViewModel(
             initialValue = false
         )
 
+    data class RecoveryBackupUiState(
+        val isBackupProtected: Boolean = false,
+        val isLockedOnThisDevice: Boolean = false,
+        val hasLocalRecoveryCode: Boolean = false,
+        val protectedKeyCount: Int = 0,
+        val localKeyCount: Int = 0
+    )
+
     private val e2eeKeyInitMutex = Mutex()
     private val _localE2eeMaterial = MutableStateFlow<LocalE2eeKeyMaterial?>(null)
     val localE2eeMaterial: StateFlow<LocalE2eeKeyMaterial?> = _localE2eeMaterial.asStateFlow()
     private val _e2eeMaterialsByFp = MutableStateFlow<Map<String, LocalE2eeKeyMaterial>>(emptyMap())
     val e2eeMaterialsByFp: StateFlow<Map<String, LocalE2eeKeyMaterial>> = _e2eeMaterialsByFp.asStateFlow()
+    private val _recoveryBackupState = MutableStateFlow(RecoveryBackupUiState())
+    val recoveryBackupState: StateFlow<RecoveryBackupUiState> = _recoveryBackupState.asStateFlow()
 
     private val _sessionTwoStepVerified = MutableStateFlow(false)
     private val _lockedVaultUnlocked = MutableStateFlow(false)
@@ -693,6 +680,12 @@ class PulseChatViewModel(
             ensureLocalE2eeKeysReady()
         }
 
+        if (serverMessageRepository.isConfigured()) {
+            viewModelScope.launch {
+                serverMessageRepository.refreshEncryptionStatus()
+            }
+        }
+
         viewModelScope.launch {
             ScreenshotEventBus.events.collect { event ->
                 handleLocalScreenshotCaptured(event.timestampMs)
@@ -761,10 +754,21 @@ class PulseChatViewModel(
         val loaded = deviceSecurityStore.loadE2eeMaterial(currentUserId)
         val remote = securityRepository.getKeyBundle(currentUserId)
         val cloudBackup = securityRepository.getE2eeKeyBackup(currentUserId)
-        val cloudFingerprints = cloudBackup?.materials?.map { it.keyFingerprint }?.toSet().orEmpty()
+        val localRecoveryCode = deviceSecurityStore.loadRecoveryCodeLocally(currentUserId)
+        val unlockedProtectedMaterials = if (cloudBackup?.hasProtectedEntries == true && !localRecoveryCode.isNullOrBlank()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                cloudBackup.protectedEntries.mapNotNull { encoded ->
+                    E2eeCryptoManager.decodeMaterialWithRecoveryCode(encoded, localRecoveryCode, currentUserId)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val restoredFromCloud = cloudBackup?.materials.orEmpty() + unlockedProtectedMaterials
+        val cloudFingerprints = restoredFromCloud.map { it.keyFingerprint }.toSet()
 
         // Restore any missing keys from the owner-only cloud backup (handles relogin/reinstall/new device)
-        cloudBackup?.materials?.forEach { backupMat ->
+        restoredFromCloud.forEach { backupMat ->
             if (!allMaterials.containsKey(backupMat.keyFingerprint)) {
                 allMaterials[backupMat.keyFingerprint] = backupMat
                 deviceSecurityStore.saveE2eeMaterial(backupMat)
@@ -791,14 +795,37 @@ class PulseChatViewModel(
         if (remote == null || remote.keyFingerprint != material.keyFingerprint || remote.keyVersion != material.keyVersion) {
             securityRepository.publishKeyBundle(material.toPublicKeyBundle())
         }
-        val backupNeedsUpdate = cloudBackup == null ||
-            cloudBackup.activeFingerprint != material.keyFingerprint ||
-            allMaterials.keys.any { !cloudFingerprints.contains(it) }
-        if (backupNeedsUpdate) {
-            securityRepository.saveE2eeKeyBackup(
-                activeFingerprint = material.keyFingerprint,
-                materials = allMaterials.values.sortedByDescending { it.keyVersion }
-            )
+
+        val hasLockedProtectedBackup = cloudBackup?.hasProtectedEntries == true &&
+            unlockedProtectedMaterials.size < cloudBackup.protectedEntries.size
+
+        _recoveryBackupState.value = RecoveryBackupUiState(
+            isBackupProtected = cloudBackup?.hasProtectedEntries == true,
+            isLockedOnThisDevice = hasLockedProtectedBackup,
+            hasLocalRecoveryCode = !localRecoveryCode.isNullOrBlank(),
+            protectedKeyCount = cloudBackup?.protectedEntries?.size ?: 0,
+            localKeyCount = allMaterials.size
+        )
+
+        // Never overwrite a locked v2 recovery-code backup from a new device before it is unlocked!
+        if (!hasLockedProtectedBackup) {
+            val backupNeedsUpdate = cloudBackup == null ||
+                cloudBackup.activeFingerprint != material.keyFingerprint ||
+                allMaterials.keys.any { !cloudFingerprints.contains(it) }
+            if (backupNeedsUpdate) {
+                if (!localRecoveryCode.isNullOrBlank()) {
+                    securityRepository.saveProtectedE2eeKeyBackup(
+                        activeFingerprint = material.keyFingerprint,
+                        materials = allMaterials.values.sortedByDescending { it.keyVersion },
+                        recoveryCode = localRecoveryCode
+                    )
+                } else {
+                    securityRepository.saveE2eeKeyBackup(
+                        activeFingerprint = material.keyFingerprint,
+                        materials = allMaterials.values.sortedByDescending { it.keyVersion }
+                    )
+                }
+            }
         }
         material
     }
@@ -1073,6 +1100,55 @@ class PulseChatViewModel(
         }
     }
 
+    fun renameGroupChat(chat: ChatRoom, newTitle: String) {
+        val clean = newTitle.trim()
+        if (!chat.isGroup || chat.createdBy != currentUserId || clean.isEmpty()) return
+        viewModelScope.launch {
+            chatRepository.updateGroupTitle(chat.id, clean)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Group renamed to \"$clean\"")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not rename group")
+                }
+        }
+    }
+
+    fun addGroupMembers(chat: ChatRoom, membersToAdd: List<PublicProfile>) {
+        if (!chat.isGroup || chat.createdBy != currentUserId || membersToAdd.isEmpty()) return
+        viewModelScope.launch {
+            val nextUids = (chat.memberUids + membersToAdd.map { it.userId }).distinct().take(20)
+            val nextNames = chat.memberNames.toMutableMap().apply {
+                membersToAdd.forEach { profile ->
+                    put(profile.userId, profile.displayName.ifBlank { profile.handle.ifBlank { "Member" } })
+                }
+            }
+            chatRepository.updateGroupMembers(chat.id, nextUids, nextNames)
+                .onSuccess {
+                    val count = membersToAdd.size
+                    _snackbarEvents.tryEmit(if (count == 1) "Member added" else "$count members added")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not add members")
+                }
+        }
+    }
+
+    fun removeGroupMember(chat: ChatRoom, memberUid: String) {
+        if (!chat.isGroup || chat.createdBy != currentUserId || memberUid == currentUserId) return
+        viewModelScope.launch {
+            val nextUids = chat.memberUids.filterNot { it == memberUid }
+            val nextNames = chat.memberNames.filterKeys { it != memberUid }
+            chatRepository.updateGroupMembers(chat.id, nextUids, nextNames)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Member removed")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Could not remove member")
+                }
+        }
+    }
+
     fun sendTextMessage(chat: ChatRoom, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
@@ -1217,9 +1293,13 @@ class PulseChatViewModel(
             0L
         }
 
-        val useServerManaged = serverMessageRepository.isConfigured()
-        val useE2ee = !useServerManaged && privacySettings.value.e2eeEnabled
-        val result = if (useServerManaged) {
+        val tryServerManaged = serverMessageRepository.isServerEncryptionReady()
+        val useE2ee = privacySettings.value.e2eeEnabled
+        var sentViaServerManaged = false
+        var sentViaE2ee = false
+        var serverAttemptResult: Result<String>? = null
+
+        if (tryServerManaged) {
             val replyPreview = replyTo?.let { r ->
                 when (r.messageType) {
                     MessageType.TEXT -> r.text.ifBlank { "Message" }
@@ -1238,7 +1318,7 @@ class PulseChatViewModel(
                 mediaData = mediaData.orEmpty(),
                 replyToPreview = replyPreview
             )
-            serverMessageRepository.sendEncryptedMessage(
+            val attempt = serverMessageRepository.sendEncryptedMessage(
                 SendServerEncryptedMessageRequestDto(
                     chatId = chat.id,
                     messageId = messageId,
@@ -1257,7 +1337,15 @@ class PulseChatViewModel(
                     expiresAtEpochMs = expiresAtEpochMs
                 )
             )
-        } else if (useE2ee) {
+            if (attempt.isSuccess) {
+                sentViaServerManaged = true
+                serverAttemptResult = attempt
+            } else if (attempt.exceptionOrNull() !is ServerEncryptionUnavailableException) {
+                serverAttemptResult = attempt
+            }
+        }
+
+        val result = serverAttemptResult ?: if (useE2ee) {
             val myMaterial = _localE2eeMaterial.value
                 ?: runCatching { ensureLocalE2eeKeysReady() }.getOrNull()
             if (myMaterial == null) {
@@ -1307,6 +1395,7 @@ class PulseChatViewModel(
                 _snackbarEvents.tryEmit("Could not establish encryption keys for all chat members.")
                 return false
             }
+            sentViaE2ee = true
             chatRepository.sendMessage(
                 chatId = chat.id,
                 memberUids = chat.memberUids,
@@ -1337,6 +1426,10 @@ class PulseChatViewModel(
                 }
             )
         } else {
+            if ((mediaData?.length ?: 0) > 450_000) {
+                _snackbarEvents.tryEmit("Media file is too large to send inline. Please pick a smaller file.")
+                return false
+            }
             chatRepository.sendMessage(
                 chatId = chat.id,
                 memberUids = chat.memberUids,
@@ -1363,7 +1456,7 @@ class PulseChatViewModel(
                     messageId = persistedId,
                     preview = plainText,
                     messageType = type,
-                    isEncrypted = useE2ee || useServerManaged,
+                    isEncrypted = sentViaE2ee || sentViaServerManaged,
                     sentAtEpochMs = sentAtMs
                 )
             }
@@ -1765,10 +1858,23 @@ class PulseChatViewModel(
                 _e2eeMaterialsByFp.value = allMaterials
                 _localE2eeMaterial.value = fresh
                 messageSecurityBridge.clearCache()
-                securityRepository.saveE2eeKeyBackup(
-                    activeFingerprint = fresh.keyFingerprint,
-                    materials = allMaterials.values.sortedByDescending { it.keyVersion }
-                )
+                val localRecoveryCode = deviceSecurityStore.loadRecoveryCodeLocally(currentUserId)
+                val backupIsLockedElsewhere = _recoveryBackupState.value.isLockedOnThisDevice
+                if (!backupIsLockedElsewhere) {
+                    if (!localRecoveryCode.isNullOrBlank()) {
+                        securityRepository.saveProtectedE2eeKeyBackup(
+                            activeFingerprint = fresh.keyFingerprint,
+                            materials = allMaterials.values.sortedByDescending { it.keyVersion },
+                            recoveryCode = localRecoveryCode
+                        )
+                    } else {
+                        securityRepository.saveE2eeKeyBackup(
+                            activeFingerprint = fresh.keyFingerprint,
+                            materials = allMaterials.values.sortedByDescending { it.keyVersion }
+                        )
+                    }
+                }
+                _recoveryBackupState.value = _recoveryBackupState.value.copy(localKeyCount = allMaterials.size)
                 securityRepository.publishKeyBundle(fresh.toPublicKeyBundle())
                     .onSuccess {
                         _snackbarEvents.tryEmit("Encryption keys rotated (v$nextVersion)")
@@ -1777,6 +1883,133 @@ class PulseChatViewModel(
                         _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to publish rotated keys")
                     }
             }
+        }
+    }
+
+    fun generateAndSaveRecoveryCode(onResult: (Result<String>) -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                e2eeKeyInitMutex.withLock {
+                    val active = ensureLocalE2eeKeysReady()
+                    val code = E2eeCryptoManager.generateRecoveryCode()
+                    val allMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId)
+                        .values
+                        .sortedByDescending { it.keyVersion }
+                        .ifEmpty { listOf(active) }
+                    val saveResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        securityRepository.saveProtectedE2eeKeyBackup(
+                            activeFingerprint = active.keyFingerprint,
+                            materials = allMaterials,
+                            recoveryCode = code
+                        )
+                    }
+                    saveResult.getOrThrow()
+                    deviceSecurityStore.saveRecoveryCodeLocally(currentUserId, code)
+                    _recoveryBackupState.value = RecoveryBackupUiState(
+                        isBackupProtected = true,
+                        isLockedOnThisDevice = false,
+                        hasLocalRecoveryCode = true,
+                        protectedKeyCount = allMaterials.size,
+                        localKeyCount = allMaterials.size
+                    )
+                    _snackbarEvents.tryEmit("Recovery code saved — your chat keys are backed up")
+                    code
+                }
+            }.onSuccess { code ->
+                onResult(Result.success(code))
+            }.onFailure { err ->
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    fun restoreChatsWithRecoveryCode(rawCode: String, onResult: (Boolean, String) -> Unit) {
+        val normalized = E2eeCryptoManager.normalizeRecoveryCode(rawCode)
+        if (normalized.length < 12) {
+            onResult(false, "Please enter your full recovery code.")
+            return
+        }
+        viewModelScope.launch {
+            e2eeKeyInitMutex.withLock {
+                val cloudBackup = securityRepository.getE2eeKeyBackup(currentUserId)
+                if (cloudBackup == null) {
+                    onResult(false, "No cloud key backup was found for this account.")
+                    return@withLock
+                }
+                val unlockedProtected = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    cloudBackup.protectedEntries.mapNotNull { encoded ->
+                        E2eeCryptoManager.decodeMaterialWithRecoveryCode(encoded, rawCode, currentUserId)
+                    }
+                }
+                if (cloudBackup.hasProtectedEntries && unlockedProtected.isEmpty()) {
+                    onResult(false, "Incorrect recovery code. Double-check each character and try again.")
+                    return@withLock
+                }
+                val combinedRecovered = (cloudBackup.materials + unlockedProtected)
+                    .distinctBy { it.keyFingerprint }
+                if (combinedRecovered.isEmpty()) {
+                    onResult(false, "No recoverable encryption keys were found in this backup.")
+                    return@withLock
+                }
+
+                val allMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId).toMutableMap()
+                combinedRecovered.forEach { mat ->
+                    allMaterials[mat.keyFingerprint] = mat
+                    deviceSecurityStore.saveE2eeMaterial(mat)
+                }
+                val preferredActive = cloudBackup.activeFingerprint
+                    .takeIf { it.isNotBlank() }
+                    ?.let { allMaterials[it] }
+                    ?: combinedRecovered.maxByOrNull { it.keyVersion }
+                    ?: _localE2eeMaterial.value
+                    ?: allMaterials.values.first()
+
+                deviceSecurityStore.saveE2eeMaterial(preferredActive)
+                if (cloudBackup.hasProtectedEntries) {
+                    deviceSecurityStore.saveRecoveryCodeLocally(currentUserId, rawCode)
+                }
+                _e2eeMaterialsByFp.value = allMaterials
+                _localE2eeMaterial.value = preferredActive
+                messageSecurityBridge.clearCache()
+
+                val remote = securityRepository.getKeyBundle(currentUserId)
+                if (remote == null || remote.keyFingerprint != preferredActive.keyFingerprint) {
+                    securityRepository.publishKeyBundle(preferredActive.toPublicKeyBundle())
+                }
+
+                // Keep backup synced with any extra keys already on this device
+                if (cloudBackup.hasProtectedEntries) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        securityRepository.saveProtectedE2eeKeyBackup(
+                            activeFingerprint = preferredActive.keyFingerprint,
+                            materials = allMaterials.values.sortedByDescending { it.keyVersion },
+                            recoveryCode = rawCode
+                        )
+                    }
+                }
+
+                _recoveryBackupState.value = RecoveryBackupUiState(
+                    isBackupProtected = cloudBackup.hasProtectedEntries,
+                    isLockedOnThisDevice = false,
+                    hasLocalRecoveryCode = cloudBackup.hasProtectedEntries,
+                    protectedKeyCount = if (cloudBackup.hasProtectedEntries) allMaterials.size else 0,
+                    localKeyCount = allMaterials.size
+                )
+                val count = combinedRecovered.size
+                val msg = if (count == 1) {
+                    "Recovered 1 encryption key — chats unlocked!"
+                } else {
+                    "Recovered $count encryption keys — chats unlocked!"
+                }
+                _snackbarEvents.tryEmit(msg)
+                onResult(true, msg)
+            }
+        }
+    }
+
+    fun loadLocalRecoveryCode(onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            onResult(deviceSecurityStore.loadRecoveryCodeLocally(currentUserId))
         }
     }
 
@@ -2052,53 +2285,6 @@ class PulseChatViewModel(
         }
     }
 
-    fun setAiSourceBitmap(bitmap: Bitmap?, suggestedPrompt: String = "") {
-        _aiSourceBitmap.value = bitmap
-        if (suggestedPrompt.isNotBlank()) {
-            _aiSuggestedPrompt.value = suggestedPrompt
-        }
-    }
-
-    fun resetAiState() {
-        _aiUiState.value = AiStudioUiState.Idle
-    }
-
-    fun generateAiImage(prompt: String, aspectRatio: AiAspectRatio) {
-        viewModelScope.launch {
-            _aiUiState.value = AiStudioUiState.Loading(isEditing = false)
-            val result = aiImageRepository.generateImage(prompt, aspectRatio)
-            result.onSuccess { bitmap ->
-                _aiUiState.value = AiStudioUiState.Success(
-                    bitmap = bitmap,
-                    prompt = prompt.trim(),
-                    isEdited = false
-                )
-            }.onFailure { error ->
-                _aiUiState.value = AiStudioUiState.Error(
-                    error.localizedMessage ?: "Failed to generate image."
-                )
-            }
-        }
-    }
-
-    fun editAiImage(inputBitmap: Bitmap, instruction: String, aspectRatio: AiAspectRatio) {
-        viewModelScope.launch {
-            _aiUiState.value = AiStudioUiState.Loading(isEditing = true)
-            val result = aiImageRepository.editImage(inputBitmap, instruction, aspectRatio)
-            result.onSuccess { bitmap ->
-                _aiUiState.value = AiStudioUiState.Success(
-                    bitmap = bitmap,
-                    prompt = instruction.trim(),
-                    isEdited = true
-                )
-            }.onFailure { error ->
-                _aiUiState.value = AiStudioUiState.Error(
-                    error.localizedMessage ?: "Failed to edit image."
-                )
-            }
-        }
-    }
-
     fun notifyMessage(msg: String) {
         _snackbarEvents.tryEmit(msg)
     }
@@ -2332,7 +2518,6 @@ class PulseChatViewModel(
                     chatRepository = ChatRepository(appCtx),
                     callRepository = CallRepository(appCtx),
                     securityRepository = SecurityRepository(appCtx),
-                    aiImageRepository = FirebaseAiImageRepository(),
                     deviceSecurityStore = DeviceSecurityStore(appCtx),
                     currentUserId = currentUserId,
                     appContext = appCtx

@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,9 +31,13 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -51,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -62,7 +68,17 @@ import com.example.ui.auth.AccountPasswordSecurityCard
 import com.example.ui.auth.ChangePasswordDialog
 import com.example.ui.auth.LinkUsernameDialog
 import com.example.ui.auth.signOutUser
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.ChatExtrasState
+import com.example.data.local.ChatExtrasStore
+import com.example.ui.components.ChatTextSizePreset
+import com.example.ui.components.ChatTextSizeSheet
+import com.example.ui.components.ChatWallpaperCanvas
+import com.example.ui.components.ChatWallpaperPickerSheet
+import com.example.ui.components.LocalStorageManagerSheet
+import com.example.ui.components.ProfileShareQrSheet
 import com.example.ui.components.UserAvatar
+import com.example.ui.theme.ChatThemePreference
 import com.example.util.MediaUtils
 import kotlinx.coroutines.launch
 
@@ -78,6 +94,8 @@ fun ProfileScreen(
     onSaveProfile: (String, String, Bitmap?) -> Unit,
     onToggleDarkMode: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
+    defaultChatTheme: ChatThemePreference = ChatThemePreference.Default,
+    onUpdateDefaultChatTheme: (ChatThemePreference?) -> Unit = {},
     onChangePassword: (String, String, (Result<Unit>) -> Unit) -> Unit = { _, _, cb ->
         cb(Result.failure(IllegalStateException("Password change unavailable")))
     },
@@ -99,6 +117,16 @@ fun ProfileScreen(
     var showLinkUsernameDialog by remember { mutableStateOf(false) }
     var isPasswordActionLoading by remember { mutableStateOf(false) }
     var passwordActionError by remember { mutableStateOf<String?>(null) }
+    var showWallpaperPicker by remember { mutableStateOf(false) }
+    var showProfileQrSheet by remember { mutableStateOf(false) }
+    var showTextSizeSheet by remember { mutableStateOf(false) }
+    var showStorageSheet by remember { mutableStateOf(false) }
+    val profileUserId = privateUser?.userId.orEmpty()
+    val chatExtrasStore = remember(context) { ChatExtrasStore(context.applicationContext) }
+    val chatExtras by chatExtrasStore.observe(profileUserId).collectAsStateWithLifecycle(ChatExtrasState())
+    val currentTextSize = remember(chatExtras.chatTextSizePreset) {
+        ChatTextSizePreset.fromKey(chatExtras.chatTextSizePreset)
+    }
 
     LaunchedEffect(privateUser?.displayName, privateUser?.bio) {
         if (privateUser != null) {
@@ -371,6 +399,56 @@ fun ProfileScreen(
             }
         }
 
+        // Shareable Profile QR Card shortcut
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 1.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showProfileQrSheet = true }
+                .testTag("open_profile_qr_card")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = "Share profile QR card",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Share Profile & QR Code",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Show your scannable card or share @${privateUser?.username?.ifBlank { "handle" } ?: "handle"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "Open profile QR code",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         // Username & Password Credentials Management
         AccountPasswordSecurityCard(
             username = privateUser?.username.orEmpty(),
@@ -414,6 +492,137 @@ fun ProfileScreen(
                         checked = privateUser?.darkModeEnabled ?: true,
                         onCheckedChange = onToggleDarkMode,
                         modifier = Modifier.testTag("dark_mode_switch")
+                    )
+                }
+
+                val isDark = privateUser?.darkModeEnabled ?: true
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showWallpaperPicker = true }
+                        .padding(vertical = 10.dp)
+                        .testTag("profile_chat_wallpaper_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Wallpaper,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text("Chat Wallpaper", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "${defaultChatTheme.background.label} • ${defaultChatTheme.intensity.label} (default for all chats)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 36.dp, height = 28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(
+                                    width = 1.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                        ) {
+                            ChatWallpaperCanvas(
+                                background = defaultChatTheme.background,
+                                accent = defaultChatTheme.accent.accentColor(isDark),
+                                isDarkTheme = isDark,
+                                intensity = defaultChatTheme.intensity,
+                                customImageKey = defaultChatTheme.customImageKey,
+                                compact = true,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Choose default chat wallpaper",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showTextSizeSheet = true }
+                        .padding(vertical = 10.dp)
+                        .testTag("profile_chat_text_size_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Rounded.FormatSize,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text("Chat Text Size", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "${currentTextSize.label} • ${currentTextSize.description}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Change chat text size",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showStorageSheet = true }
+                        .padding(vertical = 10.dp)
+                        .testTag("profile_storage_manager_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Storage,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text("Storage & Cache", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Manage temp cache and saved wallpaper photos",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open storage manager",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -565,6 +774,45 @@ fun ProfileScreen(
                     )
                 }
             }
+        )
+    }
+
+    if (showWallpaperPicker) {
+        ChatWallpaperPickerSheet(
+            title = "Default Chat Wallpaper",
+            subtitle = "Applies to chats without a custom wallpaper",
+            initialTheme = defaultChatTheme,
+            isDarkTheme = privateUser?.darkModeEnabled ?: true,
+            onApplyTheme = onUpdateDefaultChatTheme,
+            onDismiss = { showWallpaperPicker = false }
+        )
+    }
+
+    if (showProfileQrSheet) {
+        ProfileShareQrSheet(
+            privateUser = privateUser,
+            onNotify = onNotify,
+            onDismiss = { showProfileQrSheet = false }
+        )
+    }
+
+    if (showTextSizeSheet) {
+        ChatTextSizeSheet(
+            currentPreset = currentTextSize,
+            onSelectPreset = { preset ->
+                scope.launch {
+                    chatExtrasStore.setChatTextSize(profileUserId, preset.key)
+                    onNotify("Chat text size set to ${preset.label}")
+                }
+            },
+            onDismiss = { showTextSizeSheet = false }
+        )
+    }
+
+    if (showStorageSheet) {
+        LocalStorageManagerSheet(
+            onNotify = onNotify,
+            onDismiss = { showStorageSheet = false }
         )
     }
 }

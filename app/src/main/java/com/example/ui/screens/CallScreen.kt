@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.ActiveCallUiState
 import com.example.data.model.CallStatus
 import com.example.data.model.formatCallDuration
+import com.example.ui.components.CallDiagnosticsSheet
 import com.example.ui.components.LocalVideoRendererView
 import com.example.ui.components.RemoteVideoRendererView
 import com.example.ui.components.UserAvatar
@@ -112,6 +115,7 @@ fun CallScreen(
     var showControlsOverlay by remember(callState.isFullScreenVideo) {
         mutableStateOf(true)
     }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     BackHandler {
         if (callState.isIncomingPrompt) {
@@ -285,28 +289,42 @@ fun CallScreen(
                         }
                     }
 
-                    if (isVideoActiveSurface) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilledTonalIconButton(
-                            onClick = onToggleFullScreen,
+                            onClick = { showDiagnostics = true },
                             modifier = Modifier
                                 .size(48.dp)
-                                .testTag("call_fullscreen_button")
+                                .testTag("call_diagnostics_button")
                         ) {
                             Icon(
-                                imageVector = if (callState.isFullScreenVideo) {
-                                    Icons.Rounded.FullscreenExit
-                                } else {
-                                    Icons.Rounded.Fullscreen
-                                },
-                                contentDescription = if (callState.isFullScreenVideo) {
-                                    "Exit full screen"
-                                } else {
-                                    "Full screen video"
-                                }
+                                imageVector = Icons.Rounded.Dns,
+                                contentDescription = "Connection diagnostics"
                             )
                         }
-                    } else {
-                        Spacer(modifier = Modifier.size(48.dp))
+                        if (isVideoActiveSurface) {
+                            FilledTonalIconButton(
+                                onClick = onToggleFullScreen,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("call_fullscreen_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (callState.isFullScreenVideo) {
+                                        Icons.Rounded.FullscreenExit
+                                    } else {
+                                        Icons.Rounded.Fullscreen
+                                    },
+                                    contentDescription = if (callState.isFullScreenVideo) {
+                                        "Exit full screen"
+                                    } else {
+                                        "Full screen video"
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -326,31 +344,44 @@ fun CallScreen(
                         photoUrl = peerPhotoUrl,
                         statusText = statusText,
                         isPulsing = status != CallStatus.CONNECTED || callState.isIncomingPrompt,
-                        isVideoBadge = session.isVideo
+                        isVideoBadge = session.isVideo,
+                        isMuted = !callState.isIncomingPrompt && callState.isMuted,
+                        isSpeakerOn = !callState.isIncomingPrompt && callState.isSpeakerOn
                     )
                 }
             }
 
-            // Reconnection banner
+            // Reconnection / weak network banner
             val bannerMsg = callState.errorBanner
-            if (!bannerMsg.isNullOrBlank() || status == CallStatus.RECONNECTING) {
+            val isReconnecting = status == CallStatus.RECONNECTING
+            if (!bannerMsg.isNullOrBlank() || isReconnecting) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
+                    tonalElevation = 3.dp,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(bottom = 148.dp, start = 20.dp, end = 20.dp)
                         .widthIn(max = 460.dp)
+                        .testTag("call_reconnecting_banner")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        if (isReconnecting) {
+                            CircularProgressIndicator(
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                         Text(
-                            text = bannerMsg ?: "Connection interrupted. Reconnecting...",
+                            text = bannerMsg ?: "Poor connection. Reconnecting automatically...",
                             style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.weight(1f)
                         )
@@ -367,7 +398,7 @@ fun CallScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Retry")
+                            Text("Retry", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -412,6 +443,10 @@ fun CallScreen(
             }
         }
     }
+
+    if (showDiagnostics) {
+        CallDiagnosticsSheet(onDismiss = { showDiagnostics = false })
+    }
 }
 
 @Composable
@@ -421,7 +456,9 @@ private fun PulsingCallerHeader(
     photoUrl: String,
     statusText: String,
     isPulsing: Boolean,
-    isVideoBadge: Boolean
+    isVideoBadge: Boolean,
+    isMuted: Boolean = false,
+    isSpeakerOn: Boolean = false
 ) {
     val transition = rememberInfiniteTransition(label = "call_pulse")
     val pulseScale by transition.animateFloat(
@@ -496,6 +533,64 @@ private fun PulsingCallerHeader(
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.testTag("call_status_text")
                 )
+            }
+        }
+
+        if (isMuted || isSpeakerOn) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isMuted) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.errorContainer
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MicOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Mic muted",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                if (isSpeakerOn) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Speaker on",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -598,6 +693,7 @@ private fun ActiveCallControlBar(
                 icon = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                 label = if (isMuted) "Unmute" else "Mute",
                 selected = isMuted,
+                isAlert = isMuted,
                 onClick = onToggleMute,
                 modifier = Modifier.testTag("call_mute_button")
             )
@@ -662,18 +758,19 @@ private fun CallToggleButton(
     icon: ImageVector,
     label: String,
     selected: Boolean,
+    isAlert: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val containerColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.surface
+    val containerColor = when {
+        isAlert -> MaterialTheme.colorScheme.errorContainer
+        selected -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.surface
     }
-    val contentColor = if (selected) {
-        MaterialTheme.colorScheme.onPrimary
-    } else {
-        MaterialTheme.colorScheme.onSurface
+    val contentColor = when {
+        isAlert -> MaterialTheme.colorScheme.onErrorContainer
+        selected -> MaterialTheme.colorScheme.onPrimary
+        else -> MaterialTheme.colorScheme.onSurface
     }
 
     Column(

@@ -5,6 +5,8 @@ import com.example.data.model.PublicProfile
 
 enum class ChatListFilter {
     INBOX,
+    UNREAD,
+    MUTED,
     GROUPS,
     ARCHIVED
 }
@@ -26,13 +28,16 @@ object ChatSearchMatcher {
         query: String,
         filter: ChatListFilter,
         usersMap: Map<String, PublicProfile> = emptyMap(),
-        lockedChatIds: Set<String> = emptySet()
+        lockedChatIds: Set<String> = emptySet(),
+        mutedChatIds: Set<String> = emptySet()
     ): List<ChatRoom> {
         val q = query.trim().lowercase()
         return chats.filter { room ->
             if (lockedChatIds.contains(room.id)) return@filter false
             val filterMatch = when (filter) {
                 ChatListFilter.INBOX -> !room.isArchivedBy(currentUserId)
+                ChatListFilter.UNREAD -> !room.isArchivedBy(currentUserId) && room.isUnreadFor(currentUserId)
+                ChatListFilter.MUTED -> !room.isArchivedBy(currentUserId) && mutedChatIds.contains(room.id)
                 ChatListFilter.GROUPS -> !room.isArchivedBy(currentUserId) && room.isGroup
                 ChatListFilter.ARCHIVED -> room.isArchivedBy(currentUserId)
             }
@@ -51,6 +56,7 @@ object ChatSearchMatcher {
         filter: ChatListFilter,
         usersMap: Map<String, PublicProfile> = emptyMap(),
         lockedChatIds: Set<String> = emptySet(),
+        mutedChatIds: Set<String> = emptySet(),
         blockedUserIds: Set<String> = emptySet()
     ): ChatSearchResults {
         val matchedChats = filterChats(
@@ -59,13 +65,16 @@ object ChatSearchMatcher {
             query = query,
             filter = filter,
             usersMap = usersMap,
-            lockedChatIds = lockedChatIds
+            lockedChatIds = lockedChatIds,
+            mutedChatIds = mutedChatIds
         )
         val groupChats = matchedChats.filter { it.isGroup }
         val directChats = matchedChats.filter { !it.isGroup }
 
         val q = query.trim().lowercase()
-        if (q.isEmpty() || filter == ChatListFilter.GROUPS || filter == ChatListFilter.ARCHIVED) {
+        if (q.isEmpty() || filter == ChatListFilter.GROUPS || filter == ChatListFilter.ARCHIVED ||
+            filter == ChatListFilter.UNREAD || filter == ChatListFilter.MUTED
+        ) {
             return ChatSearchResults(
                 directChats = directChats,
                 groupChats = groupChats,

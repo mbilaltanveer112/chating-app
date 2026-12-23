@@ -323,7 +323,7 @@ data class UserModerationRecord(
 data class AdminAppSettings(
     @DocumentId val id: String = "app_config",
     val appName: String = "PulseChat",
-    val tagline: String = "Server-Managed Encrypted Messaging",
+    val tagline: String = "Fast, private real-time messaging",
     val maintenanceMode: Boolean = false,
     val maintenanceMessage: String = "PulseChat is undergoing scheduled maintenance. Please check back shortly.",
     val registrationEnabled: Boolean = true,

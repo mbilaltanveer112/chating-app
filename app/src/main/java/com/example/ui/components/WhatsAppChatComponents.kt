@@ -1,6 +1,11 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,6 +38,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,7 +47,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -621,7 +632,15 @@ fun WhatsAppComposerBar(
     onUnblockPeer: () -> Unit,
     isRecording: Boolean,
     recordingDurationMs: Long,
+    recordingWaveform: List<Int> = emptyList(),
+    isRecordingPaused: Boolean = false,
+    isPreviewReady: Boolean = false,
+    isPreviewPlaying: Boolean = false,
+    previewProgress: Float = 0f,
     onCancelRecording: () -> Unit,
+    onPauseOrResumeRecording: (() -> Unit)? = null,
+    onTogglePreviewRecording: (() -> Unit)? = null,
+    onSeekPreview: ((Float) -> Unit)? = null,
     onSendRecording: () -> Unit,
     onOpenAttachSheet: () -> Unit,
     onOpenCamera: () -> Unit,
@@ -633,6 +652,8 @@ fun WhatsAppComposerBar(
     onInputFocused: () -> Unit = {},
     showInlineQuickEmojiStrip: Boolean = false,
     applyImePadding: Boolean = true,
+    viewOnceVoiceEnabled: Boolean = false,
+    onToggleViewOnceVoice: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -661,7 +682,11 @@ fun WhatsAppComposerBar(
                     ) {
                         WhatsAppQuotedReplyBox(
                             senderName = replySenderLabel,
-                            previewText = reply.text.ifBlank { reply.decryptionError.ifBlank { reply.type } },
+                            previewText = if (reply.viewOnce) {
+                                reply.viewOncePreviewLabel()
+                            } else {
+                                reply.text.ifBlank { reply.decryptionError.ifBlank { reply.type } }
+                            },
                             isInsideOutgoingBubble = false,
                             useDefaultLightStyle = true,
                             accentBarColor = ChatAccentGreen,
@@ -750,45 +775,153 @@ fun WhatsAppComposerBar(
                     shadowElevation = 1.5.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
+                        .heightIn(min = 52.dp)
                 ) {
+                    var isScrubbingPreview by remember(isPreviewReady) { mutableStateOf(false) }
+                    var scrubPreviewFrac by remember(isPreviewReady) {
+                        mutableFloatStateOf(previewProgress.coerceIn(0f, 1f))
+                    }
+                    val shownPreviewProgress = (if (isScrubbingPreview) scrubPreviewFrac else previewProgress)
+                        .coerceIn(0f, 1f)
+                    val totalDurMs = recordingDurationMs.coerceAtLeast(0L)
+                    val timerText = if (isPreviewReady && (isPreviewPlaying || isScrubbingPreview || shownPreviewProgress > 0.01f)) {
+                        val elapsed = (totalDurMs * shownPreviewProgress).toLong().coerceIn(0L, totalDurMs)
+                        "${MediaUtils.formatDuration(elapsed)} / ${MediaUtils.formatDuration(totalDurMs)}"
+                    } else {
+                        MediaUtils.formatDuration(totalDurMs)
+                    }
+
                     Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         IconButton(
                             onClick = onCancelRecording,
                             modifier = Modifier
-                                .size(42.dp)
+                                .size(48.dp)
                                 .testTag("cancel_voice_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Delete,
                                 contentDescription = "Cancel voice recording",
-                                tint = MaterialTheme.colorScheme.error
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        Box(
+                        if (isPreviewReady && onTogglePreviewRecording != null) {
+                            IconButton(
+                                onClick = onTogglePreviewRecording,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("preview_voice_play_button")
+                            ) {
+                                AnimatedContent(
+                                    targetState = isPreviewPlaying,
+                                    transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(120)) },
+                                    label = "composer_preview_play_icon"
+                                ) { playing ->
+                                    Icon(
+                                        imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (playing) "Pause preview" else "Play voice preview",
+                                        tint = actionButtonColor,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                RecordingLiveDot(
+                                    color = if (isRecordingPaused) ChatMutedSecondary else MaterialTheme.colorScheme.error,
+                                    isActive = !isRecordingPaused
+                                )
+                            }
+                        }
+                        Column(
                             modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.error)
-                        )
-                        Text(
-                            text = MediaUtils.formatDuration(recordingDurationMs),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = ChatInkDark,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Recording voice note...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChatMutedSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                                .weight(1f)
+                                .padding(end = if (isPreviewReady) 10.dp else 2.dp),
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            InteractiveAudioWaveform(
+                                bars = recordingWaveform,
+                                progress = if (isPreviewReady) shownPreviewProgress else 0f,
+                                isPlaying = isPreviewReady && isPreviewPlaying,
+                                isRecordingLive = !isPreviewReady,
+                                activeColor = if (isPreviewReady) actionButtonColor else MaterialTheme.colorScheme.error,
+                                trackColor = ChatMutedSecondary.copy(alpha = 0.28f),
+                                barCount = 24,
+                                waveformHeight = 24.dp,
+                                onSeekPreview = if (isPreviewReady && onSeekPreview != null) {
+                                    { frac ->
+                                        isScrubbingPreview = true
+                                        scrubPreviewFrac = frac
+                                    }
+                                } else null,
+                                onSeekCommit = if (isPreviewReady && onSeekPreview != null) {
+                                    { frac ->
+                                        isScrubbingPreview = false
+                                        scrubPreviewFrac = frac
+                                        onSeekPreview(frac)
+                                    }
+                                } else null,
+                                scrubbingTestTag = if (isPreviewReady) "composer_preview_waveform" else "composer_live_waveform"
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 3.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = timerText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatInkDark,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = when {
+                                        isPreviewReady && isScrubbingPreview -> "Scrubbing"
+                                        isPreviewReady && isPreviewPlaying -> "Playing"
+                                        isPreviewReady -> "Tap bar to scrub"
+                                        isRecordingPaused -> "Paused"
+                                        else -> "Recording..."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatMutedSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (onPauseOrResumeRecording != null && !isPreviewReady) {
+                            IconButton(
+                                onClick = onPauseOrResumeRecording,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("pause_resume_voice_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isRecordingPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                    contentDescription = if (isRecordingPaused) "Preview voice note" else "Pause recording",
+                                    tint = ChatInkDark,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        if (onToggleViewOnceVoice != null) {
+                            ViewOnceToggleButton(
+                                enabled = viewOnceVoiceEnabled,
+                                accentColor = actionButtonColor,
+                                inactiveTint = ChatMutedSecondary,
+                                onToggle = onToggleViewOnceVoice,
+                                testTag = "voice_view_once_toggle"
+                            )
+                        }
                     }
                 }
                 Surface(

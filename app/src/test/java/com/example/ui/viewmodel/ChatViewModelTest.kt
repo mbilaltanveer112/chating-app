@@ -653,7 +653,8 @@ class ChatViewModelTest {
                 preview: String,
                 messageType: MessageType,
                 isEncrypted: Boolean,
-                sentAtEpochMs: Long
+                sentAtEpochMs: Long,
+                isViewOnce: Boolean
             ) {
                 dispatchedPushes.add(Triple(chatId, messageId, preview))
             }
@@ -1032,7 +1033,8 @@ class ChatViewModelTest {
             expiresAtEpochMs: Long,
             systemEventType: String?,
             screenshotActorId: String?,
-            chatPreviewOverride: String?
+            chatPreviewOverride: String?,
+            viewOnce: Boolean
         ): Result<String> {
             val resolvedId = messageIdOverride ?: "msg_generated"
             sentMessages.add(

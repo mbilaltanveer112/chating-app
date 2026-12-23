@@ -36,6 +36,24 @@ object IceServerConfig {
         return servers
     }
 
+    fun diagnosticsSummary(): CallIceDiagnostics {
+        val turnUrls = BuildConfig.TURN_SERVER_URL
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val redactedHosts = turnUrls.map { url ->
+            url.substringBefore("?").substringAfter("://", url)
+        }
+        val hasCredentials = BuildConfig.TURN_USERNAME.isNotBlank() && BuildConfig.TURN_CREDENTIAL.isNotBlank()
+        return CallIceDiagnostics(
+            stunServerCount = defaultStunUrls.size,
+            turnConfigured = turnUrls.isNotEmpty(),
+            turnServerCount = turnUrls.size,
+            turnCredentialsPresent = hasCredentials,
+            turnHostSummaries = redactedHosts
+        )
+    }
+
     fun buildRtcConfiguration(): PeerConnection.RTCConfiguration {
         return PeerConnection.RTCConfiguration(buildIceServers()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -47,3 +65,12 @@ object IceServerConfig {
         }
     }
 }
+
+data class CallIceDiagnostics(
+    val stunServerCount: Int,
+    val turnConfigured: Boolean,
+    val turnServerCount: Int,
+    val turnCredentialsPresent: Boolean,
+    val turnHostSummaries: List<String>
+)
+

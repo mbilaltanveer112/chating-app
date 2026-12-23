@@ -92,11 +92,14 @@ import com.example.security.AppLockConfig
 import com.example.security.LocalE2eeKeyMaterial
 import com.example.security.PinCryptoUtils
 import com.example.ui.components.AppLockSettingsSheet
+import com.example.ui.components.ChatRecoveryCodeDialog
 import com.example.ui.components.DisappearingTimerDialog
+import com.example.ui.components.RecoveryDialogTab
 import com.example.ui.components.ReportDialog
 import com.example.ui.components.SafetyNumberDialog
 import com.example.ui.components.TwoStepSetupDialog
 import com.example.ui.components.UnlockSecurityDialog
+import com.example.ui.viewmodel.PulseChatViewModel
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -138,6 +141,10 @@ fun PrivacySecurityScreen(
     onOpenLockedChat: (ChatRoom) -> Unit,
     onUnblockUser: (String, String) -> Unit,
     onRotateE2eeKeys: () -> Unit,
+    recoveryBackupState: PulseChatViewModel.RecoveryBackupUiState = PulseChatViewModel.RecoveryBackupUiState(),
+    onGenerateRecoveryCode: ((Result<String>) -> Unit) -> Unit = { it(Result.failure(IllegalStateException("Unavailable"))) },
+    onLoadLocalRecoveryCode: ((String?) -> Unit) -> Unit = { it(null) },
+    onRestoreWithRecoveryCode: (String, (Boolean, String) -> Unit) -> Unit = { _, cb -> cb(false, "Unavailable") },
     onSubmitProblemReport: (ReportCategory, String, (String) -> Unit) -> Unit,
     onAdminReviewReport: (String, ReportStatus, String) -> Unit,
     onBack: () -> Unit
@@ -152,6 +159,8 @@ fun PrivacySecurityScreen(
     }
 
     var showE2eeDialog by remember { mutableStateOf(false) }
+    var showRecoveryCodeDialog by remember { mutableStateOf(false) }
+    var recoveryInitialTab by remember { mutableStateOf(RecoveryDialogTab.MANAGE) }
     var showBlockedSheet by remember { mutableStateOf(false) }
     var showReportsSheet by remember { mutableStateOf(false) }
     var showProblemReportDialog by remember { mutableStateOf(false) }
@@ -331,6 +340,30 @@ fun PrivacySecurityScreen(
                     onClick = { showE2eeDialog = true },
                     testTag = "row_e2ee_details"
                 )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                SecurityNavRow(
+                    icon = Icons.Rounded.LockOpen,
+                    title = "Chat Recovery Code",
+                    subtitle = when {
+                        recoveryBackupState.isLockedOnThisDevice ->
+                            "Protected backup found — tap to enter code & unlock old chats"
+                        recoveryBackupState.isBackupProtected && recoveryBackupState.hasLocalRecoveryCode ->
+                            "Protected (${recoveryBackupState.protectedKeyCount} keys) • Tap to view or restore"
+                        recoveryBackupState.isBackupProtected ->
+                            "Protected backup active • Tap to restore or manage"
+                        else ->
+                            "Create a secret code to recover chats on any new device"
+                    },
+                    onClick = {
+                        recoveryInitialTab = if (recoveryBackupState.isLockedOnThisDevice) {
+                            RecoveryDialogTab.RESTORE
+                        } else {
+                            RecoveryDialogTab.MANAGE
+                        }
+                        showRecoveryCodeDialog = true
+                    },
+                    testTag = "row_chat_recovery_code"
+                )
             }
 
             // 2. Chat Privacy & Presence
@@ -474,6 +507,19 @@ fun PrivacySecurityScreen(
             peerHasKeyBundle = false,
             onRotateKeys = onRotateE2eeKeys,
             onDismiss = { showE2eeDialog = false }
+        )
+    }
+
+    if (showRecoveryCodeDialog) {
+        ChatRecoveryCodeDialog(
+            initialTab = recoveryInitialTab,
+            isBackupProtected = recoveryBackupState.isBackupProtected,
+            isLockedOnThisDevice = recoveryBackupState.isLockedOnThisDevice,
+            hasLocalRecoveryCode = recoveryBackupState.hasLocalRecoveryCode,
+            onGenerateRecoveryCode = onGenerateRecoveryCode,
+            onLoadLocalRecoveryCode = onLoadLocalRecoveryCode,
+            onRestoreWithCode = onRestoreWithRecoveryCode,
+            onDismiss = { showRecoveryCodeDialog = false }
         )
     }
 

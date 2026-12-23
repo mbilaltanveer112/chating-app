@@ -9,7 +9,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,11 +22,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,26 +39,33 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,19 +94,11 @@ import com.example.ui.theme.StatusRingUnviewed
 import com.example.ui.theme.StatusRingViewed
 import com.example.util.MediaUtils
 
-private val StatusColorSwatches = listOf(
-    "#075E54" to Color(0xFF075E54),
-    "#128C7E" to Color(0xFF128C7E),
-    "#1E3A8A" to Color(0xFF1E3A8A),
-    "#6D28D9" to Color(0xFF6D28D9),
-    "#9D174D" to Color(0xFF9D174D),
-    "#B45309" to Color(0xFFB45309)
-)
+private val STATUS_QUICK_REACTIONS = listOf("❤️", "😂", "😮", "😢", "🔥", "👏")
 
 internal fun parseStatusBgColor(hex: String): Color {
-    return StatusColorSwatches.firstOrNull { it.first.equals(hex, ignoreCase = true) }?.second
-        ?: runCatching { Color(android.graphics.Color.parseColor(hex)) }
-            .getOrDefault(Color(0xFF075E54))
+    return runCatching { Color(android.graphics.Color.parseColor(hex)) }
+        .getOrDefault(Color(0xFF075E54))
 }
 
 @Composable
@@ -171,8 +175,8 @@ fun AddStatusBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var statusText by remember { mutableStateOf("") }
-    var selectedHex by remember { mutableStateOf(StatusColorSwatches.first().first) }
-    val selectedColor = remember(selectedHex) { parseStatusBgColor(selectedHex) }
+    var selectedGradient by remember { mutableStateOf(StatusStyleCodec.GRADIENTS.first()) }
+    var selectedFont by remember { mutableStateOf(StatusFontStyle.BOLD) }
 
     ModalBottomSheet(
         onDismissRequest = { if (!isPosting) onDismiss() },
@@ -184,7 +188,7 @@ fun AddStatusBottomSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
                 .testTag("add_status_sheet"),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -231,7 +235,7 @@ fun AddStatusBottomSheet(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
-                            .size(40.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(Color.Black.copy(alpha = 0.6f))
                     ) {
@@ -255,51 +259,74 @@ fun AddStatusBottomSheet(
                         .testTag("status_caption_input")
                 )
             } else {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = selectedColor,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(150.dp)
+                        .height(160.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(selectedGradient.brush())
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = statusText.ifBlank { "Share a quick update with your contacts..." },
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = if (statusText.isBlank()) Color.White.copy(alpha = 0.65f) else Color.White,
-                            textAlign = TextAlign.Center,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis
+                    Text(
+                        text = statusText.ifBlank { "Share a quick update with your contacts..." },
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 21.sp,
+                            fontFamily = selectedFont.family,
+                            fontWeight = selectedFont.weight,
+                            lineHeight = 28.sp
+                        ),
+                        color = if (statusText.isBlank()) Color.White.copy(alpha = 0.72f) else Color.White,
+                        textAlign = TextAlign.Center,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Multi-stop gradient swatches
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(StatusStyleCodec.GRADIENTS, key = { it.code }) { grad ->
+                        val isSelected = grad.code == selectedGradient.code
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(grad.brush())
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.35f),
+                                    shape = CircleShape
+                                )
+                                .clickable { selectedGradient = grad }
+                                .testTag("status_gradient_${grad.code}")
                         )
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                // Font style pills
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    StatusColorSwatches.forEach { (hex, color) ->
-                        val isSelected = hex == selectedHex
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(color)
-                                .border(
-                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.3f),
-                                    shape = CircleShape
+                    items(StatusFontStyle.entries, key = { it.code }) { fontStyle ->
+                        FilterChip(
+                            selected = selectedFont == fontStyle,
+                            onClick = { selectedFont = fontStyle },
+                            label = {
+                                Text(
+                                    text = fontStyle.label,
+                                    fontFamily = fontStyle.family,
+                                    fontWeight = fontStyle.weight
                                 )
-                                .clickable { selectedHex = hex }
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                            ),
+                            modifier = Modifier.testTag("status_font_${fontStyle.code}")
                         )
                     }
                 }
@@ -328,7 +355,8 @@ fun AddStatusBottomSheet(
                     if (pendingPhotoBitmap != null) {
                         onPostPhoto(pendingPhotoBitmap, statusText)
                     } else {
-                        onPostText(statusText, selectedHex)
+                        val encodedStyle = StatusStyleCodec.encode(selectedGradient.code, selectedFont)
+                        onPostText(statusText, encodedStyle)
                     }
                 },
                 enabled = !isPosting && (pendingPhotoBitmap != null || statusText.isNotBlank()),
@@ -374,6 +402,8 @@ fun StatusStoryViewerDialog(
     isOwnStatus: Boolean,
     onMarkViewed: (StatusUpdate) -> Unit,
     onDeleteStatus: (StatusUpdate) -> Unit,
+    onReplyToStatus: ((StatusUpdate, String) -> Unit)? = null,
+    onReactToStatus: ((StatusUpdate, String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     if (statuses.isEmpty()) {
@@ -387,17 +417,33 @@ fun StatusStoryViewerDialog(
         onDismiss()
         return
     }
-    val progress = remember(currentStatus.id) { Animatable(0f) }
+
+    var progressFraction by remember(currentStatus.id) { mutableFloatStateOf(0f) }
+    var isHoldingToPause by remember { mutableStateOf(false) }
+    var replyText by remember(currentStatus.id) { mutableStateOf("") }
+    val isPaused = isHoldingToPause || replyText.isNotEmpty()
+    val storyDurationMs = 5500f
 
     LaunchedEffect(currentStatus.id) {
+        progressFraction = 0f
         if (!isOwnStatus) {
             onMarkViewed(currentStatus)
         }
-        progress.snapTo(0f)
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 5000, easing = LinearEasing)
-        )
+    }
+
+    // Smooth frame-based timer that cleanly pauses on hold or while composing a DM reply
+    LaunchedEffect(currentStatus.id, isPaused) {
+        if (isPaused) return@LaunchedEffect
+        var lastNanos = 0L
+        while (progressFraction < 1f) {
+            withFrameNanos { now ->
+                if (lastNanos != 0L) {
+                    val deltaMs = (now - lastNanos) / 1_000_000f
+                    progressFraction = (progressFraction + deltaMs / storyDurationMs).coerceAtMost(1f)
+                }
+                lastNanos = now
+            }
+        }
         if (currentIndex < statuses.lastIndex) {
             currentIndex += 1
         } else {
@@ -409,10 +455,8 @@ fun StatusStoryViewerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val bgColor = if (currentStatus.statusType == StatusType.TEXT) {
-            parseStatusBgColor(currentStatus.backgroundColorHex)
-        } else {
-            Color.Black
+        val (textBrush, textFont) = remember(currentStatus.backgroundColorHex) {
+            StatusStyleCodec.decode(currentStatus.backgroundColorHex)
         }
         val decodedPhoto = remember(currentStatus.mediaData) {
             if (currentStatus.mediaData.isNotBlank()) MediaUtils.decodeBase64ToBitmap(currentStatus.mediaData) else null
@@ -421,17 +465,33 @@ fun StatusStoryViewerDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(bgColor)
+                .then(
+                    if (currentStatus.statusType == StatusType.TEXT) {
+                        Modifier.background(textBrush)
+                    } else {
+                        Modifier.background(Color.Black)
+                    }
+                )
                 .windowInsetsPadding(WindowInsets.safeDrawing)
+                .imePadding()
                 .pointerInput(currentIndex, statuses.size) {
-                    detectTapGestures { offset ->
-                        if (offset.x < size.width * 0.35f) {
-                            if (currentIndex > 0) currentIndex -= 1
-                        } else {
-                            if (currentIndex < statuses.lastIndex) {
-                                currentIndex += 1
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downTime = System.currentTimeMillis()
+                        isHoldingToPause = true
+                        val up = waitForUpOrCancellation()
+                        isHoldingToPause = false
+                        val heldMs = System.currentTimeMillis() - downTime
+                        // Treat short taps (< 220ms) as prev/next navigation; longer holds simply resume
+                        if (up != null && heldMs < 220L) {
+                            if (down.position.x < size.width * 0.35f) {
+                                if (currentIndex > 0) currentIndex -= 1
                             } else {
-                                onDismiss()
+                                if (currentIndex < statuses.lastIndex) {
+                                    currentIndex += 1
+                                } else {
+                                    onDismiss()
+                                }
                             }
                         }
                     }
@@ -468,9 +528,10 @@ fun StatusStoryViewerDialog(
                     Text(
                         text = currentStatus.text,
                         style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 34.sp
+                            fontSize = 27.sp,
+                            fontFamily = textFont.family,
+                            fontWeight = textFont.weight,
+                            lineHeight = 36.sp
                         ),
                         color = Color.White,
                         textAlign = TextAlign.Center
@@ -483,7 +544,7 @@ fun StatusStoryViewerDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .background(Color.Black.copy(alpha = 0.35f))
+                    .background(Color.Black.copy(alpha = 0.36f))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -494,7 +555,7 @@ fun StatusStoryViewerDialog(
                     statuses.forEachIndexed { idx, _ ->
                         val fraction = when {
                             idx < currentIndex -> 1f
-                            idx == currentIndex -> progress.value
+                            idx == currentIndex -> progressFraction
                             else -> 0f
                         }
                         Box(
@@ -527,16 +588,29 @@ fun StatusStoryViewerDialog(
                         size = 40.dp
                     )
                     Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = if (isOwnStatus) "My Status" else ownerName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isHoldingToPause) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Pause,
+                                    contentDescription = "Paused",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
                         Text(
-                            text = if (isOwnStatus) "My Status" else ownerName,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = formatStatusTimestamp(currentStatus.createdEpochMs),
+                            text = if (isHoldingToPause) "Paused" else formatStatusTimestamp(currentStatus.createdEpochMs),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.8f)
                         )
@@ -572,15 +646,15 @@ fun StatusStoryViewerDialog(
                 }
             }
 
-            // Bottom caption / viewer count bar
+            // Bottom caption / reactions / DM reply bar
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .background(Color.Black.copy(alpha = 0.52f))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (currentStatus.statusType == StatusType.IMAGE && currentStatus.text.isNotBlank()) {
                     Text(
@@ -590,6 +664,7 @@ fun StatusStoryViewerDialog(
                         textAlign = TextAlign.Center
                     )
                 }
+
                 if (isOwnStatus) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -608,8 +683,94 @@ fun StatusStoryViewerDialog(
                             color = Color.White.copy(alpha = 0.9f)
                         )
                     }
+                } else {
+                    if (onReactToStatus != null) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            STATUS_QUICK_REACTIONS.forEach { emoji ->
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.White.copy(alpha = 0.16f),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            onReactToStatus(currentStatus, emoji)
+                                            onDismiss()
+                                        }
+                                        .testTag("status_quick_react_$emoji")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(text = emoji, fontSize = 20.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (onReplyToStatus != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = replyText,
+                                onValueChange = { if (it.length <= 240) replyText = it },
+                                placeholder = {
+                                    Text(
+                                        text = "Reply to $ownerName...",
+                                        color = Color.White.copy(alpha = 0.65f)
+                                    )
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(24.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    focusedBorderColor = Color.White.copy(alpha = 0.85f),
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.4f),
+                                    cursorColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("status_reply_input")
+                            )
+                            IconButton(
+                                onClick = {
+                                    val clean = replyText.trim()
+                                    if (clean.isNotEmpty()) {
+                                        replyText = ""
+                                        onReplyToStatus(currentStatus, clean)
+                                        onDismiss()
+                                    }
+                                },
+                                enabled = replyText.trim().isNotEmpty(),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (replyText.trim().isNotEmpty()) StatusRingUnviewed
+                                        else Color.White.copy(alpha = 0.2f)
+                                    )
+                                    .testTag("status_reply_send_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send status reply",
+                                    tint = if (replyText.trim().isNotEmpty()) Color.Black else Color.White.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
+

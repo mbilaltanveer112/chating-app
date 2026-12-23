@@ -52,8 +52,19 @@ interface ChatMessageDataSource {
         expiresAtEpochMs: Long = 0L,
         systemEventType: String? = null,
         screenshotActorId: String? = null,
-        chatPreviewOverride: String? = null
+        chatPreviewOverride: String? = null,
+        viewOnce: Boolean = false
     ): Result<String>
+
+    /**
+     * Atomically marks a View Once message as opened/listened by the current signed-in recipient.
+     * Returns Result.success(true) if newly consumed by this call, Result.success(false) if it
+     * was already consumed/unavailable, or Result.failure(...) on network/auth/permission errors.
+     */
+    suspend fun consumeViewOnceMessage(
+        chatId: String,
+        messageId: String
+    ): Result<Boolean> = Result.failure(UnsupportedOperationException("View once unavailable"))
 
     suspend fun markChatAsDelivered(chatId: String): Result<Unit>
 
@@ -72,6 +83,14 @@ interface ChatMessageDataSource {
     suspend fun toggleReaction(chatId: String, message: ChatMessage, emoji: String): Result<Unit>
 
     suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit>
+
+    suspend fun editMessage(
+        chatId: String,
+        messageId: String,
+        newText: String,
+        encryptedPayload: String? = null,
+        wrappedKeys: Map<String, Map<String, String>>? = null
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Editing unavailable"))
 
     suspend fun purgeExpiredMessages(chatId: String, expiredMessageIds: List<String>): Result<Unit>
 

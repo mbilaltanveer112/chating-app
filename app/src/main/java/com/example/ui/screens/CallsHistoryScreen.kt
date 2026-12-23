@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,20 +25,27 @@ import androidx.compose.material.icons.automirrored.rounded.CallMissed
 import androidx.compose.material.icons.automirrored.rounded.CallReceived
 import androidx.compose.material.icons.rounded.AddIcCall
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -58,6 +66,7 @@ import com.example.data.model.CallType
 import com.example.data.model.ChatRoom
 import com.example.data.model.PublicProfile
 import com.example.security.PrivacyVisibilityResolver
+import com.example.ui.components.CallDiagnosticsSheet
 import com.example.ui.components.UserAvatar
 import com.example.ui.viewmodel.UiState
 import kotlinx.coroutines.delay
@@ -73,6 +82,15 @@ private enum class CallHistoryFilter(val label: String) {
     OUTGOING("Outgoing")
 }
 
+private data class GroupedCallEntry(
+    val latest: CallSession,
+    val sessions: List<CallSession>,
+    val peerUid: String,
+    val direction: CallDirection
+) {
+    val count: Int get() = sessions.size
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CallsHistoryScreen(
@@ -84,10 +102,13 @@ fun CallsHistoryScreen(
     extraUsersMap: Map<String, PublicProfile> = emptyMap(),
     blockedEitherWayUserIds: Set<String> = blockedUserIds,
     onStartCall: (PublicProfile, CallType) -> Unit,
+    onMessagePeer: (PublicProfile) -> Unit = {},
     onDeleteEntry: (String) -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf(CallHistoryFilter.ALL) }
+    var searchQuery by remember { mutableStateOf("") }
     var showNewCallSheet by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
     val dateFormat = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
     val users = (usersState as? UiState.Success)?.data.orEmpty()
@@ -122,6 +143,17 @@ fun CallsHistoryScreen(
                 },
                 actions = {
                     IconButton(
+                        onClick = { showDiagnostics = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("call_history_diagnostics_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Dns,
+                            contentDescription = "Call connection diagnostics"
+                        )
+                    }
+                    IconButton(
                         onClick = { showNewCallSheet = true },
                         modifier = Modifier
                             .size(48.dp)
@@ -152,6 +184,29 @@ fun CallsHistoryScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search calls by name or @handle") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { searchQuery = "" },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear call search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("calls_search_input")
+            )
+
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -186,19 +241,45 @@ fun CallsHistoryScreen(
                     }
                 }
                 is UiState.Success -> {
-                    val filtered = remember(callHistoryState.data, selectedFilter, currentUserId) {
-                        callHistoryState.data.filter { session ->
+                    val grouped = remember(callHistoryState.data, selectedFilter, searchQuery, currentUserId, usersMap) {
+                        val q = searchQuery.trim().lowercase()
+                        val filtered = callHistoryState.data.filter { session ->
                             val dir = session.directionFor(currentUserId)
-                            when (selectedFilter) {
+                            val matchesFilter = when (selectedFilter) {
                                 CallHistoryFilter.ALL -> true
                                 CallHistoryFilter.MISSED -> dir == CallDirection.MISSED || dir == CallDirection.REJECTED
                                 CallHistoryFilter.INCOMING -> dir == CallDirection.INCOMING
                                 CallHistoryFilter.OUTGOING -> dir == CallDirection.OUTGOING
                             }
+                            if (!matchesFilter) return@filter false
+                            if (q.isEmpty()) return@filter true
+                            val peerUid = session.peerUidFor(currentUserId)
+                            val profile = usersMap[peerUid]
+                            val name = profile?.displayName ?: session.peerNameFor(currentUserId)
+                            val handle = profile?.handle.orEmpty()
+                            name.lowercase().contains(q) || handle.lowercase().contains(q)
                         }
+                        // Group consecutive repeated calls with same peer & direction bucket (e.g. "Bilal (3)")
+                        val result = ArrayList<GroupedCallEntry>()
+                        for (session in filtered) {
+                            val peerUid = session.peerUidFor(currentUserId)
+                            val dir = session.directionFor(currentUserId)
+                            val bucketMissed = dir == CallDirection.MISSED || dir == CallDirection.REJECTED
+                            val prev = result.lastOrNull()
+                            val prevMissed = prev != null && (prev.direction == CallDirection.MISSED || prev.direction == CallDirection.REJECTED)
+                            if (prev != null && prev.peerUid == peerUid && prevMissed == bucketMissed &&
+                                (bucketMissed || prev.direction == dir) &&
+                                prev.latest.isVideo == session.isVideo
+                            ) {
+                                result[result.lastIndex] = prev.copy(sessions = prev.sessions + session)
+                            } else {
+                                result.add(GroupedCallEntry(latest = session, sessions = listOf(session), peerUid = peerUid, direction = dir))
+                            }
+                        }
+                        result
                     }
 
-                    if (filtered.isEmpty()) {
+                    if (grouped.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -217,12 +298,15 @@ fun CallsHistoryScreen(
                                     modifier = Modifier.size(56.dp)
                                 )
                                 Text(
-                                    text = if (selectedFilter == CallHistoryFilter.ALL) "No calls yet" else "No ${selectedFilter.label.lowercase()} calls",
+                                    text = if (searchQuery.isNotBlank()) "No matching calls"
+                                    else if (selectedFilter == CallHistoryFilter.ALL) "No calls yet"
+                                    else "No ${selectedFilter.label.lowercase()} calls",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Place crystal-clear WebRTC voice or video calls directly with any contact.",
+                                    text = if (searchQuery.isNotBlank()) "Try a different name or handle."
+                                    else "Start clear voice or video calls directly with any contact.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -243,26 +327,41 @@ fun CallsHistoryScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(filtered, key = { it.id }) { session ->
-                                val peerUid = session.peerUidFor(currentUserId)
+                            items(grouped, key = { it.latest.id }) { group ->
+                                val session = group.latest
+                                val peerUid = group.peerUid
                                 val peerProfile = usersMap[peerUid] ?: PublicProfile(
                                     userId = peerUid,
                                     displayName = session.peerNameFor(currentUserId),
                                     avatarData = session.peerAvatarDataFor(currentUserId),
                                     photoUrl = session.peerPhotoUrlFor(currentUserId)
                                 )
-                                val direction = session.directionFor(currentUserId)
+                                val direction = group.direction
                                 val isMissed = direction == CallDirection.MISSED || direction == CallDirection.REJECTED
                                 val dateStr = (session.createdAt ?: session.startedAt)
                                     ?.toDate()
                                     ?.let { dateFormat.format(it) }
                                     ?: "Just now"
+                                val displayLabel = if (group.count > 1) {
+                                    "${peerProfile.displayName} (${group.count})"
+                                } else {
+                                    peerProfile.displayName
+                                }
 
                                 Card(
                                     shape = RoundedCornerShape(18.dp),
                                     colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                        containerColor = if (isMissed) {
+                                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                        }
                                     ),
+                                    border = if (isMissed) {
+                                        BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.28f))
+                                    } else {
+                                        null
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("call_history_item_${session.id}")
@@ -301,7 +400,7 @@ fun CallsHistoryScreen(
                                             verticalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
                                             Text(
-                                                text = peerProfile.displayName,
+                                                text = displayLabel,
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = if (isMissed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
@@ -335,9 +434,46 @@ fun CallsHistoryScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                                             )
+                                            if (isMissed) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                val retryType = if (session.isVideo) CallType.VIDEO else CallType.VOICE
+                                                FilledTonalButton(
+                                                    onClick = { onStartCall(peerProfile, retryType) },
+                                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                                        contentColor = MaterialTheme.colorScheme.error
+                                                    ),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                    modifier = Modifier.testTag("call_back_missed_${session.id}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (session.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = if (session.isVideo) "Video call back" else "Call back",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
                                         }
 
                                         Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(
+                                                onClick = { onMessagePeer(peerProfile) },
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("message_peer_${session.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ChatBubbleOutline,
+                                                    contentDescription = "Message ${peerProfile.displayName}",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                             IconButton(
                                                 onClick = { onStartCall(peerProfile, CallType.VOICE) },
                                                 modifier = Modifier
@@ -363,7 +499,9 @@ fun CallsHistoryScreen(
                                                 )
                                             }
                                             IconButton(
-                                                onClick = { onDeleteEntry(session.id) },
+                                                onClick = {
+                                                    group.sessions.forEach { onDeleteEntry(it.id) }
+                                                },
                                                 modifier = Modifier
                                                     .size(48.dp)
                                                     .testTag("delete_call_${session.id}")
@@ -491,5 +629,9 @@ fun CallsHistoryScreen(
                 }
             }
         }
+    }
+
+    if (showDiagnostics) {
+        CallDiagnosticsSheet(onDismiss = { showDiagnostics = false })
     }
 }

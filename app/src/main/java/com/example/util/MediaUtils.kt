@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -282,12 +283,17 @@ object MediaUtils {
 class VoiceRecorderManager(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
-    private var startTimeMs: Long = 0L
+    private var previewFile: File? = null
+    private var segmentStartMs: Long = 0L
+    private var accumulatedDurationMs: Long = 0L
+    var isPaused: Boolean = false
+        private set
 
     fun startRecording(): Result<Unit> = runCatching {
         stopAndDiscard()
         val file = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
         outputFile = file
+        previewFile = null
         val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
@@ -303,10 +309,35 @@ class VoiceRecorderManager(private val context: Context) {
         rec.prepare()
         rec.start()
         recorder = rec
-        startTimeMs = System.currentTimeMillis()
+        segmentStartMs = System.currentTimeMillis()
+        accumulatedDurationMs = 0L
+        isPaused = false
+    }
+
+    fun pauseRecording(): Boolean {
+        val rec = recorder ?: return false
+        if (isPaused) return true
+        return runCatching {
+            rec.pause()
+            accumulatedDurationMs += max(0L, System.currentTimeMillis() - segmentStartMs)
+            isPaused = true
+            true
+        }.getOrDefault(false)
+    }
+
+    fun resumeRecording(): Boolean {
+        val rec = recorder ?: return false
+        if (!isPaused) return true
+        return runCatching {
+            rec.resume()
+            segmentStartMs = System.currentTimeMillis()
+            isPaused = false
+            true
+        }.getOrDefault(false)
     }
 
     fun sampleNormalizedAmplitude(): Int {
+        if (isPaused) return 10
         val amp = try {
             recorder?.maxAmplitude ?: 0
         } catch (_: Exception) {
@@ -315,19 +346,61 @@ class VoiceRecorderManager(private val context: Context) {
         return ((amp / 32767f) * 100f).toInt().coerceIn(8, 100)
     }
 
-    fun stopAndEncode(): Result<Triple<String, Long, Long>> = runCatching {
+    /**
+     * Finalizes the active recording to a local playable file so the user can listen
+     * before sending or discarding it.
+     */
+    fun stopForPreview(): Result<Pair<File, Long>> = runCatching {
+        val existingPreview = previewFile
+        if (existingPreview != null && existingPreview.exists()) {
+            return@runCatching existingPreview to max(500L, accumulatedDurationMs)
+        }
         val rec = recorder ?: throw IllegalStateException("Recorder not active")
         val file = outputFile ?: throw IllegalStateException("Missing audio file")
-        val elapsedMs = max(500L, System.currentTimeMillis() - startTimeMs)
+        val totalMs = if (isPaused) {
+            max(500L, accumulatedDurationMs)
+        } else {
+            max(500L, accumulatedDurationMs + max(0L, System.currentTimeMillis() - segmentStartMs))
+        }
         try {
             rec.stop()
         } finally {
             rec.release()
             recorder = null
         }
+        accumulatedDurationMs = totalMs
+        isPaused = true
+        previewFile = file
+        outputFile = null
+        file to totalMs
+    }
+
+    fun stopAndEncode(): Result<Triple<String, Long, Long>> = runCatching {
+        val readyPreview = previewFile
+        val (file, elapsedMs) = if (readyPreview != null && readyPreview.exists()) {
+            readyPreview to max(500L, accumulatedDurationMs)
+        } else {
+            val rec = recorder ?: throw IllegalStateException("Recorder not active")
+            val activeFile = outputFile ?: throw IllegalStateException("Missing audio file")
+            val totalMs = if (isPaused) {
+                max(500L, accumulatedDurationMs)
+            } else {
+                max(500L, accumulatedDurationMs + max(0L, System.currentTimeMillis() - segmentStartMs))
+            }
+            try {
+                rec.stop()
+            } finally {
+                rec.release()
+                recorder = null
+            }
+            activeFile to totalMs
+        }
         val bytes = file.readBytes()
         file.delete()
         outputFile = null
+        previewFile = null
+        accumulatedDurationMs = 0L
+        isPaused = false
         if (bytes.size > 310_000) {
             throw IllegalStateException("Voice note is too long for inline sync. Keep recordings under 90 seconds.")
         }
@@ -349,25 +422,47 @@ class VoiceRecorderManager(private val context: Context) {
         recorder = null
         outputFile?.delete()
         outputFile = null
+        previewFile?.delete()
+        previewFile = null
+        accumulatedDurationMs = 0L
+        isPaused = false
     }
 }
 
 class VoicePlayerManager(private val context: Context) {
     private var player: MediaPlayer? = null
     private var activeMessageId: String? = null
+    private var activeSpeed: Float = 1f
+    private var activeTempFile: File? = null
+    private var activeDeleteOnStop: Boolean = false
+    private var activeIsOneShot: Boolean = false
+
+    fun setPlaybackSpeed(speed: Float) {
+        if (activeIsOneShot) return
+        activeSpeed = speed.coerceIn(0.5f, 2.5f)
+        val mp = player ?: return
+        applySpeed(mp, activeSpeed)
+    }
 
     fun playOrToggle(
         messageId: String,
         base64Audio: String,
+        speed: Float = activeSpeed,
+        initialProgress: Float = 0f,
         onStateChanged: (playingId: String?, progress: Float, isPlaying: Boolean) -> Unit
     ) {
+        activeSpeed = speed.coerceIn(0.5f, 2.5f)
+        val clampedInitial = initialProgress.coerceIn(0f, 1f)
         val current = player
         if (activeMessageId == messageId && current != null) {
             if (current.isPlaying) {
                 current.pause()
-                val progress = safeProgress(current)
-                onStateChanged(messageId, progress, false)
+                onStateChanged(messageId, safeProgress(current), false)
             } else {
+                if (clampedInitial > 0f && kotlin.math.abs(safeProgress(current) - clampedInitial) > 0.03f) {
+                    seekPlayer(current, clampedInitial)
+                }
+                applySpeed(current, activeSpeed)
                 current.start()
                 onStateChanged(messageId, safeProgress(current), true)
             }
@@ -384,22 +479,182 @@ class VoicePlayerManager(private val context: Context) {
             val bytes = Base64.decode(base64Audio, Base64.DEFAULT)
             val tempFile = File(context.cacheDir, "play_${messageId.take(16)}.m4a")
             FileOutputStream(tempFile).use { it.write(bytes) }
-            val mp = MediaPlayer().apply {
-                setDataSource(tempFile.absolutePath)
-                prepare()
-                setOnCompletionListener {
-                    activeMessageId = null
-                    onStateChanged(null, 0f, false)
-                    tempFile.delete()
-                }
-                start()
-            }
-            player = mp
-            activeMessageId = messageId
-            onStateChanged(messageId, 0f, true)
+            startFromFile(
+                id = messageId,
+                file = tempFile,
+                deleteOnComplete = true,
+                isOneShot = false,
+                initialProgress = clampedInitial,
+                onStateChanged = onStateChanged
+            )
         } catch (_: Exception) {
             stop()
             onStateChanged(null, 0f, false)
+        }
+    }
+
+    fun prepareTempAudioFile(messageId: String, base64Audio: String): File? {
+        if (base64Audio.isBlank()) return null
+        var tempFile: File? = null
+        return try {
+            val bytes = Base64.decode(base64Audio, Base64.DEFAULT)
+            if (bytes.isEmpty()) return null
+            val created = File(context.cacheDir, "vo_${messageId.take(16)}_${System.currentTimeMillis()}.m4a")
+            tempFile = created
+            FileOutputStream(created).use { it.write(bytes) }
+            // Verify MediaPlayer can actually open/prepare the bytes before consuming View Once state.
+            val probe = MediaPlayer()
+            try {
+                probe.setDataSource(created.absolutePath)
+                probe.prepare()
+            } finally {
+                runCatching { probe.release() }
+            }
+            created
+        } catch (_: Exception) {
+            tempFile?.let { runCatching { it.delete() } }
+            null
+        }
+    }
+
+    fun playOnceAuthorizedFile(
+        messageId: String,
+        tempFile: File,
+        onStateChanged: (playingId: String?, progress: Float, isPlaying: Boolean) -> Unit,
+        onFinished: () -> Unit
+    ) {
+        stop()
+        if (!tempFile.exists()) {
+            onStateChanged(null, 0f, false)
+            onFinished()
+            return
+        }
+        try {
+            startFromFile(
+                id = messageId,
+                file = tempFile,
+                deleteOnComplete = true,
+                isOneShot = true,
+                initialProgress = 0f,
+                onStateChanged = onStateChanged,
+                onOneShotFinished = onFinished
+            )
+        } catch (_: Exception) {
+            runCatching { tempFile.delete() }
+            stop()
+            onStateChanged(null, 0f, false)
+            onFinished()
+        }
+    }
+
+    fun playOrToggleFile(
+        fileId: String,
+        file: File,
+        speed: Float = activeSpeed,
+        initialProgress: Float = 0f,
+        onStateChanged: (playingId: String?, progress: Float, isPlaying: Boolean) -> Unit
+    ) {
+        activeSpeed = speed.coerceIn(0.5f, 2.5f)
+        val clampedInitial = initialProgress.coerceIn(0f, 1f)
+        val current = player
+        if (activeMessageId == fileId && current != null) {
+            if (current.isPlaying) {
+                current.pause()
+                onStateChanged(fileId, safeProgress(current), false)
+            } else {
+                if (clampedInitial > 0f && kotlin.math.abs(safeProgress(current) - clampedInitial) > 0.03f) {
+                    seekPlayer(current, clampedInitial)
+                }
+                applySpeed(current, activeSpeed)
+                current.start()
+                onStateChanged(fileId, safeProgress(current), true)
+            }
+            return
+        }
+        stop()
+        if (!file.exists()) {
+            onStateChanged(null, 0f, false)
+            return
+        }
+        try {
+            startFromFile(
+                id = fileId,
+                file = file,
+                deleteOnComplete = false,
+                initialProgress = clampedInitial,
+                onStateChanged = onStateChanged
+            )
+        } catch (_: Exception) {
+            stop()
+            onStateChanged(null, 0f, false)
+        }
+    }
+
+    fun seekToFraction(messageId: String, fraction: Float): Float {
+        if (activeIsOneShot) return 0f
+        val clamped = fraction.coerceIn(0f, 1f)
+        val current = player ?: return clamped
+        if (activeMessageId != messageId) return clamped
+        return seekPlayer(current, clamped)
+    }
+
+    private fun seekPlayer(mp: MediaPlayer, fraction: Float): Float {
+        val clamped = fraction.coerceIn(0f, 1f)
+        return try {
+            val dur = mp.duration
+            if (dur > 0) {
+                val targetMs = (dur * clamped).toInt().coerceIn(0, (dur - 50).coerceAtLeast(0))
+                mp.seekTo(targetMs)
+            }
+            safeProgress(mp)
+        } catch (_: Exception) {
+            clamped
+        }
+    }
+
+    private fun startFromFile(
+        id: String,
+        file: File,
+        deleteOnComplete: Boolean,
+        isOneShot: Boolean = false,
+        initialProgress: Float = 0f,
+        onStateChanged: (playingId: String?, progress: Float, isPlaying: Boolean) -> Unit,
+        onOneShotFinished: (() -> Unit)? = null
+    ) {
+        activeTempFile = file
+        activeDeleteOnStop = deleteOnComplete
+        activeIsOneShot = isOneShot
+        val mp = MediaPlayer().apply {
+            setDataSource(file.absolutePath)
+            prepare()
+            if (!isOneShot && initialProgress > 0f) {
+                seekPlayer(this, initialProgress)
+            }
+            if (!isOneShot) {
+                applySpeed(this, activeSpeed)
+            }
+            setOnCompletionListener {
+                cleanupActivePlayer(deleteTemp = deleteOnComplete)
+                onStateChanged(null, 0f, false)
+                onOneShotFinished?.invoke()
+            }
+            setOnErrorListener { _, _, _ ->
+                cleanupActivePlayer(deleteTemp = deleteOnComplete)
+                onStateChanged(null, 0f, false)
+                onOneShotFinished?.invoke()
+                true
+            }
+            start()
+        }
+        player = mp
+        activeMessageId = id
+        onStateChanged(id, safeProgress(mp), true)
+    }
+
+    private fun applySpeed(mp: MediaPlayer, speed: Float) {
+        runCatching {
+            val params = PlaybackParams().setSpeed(speed).setPitch(1f)
+            mp.playbackParams = params
         }
     }
 
@@ -422,15 +677,27 @@ class VoicePlayerManager(private val context: Context) {
         }
     }
 
-    fun stop() {
+    private fun cleanupActivePlayer(deleteTemp: Boolean) {
         try {
             player?.apply {
-                if (isPlaying) stop()
-                release()
+                runCatching { if (isPlaying) stop() }
+                runCatching { release() }
             }
         } catch (_: Exception) {
         }
         player = null
         activeMessageId = null
+        val temp = activeTempFile
+        val shouldDelete = deleteTemp || activeDeleteOnStop
+        activeTempFile = null
+        activeDeleteOnStop = false
+        activeIsOneShot = false
+        if (shouldDelete && temp != null && temp.exists()) {
+            runCatching { temp.delete() }
+        }
+    }
+
+    fun stop() {
+        cleanupActivePlayer(deleteTemp = activeDeleteOnStop)
     }
 }

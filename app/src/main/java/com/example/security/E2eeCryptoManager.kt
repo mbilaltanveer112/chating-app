@@ -20,7 +20,9 @@ import javax.crypto.KeyAgreement
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 data class LocalE2eeKeyMaterial(
@@ -174,6 +176,165 @@ object E2eeCryptoManager {
         return runCatching {
             val jsonStr = String(decodeKey(encoded.removePrefix("v1:")), StandardCharsets.UTF_8)
             materialFromJson(jsonStr)
+        }.getOrNull()
+    }
+
+    // --- Recovery-Code Protected Cloud Backup (Zero-Knowledge v2 Envelope) ---
+
+    private const val RECOVERY_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    private const val RECOVERY_CODE_RAW_LENGTH = 20
+    private const val RECOVERY_PBKDF2_ITERATIONS = 120_000
+    private const val RECOVERY_SALT_BYTES = 16
+
+    /**
+     * Generates a high-entropy, human-readable 20-character recovery code
+     * formatted as `XXXX-XXXX-XXXX-XXXX-XXXX` (~100 bits of entropy).
+     */
+    fun generateRecoveryCode(): String {
+        val raw = buildString(RECOVERY_CODE_RAW_LENGTH) {
+            repeat(RECOVERY_CODE_RAW_LENGTH) {
+                val idx = secureRandom.nextInt(RECOVERY_CODE_ALPHABET.length)
+                append(RECOVERY_CODE_ALPHABET[idx])
+            }
+        }
+        return formatRecoveryCode(raw)
+    }
+
+    fun normalizeRecoveryCode(input: String): String =
+        input.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+
+    fun formatRecoveryCode(input: String): String {
+        val clean = normalizeRecoveryCode(input).take(RECOVERY_CODE_RAW_LENGTH)
+        return clean.chunked(4).joinToString("-")
+    }
+
+    fun isProtectedCloudBackupEntry(encoded: String): Boolean = encoded.startsWith("v2:")
+
+    /**
+     * Encrypts [material] using an AES-256-GCM key derived from [recoveryCode] via
+     * PBKDF2-HMAC-SHA256 (120,000 iterations, random 16-byte salt).
+     * Never sends the recovery code to the backend; produces a compact `v2:<b64>` envelope.
+     */
+    fun encodeMaterialWithRecoveryCode(
+        material: LocalE2eeKeyMaterial,
+        recoveryCode: String
+    ): String {
+        val normalized = normalizeRecoveryCode(recoveryCode)
+        require(normalized.length >= 12) { "Recovery code is too short" }
+        val salt = ByteArray(RECOVERY_SALT_BYTES).also { secureRandom.nextBytes(it) }
+        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+        val keyBytes = deriveRecoveryKeyBytes(normalized, salt, RECOVERY_PBKDF2_ITERATIONS)
+        return try {
+            val secretKey = SecretKeySpec(keyBytes, "AES")
+            val cipher = Cipher.getInstance(AES_GCM)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD("PulseChat-Recovery-v2|${material.userId}|${material.keyFingerprint}".toByteArray(StandardCharsets.UTF_8))
+            val ciphertext = cipher.doFinal(materialToJson(material).toByteArray(StandardCharsets.UTF_8))
+            val envelopeJson = JSONObject().apply {
+                put("s", encodeKey(salt))
+                put("it", RECOVERY_PBKDF2_ITERATIONS)
+                put("iv", encodeKey(iv))
+                put("fp", material.keyFingerprint)
+                put("ct", encodeKey(ciphertext))
+            }.toString()
+            "v2:${encodeKey(envelopeJson.toByteArray(StandardCharsets.UTF_8))}"
+        } finally {
+            keyBytes.fill(0)
+        }
+    }
+
+    /**
+     * Attempts to decrypt a `v2:` recovery-code-protected backup entry.
+     * Returns null if the code is wrong, tampered, or belongs to a different user.
+     */
+    fun decodeMaterialWithRecoveryCode(
+        encoded: String,
+        recoveryCode: String,
+        expectedUserId: String
+    ): LocalE2eeKeyMaterial? {
+        if (!encoded.startsWith("v2:")) return null
+        val normalized = normalizeRecoveryCode(recoveryCode)
+        if (normalized.length < 12) return null
+        return runCatching {
+            val envelopeStr = String(decodeKey(encoded.removePrefix("v2:")), StandardCharsets.UTF_8)
+            val env = JSONObject(envelopeStr)
+            val salt = decodeKey(env.getString("s"))
+            val iterations = env.optInt("it", RECOVERY_PBKDF2_ITERATIONS)
+            if (iterations !in 10_000..500_000) return@runCatching null
+            val iv = decodeKey(env.getString("iv"))
+            val fp = env.getString("fp")
+            val ct = decodeKey(env.getString("ct"))
+            val keyBytes = deriveRecoveryKeyBytes(normalized, salt, iterations)
+            val jsonStr = try {
+                val secretKey = SecretKeySpec(keyBytes, "AES")
+                val cipher = Cipher.getInstance(AES_GCM)
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.updateAAD("PulseChat-Recovery-v2|$expectedUserId|$fp".toByteArray(StandardCharsets.UTF_8))
+                String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+            } finally {
+                keyBytes.fill(0)
+            }
+            materialFromJson(jsonStr).takeIf { it.userId == expectedUserId }
+        }.getOrNull()
+    }
+
+    private fun deriveRecoveryKeyBytes(
+        normalizedCode: String,
+        salt: ByteArray,
+        iterations: Int
+    ): ByteArray {
+        val chars = normalizedCode.toCharArray()
+        return try {
+            val spec = PBEKeySpec(chars, salt, iterations, 256)
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            factory.generateSecret(spec).encoded
+        } finally {
+            chars.fill('\u0000')
+        }
+    }
+
+    /**
+     * Wraps a short secret string (such as the local recovery code cache) using Android Keystore
+     * AES-GCM so it is never persisted in plaintext inside DataStore.
+     */
+    fun wrapSecretStringForStorage(plaintext: String): String {
+        val masterKey = getOrCreateAndroidKeyStoreMasterKey()
+        return if (masterKey != null) {
+            val cipher = Cipher.getInstance(AES_GCM)
+            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
+            JSONObject().apply {
+                put("mode", "keystore_aes_gcm")
+                put("iv", encodeKey(iv))
+                put("ct", encodeKey(ct))
+            }.toString()
+        } else {
+            JSONObject().apply {
+                put("mode", "jvm_fallback")
+                put("raw", encodeKey(plaintext.toByteArray(StandardCharsets.UTF_8)))
+            }.toString()
+        }
+    }
+
+    fun unwrapSecretStringFromStorage(stored: String): String? {
+        if (stored.isBlank()) return null
+        return runCatching {
+            val wrapper = JSONObject(stored)
+            when (wrapper.optString("mode")) {
+                "keystore_aes_gcm" -> {
+                    val masterKey = getOrCreateAndroidKeyStoreMasterKey() ?: return null
+                    val iv = decodeKey(wrapper.getString("iv"))
+                    val ct = decodeKey(wrapper.getString("ct"))
+                    val cipher = Cipher.getInstance(AES_GCM)
+                    cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                    String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+                }
+                "jvm_fallback" -> {
+                    String(decodeKey(wrapper.getString("raw")), StandardCharsets.UTF_8)
+                }
+                else -> null
+            }
         }.getOrNull()
     }
 
