@@ -169,7 +169,7 @@ fun SwipeToReplyContainer(
                     )
                     .size(34.dp)
                     .alpha(progress)
-                    .scale(0.65f + (0.40f * progress))
+                    .scale(if (progress >= 1f) 1.12f else 0.65f + (0.40f * progress))
                     .testTag("swipe_reply_indicator")
             ) {
                 Box(contentAlignment = Alignment.Center) {

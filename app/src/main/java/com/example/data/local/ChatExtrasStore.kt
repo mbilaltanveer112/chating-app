@@ -55,8 +55,15 @@ data class ChatExtrasState(
     val scheduledMessagesById: Map<String, ScheduledMessageEntry> = emptyMap(),
     val chatTextSizePreset: String = "normal",
     val recoveryPromptDismissed: Boolean = false,
-    val consumedViewOnceMessageIds: Set<String> = emptySet()
+    val consumedViewOnceMessageIds: Set<String> = emptySet(),
+    val readReceiptsEnabled: Boolean = true,
+    val statusAudienceMode: String = STATUS_AUDIENCE_EVERYONE,
+    val statusHiddenUserIds: Set<String> = emptySet()
 )
+
+const val STATUS_AUDIENCE_EVERYONE = "everyone"
+const val STATUS_AUDIENCE_CONTACTS = "contacts"
+const val STATUS_AUDIENCE_EXCEPT = "except"
 
 val DEFAULT_QUICK_REPLIES: List<String> = listOf(
     "On my way!",
@@ -89,6 +96,9 @@ class ChatExtrasStore(context: Context) {
         val textSizeKey = stringPreferencesKey("chat_text_size_$userId")
         val dismissedKey = booleanPreferencesKey("recovery_prompt_dismissed_$userId")
         val viewOnceConsumedKey = stringSetPreferencesKey("view_once_consumed_$userId")
+        val readReceiptsKey = booleanPreferencesKey("read_receipts_enabled_$userId")
+        val statusAudienceKey = stringPreferencesKey("status_audience_mode_$userId")
+        val statusHiddenKey = stringSetPreferencesKey("status_hidden_users_$userId")
         return appContext.chatExtrasDataStore.data.map { prefs ->
             val pinnedMap = parseStringMap(prefs[pinnedKey].orEmpty())
             val draftMap = parseStringMap(prefs[draftKey].orEmpty())
@@ -112,7 +122,10 @@ class ChatExtrasStore(context: Context) {
                 scheduledMessagesById = parseScheduledMap(prefs[scheduledKey].orEmpty()),
                 chatTextSizePreset = savedSize,
                 recoveryPromptDismissed = prefs[dismissedKey] ?: false,
-                consumedViewOnceMessageIds = prefs[viewOnceConsumedKey].orEmpty()
+                consumedViewOnceMessageIds = prefs[viewOnceConsumedKey].orEmpty(),
+                readReceiptsEnabled = prefs[readReceiptsKey] ?: true,
+                statusAudienceMode = normalizeStatusAudienceMode(prefs[statusAudienceKey]),
+                statusHiddenUserIds = prefs[statusHiddenKey].orEmpty()
             )
         }
     }
@@ -376,6 +389,34 @@ class ChatExtrasStore(context: Context) {
             current.add(messageId)
             prefs[viewOnceConsumedKey] = current
         }
+    }
+
+    suspend fun setReadReceiptsEnabled(userId: String, enabled: Boolean) {
+        if (userId.isBlank()) return
+        val readReceiptsKey = booleanPreferencesKey("read_receipts_enabled_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            prefs[readReceiptsKey] = enabled
+        }
+    }
+
+    suspend fun setStatusPrivacy(
+        userId: String,
+        audienceMode: String,
+        hiddenUserIds: Set<String>
+    ) {
+        if (userId.isBlank()) return
+        val statusAudienceKey = stringPreferencesKey("status_audience_mode_$userId")
+        val statusHiddenKey = stringSetPreferencesKey("status_hidden_users_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            prefs[statusAudienceKey] = normalizeStatusAudienceMode(audienceMode)
+            prefs[statusHiddenKey] = hiddenUserIds.filter { it.isNotBlank() }.toSet()
+        }
+    }
+
+    private fun normalizeStatusAudienceMode(raw: String?): String = when (raw?.lowercase()) {
+        STATUS_AUDIENCE_CONTACTS -> STATUS_AUDIENCE_CONTACTS
+        STATUS_AUDIENCE_EXCEPT -> STATUS_AUDIENCE_EXCEPT
+        else -> STATUS_AUDIENCE_EVERYONE
     }
 
     private fun parseStringMap(raw: String): Map<String, String> {

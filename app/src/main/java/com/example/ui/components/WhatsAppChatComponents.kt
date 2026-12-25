@@ -3,8 +3,12 @@ package com.example.ui.components
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -31,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material.icons.rounded.AttachFile
@@ -42,6 +47,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -622,6 +628,8 @@ fun WhatsAppComposerBar(
     onInputTextChanged: (String) -> Unit,
     showEmojiBar: Boolean,
     onToggleEmojiBar: () -> Unit,
+    activePickerTab: PickerTab = PickerTab.EMOJI,
+    onToggleStickerBar: (() -> Unit)? = null,
     quickEmojis: List<String> = emptyList(),
     onEmojiSelected: (String) -> Unit = {},
     replyingTo: ChatMessage?,
@@ -641,6 +649,8 @@ fun WhatsAppComposerBar(
     onPauseOrResumeRecording: (() -> Unit)? = null,
     onTogglePreviewRecording: (() -> Unit)? = null,
     onSeekPreview: ((Float) -> Unit)? = null,
+    playbackSpeed: Float = 1f,
+    onCycleSpeed: (() -> Unit)? = null,
     onSendRecording: () -> Unit,
     onOpenAttachSheet: () -> Unit,
     onOpenCamera: () -> Unit,
@@ -648,6 +658,7 @@ fun WhatsAppComposerBar(
     onStartRecording: () -> Unit,
     actionButtonColor: Color,
     actionIconColor: Color,
+    accentColor: Color = ChatAccentGreen,
     inputFocusRequester: FocusRequester? = null,
     onInputFocused: () -> Unit = {},
     showInlineQuickEmojiStrip: Boolean = false,
@@ -886,20 +897,68 @@ fun WhatsAppComposerBar(
                                     color = ChatInkDark,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                Text(
-                                    text = when {
-                                        isPreviewReady && isScrubbingPreview -> if (viewOnceVoiceEnabled) "View Once • Scrubbing" else "Scrubbing"
-                                        isPreviewReady && isPreviewPlaying -> if (viewOnceVoiceEnabled) "View Once • Playing" else "Playing"
-                                        isPreviewReady -> if (viewOnceVoiceEnabled) "View Once • Ready" else "Tap bar to scrub"
-                                        isRecordingPaused -> if (viewOnceVoiceEnabled) "View Once • Paused" else "Paused"
-                                        else -> if (viewOnceVoiceEnabled) "View Once • Recording..." else "Recording..."
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (viewOnceVoiceEnabled) actionButtonColor else ChatMutedSecondary,
-                                    fontWeight = if (viewOnceVoiceEnabled) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (!isPreviewReady) {
+                                        AnimatedAudioWaveIndicator(
+                                            color = if (isRecordingPaused) {
+                                                ChatMutedSecondary
+                                            } else if (viewOnceVoiceEnabled) {
+                                                actionButtonColor
+                                            } else {
+                                                MaterialTheme.colorScheme.error
+                                            },
+                                            barCount = 4,
+                                            barWidth = 2.dp,
+                                            barSpacing = 1.6.dp,
+                                            maxHeight = 11.dp,
+                                            isActive = !isRecordingPaused,
+                                            durationMillis = 760,
+                                            accessibilityLabel = if (isRecordingPaused) "Recording paused" else "Recording audio wave",
+                                            modifier = Modifier.testTag("composer_recording_wave_indicator")
+                                        )
+                                    }
+                                    if (isPreviewReady && onCycleSpeed != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = actionButtonColor.copy(alpha = 0.14f),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable(onClick = onCycleSpeed)
+                                                .testTag("composer_voice_speed_button")
+                                        ) {
+                                            AnimatedContent(
+                                                targetState = voiceSpeedLabel(playbackSpeed),
+                                                transitionSpec = { fadeIn(tween(110)) togetherWith fadeOut(tween(90)) },
+                                                label = "composer_speed_transition"
+                                            ) { label ->
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = actionButtonColor,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = when {
+                                            isPreviewReady && isScrubbingPreview -> if (viewOnceVoiceEnabled) "View Once • Scrubbing" else "Scrubbing"
+                                            isPreviewReady && isPreviewPlaying -> if (viewOnceVoiceEnabled) "View Once • Playing" else "Playing"
+                                            isPreviewReady -> if (viewOnceVoiceEnabled) "View Once • Ready" else "Tap bar to scrub"
+                                            isRecordingPaused -> if (viewOnceVoiceEnabled) "View Once • Paused" else "Paused"
+                                            else -> if (viewOnceVoiceEnabled) "View Once • Recording..." else "Recording..."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (viewOnceVoiceEnabled) actionButtonColor else ChatMutedSecondary,
+                                        fontWeight = if (viewOnceVoiceEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                         if (onPauseOrResumeRecording != null && !isPreviewReady) {
@@ -968,22 +1027,45 @@ fun WhatsAppComposerBar(
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val emojiActive = showEmojiBar && activePickerTab == PickerTab.EMOJI
+                        val stickerActive = showEmojiBar && activePickerTab == PickerTab.STICKERS
                         IconButton(
                             onClick = onToggleEmojiBar,
                             modifier = Modifier
-                                .size(44.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
                                 .testTag("emoji_toggle_button")
                         ) {
                             Icon(
-                                imageVector = if (showEmojiBar) {
+                                imageVector = if (emojiActive) {
                                     Icons.Rounded.Keyboard
                                 } else {
                                     Icons.Outlined.SentimentSatisfied
                                 },
-                                contentDescription = if (showEmojiBar) "Show keyboard" else "Open emoji and sticker picker",
-                                tint = if (showEmojiBar) ChatAccentGreen else ChatMutedSecondary,
-                                modifier = Modifier.size(25.dp)
+                                contentDescription = if (emojiActive) "Show keyboard" else "Open emoji picker",
+                                tint = if (emojiActive) accentColor else ChatMutedSecondary,
+                                modifier = Modifier.size(24.dp)
                             )
+                        }
+                        if (onToggleStickerBar != null) {
+                            IconButton(
+                                onClick = onToggleStickerBar,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(38.dp)
+                                    .testTag("sticker_toggle_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (stickerActive) {
+                                        Icons.Rounded.Keyboard
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.StickyNote2
+                                    },
+                                    contentDescription = if (stickerActive) "Show keyboard" else "Open sticker panel",
+                                    tint = if (stickerActive) accentColor else ChatMutedSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
 
                         Box(
@@ -1010,7 +1092,7 @@ fun WhatsAppComposerBar(
                                     color = ChatInkDark,
                                     lineHeight = 22.sp
                                 ),
-                                cursorBrush = SolidColor(ChatAccentGreen),
+                                cursorBrush = SolidColor(accentColor),
                                 maxLines = 5,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1031,7 +1113,8 @@ fun WhatsAppComposerBar(
                         IconButton(
                             onClick = onOpenAttachSheet,
                             modifier = Modifier
-                                .size(42.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
                                 .testTag("attach_media_button")
                         ) {
                             Icon(
@@ -1044,59 +1127,75 @@ fun WhatsAppComposerBar(
                             )
                         }
 
-                        IconButton(
-                            onClick = onOpenCamera,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .testTag("composer_camera_button")
+                        AnimatedVisibility(
+                            visible = inputText.isBlank(),
+                            enter = expandHorizontally(expandFrom = Alignment.End) + fadeIn(tween(150)),
+                            exit = shrinkHorizontally(shrinkTowards = Alignment.End) + fadeOut(tween(120))
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.PhotoCamera,
-                                contentDescription = "Take photo",
-                                tint = ChatMutedSecondary,
-                                modifier = Modifier.size(23.dp)
-                            )
+                            IconButton(
+                                onClick = onOpenCamera,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(40.dp)
+                                    .testTag("composer_camera_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PhotoCamera,
+                                    contentDescription = "Take photo",
+                                    tint = ChatMutedSecondary,
+                                    modifier = Modifier.size(23.dp)
+                                )
+                            }
                         }
                     }
                 }
 
-                // Solid dark circular Send / Mic button
-                if (inputText.isNotBlank()) {
-                    Surface(
-                        shape = CircleShape,
-                        color = actionButtonColor,
-                        shadowElevation = 2.dp,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clickable(onClick = onSendText)
-                            .testTag("send_message_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "Send message",
-                                tint = actionIconColor,
-                                modifier = Modifier.size(22.dp)
-                            )
+                // Circular Send / Mic button with smooth scale/fade transition
+                AnimatedContent(
+                    targetState = inputText.isNotBlank(),
+                    transitionSpec = {
+                        (scaleIn(initialScale = 0.78f, animationSpec = tween(150)) + fadeIn(tween(130))) togetherWith
+                            (scaleOut(targetScale = 0.78f, animationSpec = tween(110)) + fadeOut(tween(100)))
+                    },
+                    label = "composer_action_toggle"
+                ) { hasText ->
+                    if (hasText) {
+                        Surface(
+                            shape = CircleShape,
+                            color = actionButtonColor,
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clickable(onClick = onSendText)
+                                .testTag("send_message_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send message",
+                                    tint = actionIconColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
-                    }
-                } else {
-                    Surface(
-                        shape = CircleShape,
-                        color = actionButtonColor,
-                        shadowElevation = 2.dp,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clickable(onClick = onStartRecording)
-                            .testTag("record_voice_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Mic,
-                                contentDescription = "Record voice note",
-                                tint = actionIconColor,
-                                modifier = Modifier.size(22.dp)
-                            )
+                    } else {
+                        Surface(
+                            shape = CircleShape,
+                            color = actionButtonColor,
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clickable(onClick = onStartRecording)
+                                .testTag("record_voice_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = "Record voice note",
+                                    tint = actionIconColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }

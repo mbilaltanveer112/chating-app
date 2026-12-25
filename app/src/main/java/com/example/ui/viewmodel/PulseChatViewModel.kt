@@ -191,6 +191,9 @@ class PulseChatViewModel(
     private val _deviceId = MutableStateFlow("")
     val deviceId: StateFlow<String> = _deviceId.asStateFlow()
 
+    private val _cachedMessagesByChat = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
+    val cachedMessagesByChat: StateFlow<Map<String, List<ChatMessage>>> = _cachedMessagesByChat.asStateFlow()
+
     val isOnlineConnected: StateFlow<Boolean> = combine(
         _isAppForeground,
         networkMonitor.isConnected
@@ -452,32 +455,48 @@ class PulseChatViewModel(
             initialValue = UiState.Loading
         )
 
+    private val allObservedChats: StateFlow<UiState<List<ChatRoom>>> =
+        chatRepository.observeChats(currentUserId)
+            .map<List<ChatRoom>, UiState<List<ChatRoom>>> { UiState.Success(it) }
+            .catch { error ->
+                val fsErr = unwrapFirestoreException(error)
+                if (fsErr == null && error is CancellationException) throw error
+                val root = fsErr ?: error
+                Log.w(TAG, "Error observing chats", root)
+                emit(UiState.Error(root.message ?: "Failed to observe chats"))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
+
     val chats: StateFlow<UiState<List<ChatRoom>>> = combine(
-        chatRepository.observeChats(currentUserId),
+        allObservedChats,
         chatLockConfig,
         blockedUserIds
-    ) { rooms, lockConfig, blockedIds ->
-        maybeNotifyIncomingMessages(rooms, lockConfig.lockedChatIds.toSet(), blockedIds)
-        acknowledgeIncomingDeliveries(rooms, blockedIds)
-        rooms
-    }
-        .map<List<ChatRoom>, UiState<List<ChatRoom>>> { UiState.Success(it) }
-        .catch { error ->
-            val fsErr = unwrapFirestoreException(error)
-            if (fsErr == null && error is CancellationException) throw error
-            val root = fsErr ?: error
-            Log.w(TAG, "Error observing chats", root)
-            emit(UiState.Error(root.message ?: "Failed to observe chats"))
+    ) { chatsState, lockConfig, blockedIds ->
+        when (chatsState) {
+            is UiState.Success -> {
+                val visibleRooms = chatsState.data.filterNot { it.isDeletedFor(currentUserId) }
+                maybeNotifyIncomingMessages(visibleRooms, lockConfig.lockedChatIds.toSet(), blockedIds)
+                acknowledgeIncomingDeliveries(visibleRooms, blockedIds)
+                UiState.Success(visibleRooms)
+            }
+            else -> chatsState
         }
+    }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = UiState.Loading
         )
 
+    // Keep activeChat backed by allObservedChats so reopening a previously deleted DM
+    // from Search/Contacts resolves the existing room instead of creating a duplicate.
     val activeChat: StateFlow<ChatRoom?> = combine(
         _selectedChatId,
-        chats
+        allObservedChats
     ) { chatId, chatsState ->
         if (chatId.isNullOrBlank()) null
         else (chatsState as? UiState.Success)?.data?.firstOrNull { it.id == chatId }
@@ -544,13 +563,23 @@ class PulseChatViewModel(
             if (chatId.isNullOrBlank()) {
                 flowOf(UiState.Success(emptyList()))
             } else {
-                combine(
-                    chatRepository.observeRecentMessages(chatId, currentUserId),
+                val deletedAtFlow = activeChat
+                    .map { it?.deletedAtFor(currentUserId) }
+                    .distinctUntilChanged()
+                val keysAndDeletedFlow = combine(
                     _localE2eeMaterial,
                     _e2eeMaterialsByFp,
                     keyBundles,
+                    deletedAtFlow
+                ) { local, byFp, bundles, deletedAt ->
+                    Triple(local, byFp, bundles) to deletedAt
+                }
+                combine(
+                    chatRepository.observeRecentMessages(chatId, currentUserId),
+                    keysAndDeletedFlow,
                     _serverDecryptRevision
-                ) { rawMessages, localMaterial, materialsByFp, bundles, _ ->
+                ) { rawMessages, (keyState, deletedAt), _ ->
+                    val (localMaterial, materialsByFp, bundles) = keyState
                     val now = System.currentTimeMillis()
                     val expiredIds = rawMessages
                         .filter { it.id.isNotBlank() && it.isExpired(now) }
@@ -562,7 +591,10 @@ class PulseChatViewModel(
                         }
                     }
 
-                    val liveMessages = rawMessages.filterNot { it.isExpired(now) }
+                    val liveMessages = rawMessages.filter {
+                        !it.isExpired(now) &&
+                            (deletedAt == null || it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0)
+                    }
                     val pendingServerMsgs = if (serverMessageRepository.isConfigured()) {
                         liveMessages.filter {
                             !it.deleted &&
@@ -605,13 +637,17 @@ class PulseChatViewModel(
                         }
                     }
 
-                    messageSecurityBridge.decryptMessagesForDisplay(
+                    val displayList = messageSecurityBridge.decryptMessagesForDisplay(
                         messages = liveMessages,
                         currentUid = currentUserId,
                         localMaterial = localMaterial,
                         keyBundles = bundles,
                         materialsByFingerprint = materialsByFp
                     )
+                    _cachedMessagesByChat.update { current ->
+                        current + (chatId to displayList.takeLast(80))
+                    }
+                    displayList
                 }
                     .flowOn(Dispatchers.Default)
                     .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
@@ -745,9 +781,14 @@ class PulseChatViewModel(
     }
 
     private suspend fun ensureLocalE2eeKeysReady(): LocalE2eeKeyMaterial = e2eeKeyInitMutex.withLock {
+        ensureLocalE2eeKeysReadyLocked()
+    }
+
+    /** Must only be called while holding [e2eeKeyInitMutex]. */
+    private suspend fun ensureLocalE2eeKeysReadyLocked(): LocalE2eeKeyMaterial {
         val current = _localE2eeMaterial.value
         if (current != null && _e2eeMaterialsByFp.value.isNotEmpty()) {
-            return@withLock current
+            return current
         }
         val localMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId)
         val allMaterials = localMaterials.toMutableMap()
@@ -827,7 +868,7 @@ class PulseChatViewModel(
                 }
             }
         }
-        material
+        return material
     }
 
     suspend fun ensureE2eeKeysReady(): LocalE2eeKeyMaterial = ensureLocalE2eeKeysReady()
@@ -1027,7 +1068,8 @@ class PulseChatViewModel(
     fun markVisibleMessagesRead(
         chatId: String,
         messages: List<ChatMessage>,
-        activeChatRoom: ChatRoom? = null
+        activeChatRoom: ChatRoom? = null,
+        sendReadReceipts: Boolean = true
     ) {
         if (inFlightReadChatId != chatId) {
             inFlightReadMessageIds.clear()
@@ -1046,6 +1088,15 @@ class PulseChatViewModel(
             .map { it.id }
             .toSet()
         val roomNeedsRead = activeChatRoom?.id == chatId && activeChatRoom.isUnreadFor(currentUserId)
+
+        if (!sendReadReceipts) {
+            if (roomNeedsRead) {
+                viewModelScope.launch {
+                    chatRepository.markChatAsRead(chatId)
+                }
+            }
+            return
+        }
 
         if (unreadIds.isEmpty() && !roomNeedsRead) return
 
@@ -2021,8 +2072,9 @@ class PulseChatViewModel(
     fun generateAndSaveRecoveryCode(onResult: (Result<String>) -> Unit) {
         viewModelScope.launch {
             runCatching {
+                check(currentUserId.isNotBlank()) { "Please sign in first to create a recovery code." }
                 e2eeKeyInitMutex.withLock {
-                    val active = ensureLocalE2eeKeysReady()
+                    val active = ensureLocalE2eeKeysReadyLocked()
                     val code = E2eeCryptoManager.generateRecoveryCode()
                     val allMaterials = deviceSecurityStore.loadAllE2eeMaterials(currentUserId)
                         .values
@@ -2050,6 +2102,7 @@ class PulseChatViewModel(
             }.onSuccess { code ->
                 onResult(Result.success(code))
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 onResult(Result.failure(err))
             }
         }
@@ -2384,7 +2437,13 @@ class PulseChatViewModel(
             if (_selectedChatId.value == chatId) {
                 _selectedChatId.value = null
             }
+            _cachedMessagesByChat.update { it - chatId }
+            notifiedMessageTimestamps.remove(chatId)
+            ChatViewModel.evictSharedChatCache(currentUserId, chatId)
             chatRepository.deleteChat(chatId)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Chat deleted from your list")
+                }
                 .onFailure { e ->
                     _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to delete chat")
                 }
@@ -2438,6 +2497,54 @@ class PulseChatViewModel(
 
     fun notifyMessage(msg: String) {
         _snackbarEvents.tryEmit(msg)
+    }
+
+    fun removeActiveSession(deviceKey: String) {
+        if (deviceKey.isBlank()) return
+        viewModelScope.launch {
+            chatRepository.removeActiveSession(deviceKey)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Linked device removed")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to remove device")
+                }
+        }
+    }
+
+    fun signOutOtherSessions() {
+        val currentDev = _deviceId.value.ifBlank { "primary" }
+        viewModelScope.launch {
+            chatRepository.signOutOtherSessions(currentDev)
+                .onSuccess { count ->
+                    _snackbarEvents.tryEmit(
+                        if (count > 0) "Signed out $count other device(s)"
+                        else "No other active devices found"
+                    )
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to sign out other devices")
+                }
+        }
+    }
+
+    fun openDirectChatByHandle(rawHandle: String, onOpened: (String) -> Unit) {
+        val cleanHandle = rawHandle.trim().removePrefix("@").lowercase()
+        if (cleanHandle.isBlank()) {
+            _snackbarEvents.tryEmit("Invalid PulseChat handle")
+            return
+        }
+        val discoverableList = (discoverableUsers.value as? UiState.Success)?.data.orEmpty()
+        val matched = discoverableList.firstOrNull { profile ->
+            profile.userId != currentUserId &&
+                (profile.handle.equals(cleanHandle, ignoreCase = true) ||
+                    profile.userId.startsWith(cleanHandle, ignoreCase = true))
+        }
+        if (matched == null) {
+            _snackbarEvents.tryEmit("No user found matching @$cleanHandle")
+            return
+        }
+        startDirectChat(matched, onOpened)
     }
 
     fun startDirectCall(

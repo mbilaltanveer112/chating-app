@@ -23,16 +23,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -40,6 +43,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,7 +66,56 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 /**
- * Shared Media, Docs, Links, and Starred Messages bottom sheet for any conversation.
+ * Pure filter helpers for the Shared Media, Docs, Links, Voice & Starred viewer.
+ */
+object SharedMediaFilterHelper {
+    fun filterMedia(messages: List<ChatMessage>): List<ChatMessage> =
+        messages.filter {
+            !it.deleted && !it.viewOnce && it.decryptionError.isBlank() && !it.isStickerMessage &&
+                (it.messageType == MessageType.IMAGE ||
+                    it.messageType == MessageType.AI_IMAGE ||
+                    it.messageType == MessageType.VIDEO) &&
+                (it.mediaUrl.isNotBlank() || it.mediaData.isNotBlank())
+        }.reversed()
+
+    fun filterDocuments(messages: List<ChatMessage>, query: String = ""): List<ChatMessage> {
+        val q = query.trim().lowercase()
+        return messages.filter {
+            !it.deleted && it.decryptionError.isBlank() && it.messageType == MessageType.DOCUMENT &&
+                (q.isEmpty() || it.mediaFileName.lowercase().contains(q) || it.senderName.lowercase().contains(q))
+        }.reversed()
+    }
+
+    fun filterVoiceNotes(messages: List<ChatMessage>, query: String = ""): List<ChatMessage> {
+        val q = query.trim().lowercase()
+        return messages.filter {
+            !it.deleted && !it.viewOnce && it.decryptionError.isBlank() && it.messageType == MessageType.VOICE &&
+                (q.isEmpty() || it.senderName.lowercase().contains(q))
+        }.reversed()
+    }
+
+    fun filterStarred(
+        messages: List<ChatMessage>,
+        starredIds: Set<String>,
+        query: String = ""
+    ): List<ChatMessage> {
+        val q = query.trim().lowercase()
+        return messages.filter {
+            !it.deleted && !it.viewOnce && starredIds.contains(it.id) &&
+                (q.isEmpty() || it.text.lowercase().contains(q) || it.senderName.lowercase().contains(q))
+        }.reversed()
+    }
+
+    fun formatDuration(durationMs: Long): String {
+        val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        return String.format(Locale.getDefault(), "%d:%02d", minutes, seconds)
+    }
+}
+
+/**
+ * Shared Media, Docs, Links, Voice Notes, and Starred Messages bottom sheet for any conversation.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,38 +131,51 @@ fun SharedMediaGallerySheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by remember { mutableIntStateOf(0) }
+    var filterQuery by remember { mutableStateOf("") }
     val dateFormat = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
 
-    val mediaMessages = remember(messages) {
-        messages.filter {
-            !it.deleted && !it.viewOnce && it.decryptionError.isBlank() && !it.isStickerMessage &&
-                (it.messageType == MessageType.IMAGE ||
-                    it.messageType == MessageType.AI_IMAGE ||
-                    it.messageType == MessageType.VIDEO) &&
-                (it.mediaUrl.isNotBlank() || it.mediaData.isNotBlank())
-        }.reversed()
+    val mediaMessages = remember(messages) { SharedMediaFilterHelper.filterMedia(messages) }
+    val docMessages = remember(messages, filterQuery) {
+        SharedMediaFilterHelper.filterDocuments(messages, filterQuery)
     }
-    val docMessages = remember(messages) {
-        messages.filter {
-            !it.deleted && it.decryptionError.isBlank() && it.messageType == MessageType.DOCUMENT
-        }.reversed()
+    val voiceMessages = remember(messages, filterQuery) {
+        SharedMediaFilterHelper.filterVoiceNotes(messages, filterQuery)
     }
-    val extractedLinks = remember(messages) {
+    val extractedLinks = remember(messages, filterQuery) {
+        val q = filterQuery.trim().lowercase()
         messages.filter { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
             .reversed()
             .flatMap { msg ->
                 LinkExtractor.extractAllUrls(msg.text).map { link -> msg to link }
             }
+            .filter { (msg, link) ->
+                q.isEmpty() ||
+                    link.url.lowercase().contains(q) ||
+                    link.host.lowercase().contains(q) ||
+                    link.displayTitle.lowercase().contains(q) ||
+                    msg.senderName.lowercase().contains(q)
+            }
     }
-    val starredMessages = remember(messages, starredMessageIds) {
-        messages.filter { !it.deleted && !it.viewOnce && starredMessageIds.contains(it.id) }.reversed()
+    val starredMessages = remember(messages, starredMessageIds, filterQuery) {
+        SharedMediaFilterHelper.filterStarred(messages, starredMessageIds, filterQuery)
+    }
+
+    val totalDocs = remember(messages) { SharedMediaFilterHelper.filterDocuments(messages).size }
+    val totalVoice = remember(messages) { SharedMediaFilterHelper.filterVoiceNotes(messages).size }
+    val totalStarred = remember(messages, starredMessageIds) {
+        SharedMediaFilterHelper.filterStarred(messages, starredMessageIds).size
+    }
+    val totalLinks = remember(messages) {
+        messages.filter { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
+            .sumOf { LinkExtractor.extractAllUrls(it.text).size }
     }
 
     val tabs = listOf(
         "Media (${mediaMessages.size})",
-        "Docs (${docMessages.size})",
-        "Links (${extractedLinks.size})",
-        "Starred (${starredMessages.size})"
+        "Docs ($totalDocs)",
+        "Links ($totalLinks)",
+        "Voice ($totalVoice)",
+        "Starred ($totalStarred)"
     )
 
     ModalBottomSheet(
@@ -136,7 +202,7 @@ fun SharedMediaGallerySheet(
                         style = MaterialTheme.typography.titleLarge
                     )
                     Text(
-                        text = chatTitle,
+                        text = "$chatTitle • ${mediaMessages.size + totalDocs + totalVoice} items",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -148,10 +214,11 @@ fun SharedMediaGallerySheet(
                 }
             }
 
-            PrimaryTabRow(
+            PrimaryScrollableTabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentColor = accentColor,
+                edgePadding = 16.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 tabs.forEachIndexed { idx, label ->
@@ -161,7 +228,7 @@ fun SharedMediaGallerySheet(
                         text = {
                             Text(
                                 text = label,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (selectedTab == idx) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -172,11 +239,44 @@ fun SharedMediaGallerySheet(
                 }
             }
 
+            if (selectedTab != 0) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    placeholder = {
+                        Text(
+                            when (selectedTab) {
+                                1 -> "Filter documents..."
+                                2 -> "Filter links or domains..."
+                                3 -> "Filter voice notes by sender..."
+                                else -> "Filter starred messages..."
+                            }
+                        )
+                    },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                        if (filterQuery.isNotEmpty()) {
+                            IconButton(onClick = { filterQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear filter", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .testTag("gallery_filter_input")
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(340.dp)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 when (selectedTab) {
                     0 -> {
@@ -246,7 +346,7 @@ fun SharedMediaGallerySheet(
                     }
                     1 -> {
                         if (docMessages.isEmpty()) {
-                            GalleryEmptyState(Icons.Rounded.Description, "No documents shared yet")
+                            GalleryEmptyState(Icons.Rounded.Description, "No matching documents found")
                         } else {
                             LazyColumn(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -274,11 +374,7 @@ fun SharedMediaGallerySheet(
                                                     .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(
-                                                    Icons.Rounded.Description,
-                                                    contentDescription = null,
-                                                    tint = accentColor
-                                                )
+                                                Icon(Icons.Rounded.Description, contentDescription = null, tint = accentColor)
                                             }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
@@ -303,7 +399,7 @@ fun SharedMediaGallerySheet(
                     }
                     2 -> {
                         if (extractedLinks.isEmpty()) {
-                            GalleryEmptyState(Icons.Rounded.Link, "No links shared yet")
+                            GalleryEmptyState(Icons.Rounded.Link, "No matching links found")
                         } else {
                             LazyColumn(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -315,6 +411,58 @@ fun SharedMediaGallerySheet(
                                         isInsideOutgoingBubble = false,
                                         accentColor = accentColor
                                     )
+                                }
+                            }
+                        }
+                    }
+                    3 -> {
+                        if (voiceMessages.isEmpty()) {
+                            GalleryEmptyState(Icons.Rounded.GraphicEq, "No voice messages shared yet")
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                items(voiceMessages, key = { it.id }) { msg ->
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                onJumpToMessage(msg)
+                                                onDismiss()
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = accentColor)
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = msg.senderName.ifBlank { "Voice Note" },
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val dateStr = msg.createdAt?.toDate()?.let { dateFormat.format(it) }.orEmpty()
+                                                Text(
+                                                    text = "${SharedMediaFilterHelper.formatDuration(msg.durationMs)} • $dateStr",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

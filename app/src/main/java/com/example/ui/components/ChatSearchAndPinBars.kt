@@ -162,6 +162,7 @@ fun PinnedMessageBanner(
     message: ChatMessage,
     previewText: String,
     accentColor: Color,
+    senderLabel: String = "",
     onJumpToMessage: () -> Unit,
     onUnpin: () -> Unit,
     modifier: Modifier = Modifier
@@ -197,10 +198,12 @@ fun PinnedMessageBanner(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Pinned message",
+                        text = if (senderLabel.isNotBlank()) "Pinned • $senderLabel" else "Pinned message",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = accentColor
+                        color = accentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = previewText.ifBlank { message.type.replaceFirstChar { it.uppercase() } },

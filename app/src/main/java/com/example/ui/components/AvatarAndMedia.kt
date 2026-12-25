@@ -327,11 +327,7 @@ fun VoiceNoteContent(
         ?: if (isFromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
     val trackColor = activeColor.copy(alpha = 0.28f)
     val bars = remember(message.waveform) { message.waveform }
-    val speedLabel = when {
-        playbackSpeed >= 1.9f -> "2x"
-        playbackSpeed >= 1.4f -> "1.5x"
-        else -> "1x"
-    }
+    val speedLabel = voiceSpeedLabel(playbackSpeed)
 
     var isScrubbing by remember(message.id) { mutableStateOf(false) }
     var scrubProgress by remember(message.id) { mutableFloatStateOf(progress.coerceIn(0f, 1f)) }
@@ -421,18 +417,36 @@ fun VoiceNoteContent(
                             .clickable(onClick = onCycleSpeed)
                             .testTag("voice_speed_button_${message.id}")
                     ) {
-                        Text(
-                            text = speedLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = activeColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
+                        AnimatedContent(
+                            targetState = speedLabel,
+                            transitionSpec = { fadeIn(tween(110)) togetherWith fadeOut(tween(90)) },
+                            label = "voice_speed_label_transition"
+                        ) { label ->
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = activeColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+fun voiceSpeedLabel(speed: Float): String = when {
+    speed >= 1.9f -> "2x"
+    speed >= 1.4f -> "1.5x"
+    else -> "1x"
+}
+
+fun nextVoicePlaybackSpeed(current: Float): Float = when {
+    current < 1.25f -> 1.5f
+    current < 1.75f -> 2f
+    else -> 1f
 }
 
 @Composable

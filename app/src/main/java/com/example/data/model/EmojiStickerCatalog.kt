@@ -498,6 +498,23 @@ object EmojiStickerCatalog {
                 StickerItem("wish_balloon", "wishes_party", "Party Time", badgeEmoji = "🎈", badgeSubtext = "PARTY!", accentStartHex = 0xFFEF476F, accentEndHex = 0xFFFFD166),
                 StickerItem("wish_care", "wishes_party", "Take Care", badgeEmoji = "🍵", badgeSubtext = "CARE!", accentStartHex = 0xFF2EC4B6, accentEndHex = 0xFF011627)
             )
+        ),
+        StickerPack(
+            id = "everyday_greetings",
+            title = "Everyday Quick",
+            description = "Crisp teal & vibrant quick reply stickers for daily chats",
+            iconEmoji = "💬",
+            isBuiltIn = true,
+            stickers = listOf(
+                StickerItem("daily_ok", "everyday_greetings", "OK!", badgeEmoji = "👌", badgeSubtext = "OK!", accentStartHex = 0xFF00A884, accentEndHex = 0xFF006D5B),
+                StickerItem("daily_brb", "everyday_greetings", "Be Right Back", badgeEmoji = "⏳", badgeSubtext = "BRB", accentStartHex = 0xFF0096C7, accentEndHex = 0xFF023E8A),
+                StickerItem("daily_omw", "everyday_greetings", "On My Way", badgeEmoji = "🚗", badgeSubtext = "OMW!", accentStartHex = 0xFF2A9D8F, accentEndHex = 0xFF264653),
+                StickerItem("daily_nice", "everyday_greetings", "Nice!", badgeEmoji = "😎", badgeSubtext = "NICE!", accentStartHex = 0xFF00B4D8, accentEndHex = 0xFF0077B6),
+                StickerItem("daily_wait", "everyday_greetings", "Wait a Sec", badgeEmoji = "✋", badgeSubtext = "WAIT", accentStartHex = 0xFFE9C46A, accentEndHex = 0xFFF4A261),
+                StickerItem("daily_call", "everyday_greetings", "Call Me", badgeEmoji = "📞", badgeSubtext = "CALL ME", accentStartHex = 0xFF16A34A, accentEndHex = 0xFF14532D),
+                StickerItem("daily_done", "everyday_greetings", "Done", badgeEmoji = "✅", badgeSubtext = "DONE!", accentStartHex = 0xFF0D9488, accentEndHex = 0xFF115E59),
+                StickerItem("daily_dreams", "everyday_greetings", "Sweet Dreams", badgeEmoji = "💤", badgeSubtext = "SLEEP", accentStartHex = 0xFF4F46E5, accentEndHex = 0xFF312E81)
+            )
         )
     )
 
@@ -521,6 +538,45 @@ object EmojiStickerCatalog {
                 it.emoji.contains(q)
         }
     }
+
+    fun searchStickers(
+        query: String,
+        stickers: List<StickerItem>,
+        packsById: Map<String, StickerPack> = builtInStickerPacks.associateBy { it.id }
+    ): List<StickerItem> {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return stickers
+        return stickers.filter { sticker ->
+            val pack = packsById[sticker.packId]
+            sticker.label.lowercase().contains(q) ||
+                sticker.badgeSubtext.lowercase().contains(q) ||
+                sticker.badgeEmoji.contains(q) ||
+                sticker.id.lowercase().contains(q) ||
+                pack?.title?.lowercase()?.contains(q) == true ||
+                pack?.description?.lowercase()?.contains(q) == true
+        }
+    }
+
+    /**
+     * Filters [allMatching] stickers down to an optional active search scope (pack id, favorites, or recents).
+     * When [scopePackId] is null or blank, returns all matching stickers.
+     */
+    fun applySearchScope(
+        allMatching: List<StickerItem>,
+        scopePackId: String?,
+        favoriteIds: Set<String> = emptySet(),
+        recentIds: Set<String> = emptySet()
+    ): List<StickerItem> = when {
+        scopePackId.isNullOrBlank() -> allMatching
+        scopePackId == "__favorites__" -> allMatching.filter { favoriteIds.contains(it.id) }
+        scopePackId == "__recent__" -> allMatching.filter { recentIds.contains(it.id) }
+        scopePackId == "__all__" -> allMatching
+        else -> allMatching.filter { it.packId == scopePackId }
+    }
+
+    /** Counts matching stickers per pack id for displaying category highlight badges. */
+    fun matchCountsByPack(matchingStickers: List<StickerItem>): Map<String, Int> =
+        matchingStickers.groupingBy { it.packId }.eachCount()
 
     fun findBuiltInStickerByKey(key: String): StickerItem? {
         if (key.isBlank()) return null

@@ -82,6 +82,7 @@ data class ChatRoom(
     @ServerTimestamp val lastMessageAt: Timestamp? = null,
     val pinnedBy: List<String> = emptyList(),
     val archivedBy: List<String> = emptyList(),
+    val deletedAtBy: Map<String, Timestamp> = emptyMap(),
     val typingUids: List<String> = emptyList(),
     val typingTimestamps: Map<String, Timestamp> = emptyMap(),
     val deliveredByUids: List<String> = emptyList(),
@@ -119,6 +120,31 @@ data class ChatRoom(
 
     fun isPinnedBy(uid: String): Boolean = pinnedBy.contains(uid)
     fun isArchivedBy(uid: String): Boolean = archivedBy.contains(uid)
+
+    fun deletedAtFor(uid: String): Timestamp? =
+        if (uid.isBlank()) null else deletedAtBy[uid]
+
+    /**
+     * Returns true when [uid] deleted this chat and no newer message has arrived since.
+     * Uses [lastMessageAt] rather than `updatedAt` so metadata updates (typing, read receipts,
+     * pin/archive by another participant) never resurrect a deleted chat.
+     */
+    fun isDeletedFor(uid: String): Boolean {
+        val deletedAt = deletedAtFor(uid) ?: return false
+        val lastMsgAt = lastMessageAt ?: return true
+        return lastMsgAt.compareTo(deletedAt) <= 0
+    }
+
+    /**
+     * Filters out messages created at or before [uid]'s personal deletion timestamp while
+     * keeping optimistic/pending messages whose server timestamp has not resolved yet.
+     */
+    fun isMessageVisibleFor(uid: String, messageCreatedAt: Timestamp?): Boolean {
+        val deletedAt = deletedAtFor(uid) ?: return true
+        val created = messageCreatedAt ?: return true
+        return created.compareTo(deletedAt) > 0
+    }
+
     fun lastActivityEpochMs(): Long =
         (lastMessageAt ?: updatedAt ?: createdAt)?.toDate()?.time ?: 0L
 
@@ -127,12 +153,14 @@ data class ChatRoom(
         return last <= cutoffEpochMs
     }
     fun isUnreadFor(uid: String): Boolean =
-        lastMessageSenderId.isNotBlank() &&
+        !isDeletedFor(uid) &&
+            lastMessageSenderId.isNotBlank() &&
             lastMessageSenderId != uid &&
             !readByUids.contains(uid)
 
     fun hasUndeliveredLatestMessageFor(uid: String): Boolean =
-        lastMessageSenderId.isNotBlank() &&
+        !isDeletedFor(uid) &&
+            lastMessageSenderId.isNotBlank() &&
             lastMessageSenderId != uid &&
             !deliveredByUids.contains(uid) &&
             !readByUids.contains(uid)

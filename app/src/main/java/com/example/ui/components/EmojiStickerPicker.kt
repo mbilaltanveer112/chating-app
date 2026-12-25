@@ -36,8 +36,11 @@ import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Schedule
@@ -56,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,8 +92,6 @@ enum class PickerTab {
     STICKERS
 }
 
-private const val STICKER_TAB_RECENT = "__recent__"
-
 /**
  * Modern WhatsApp-style Emoji and Sticker picker rendered directly above the message composer.
  * Supports light and dark themes, responsive grid layouts, emoji search across 10 categories,
@@ -109,9 +111,12 @@ fun EmojiStickerPicker(
     onPickCustomStickerImage: (targetPackId: String?) -> Unit,
     onToggleBuiltInPack: (String) -> Unit,
     onCreateCustomPack: (title: String, iconEmoji: String) -> Unit,
+    onUpdateCustomPack: (packId: String, title: String, iconEmoji: String) -> Unit = { _, _, _ -> },
+    onMoveCustomPack: (packId: String, direction: Int) -> Unit = { _, _ -> },
     onDeleteCustomPack: (String) -> Unit,
     onDeleteCustomSticker: (String) -> Unit,
     onRemoveRecentSticker: (String) -> Unit = {},
+    onToggleFavoriteSticker: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedEmojiCategory by remember { mutableStateOf(EmojiCategory.RECENT) }
@@ -125,12 +130,19 @@ fun EmojiStickerPicker(
     val textMuted = if (isDarkTheme) Color(0xFF8696A0) else Color(0xFF667781)
     val dividerColor = if (isDarkTheme) Color(0xFF2A363D) else Color(0xFFE4E7EA)
     val activePillBg = accentColor.copy(alpha = if (isDarkTheme) 0.24f else 0.16f)
-    val activePillContent = if (isDarkTheme) Color(0xFF6FF0A0) else Color(0xFF006B47)
+    val activePillContent = accentColor
 
     val installedPacks = remember(prefsState) { prefsState.installedPacks() }
-    val resolvedStickerPackId = remember(selectedStickerPackId, installedPacks, prefsState.recentStickerIds) {
+    val resolvedStickerPackId = remember(
+        selectedStickerPackId,
+        installedPacks,
+        prefsState.recentStickerIds,
+        prefsState.favoriteStickerIds
+    ) {
         when {
+            selectedStickerPackId == STICKER_TAB_FAVORITES -> STICKER_TAB_FAVORITES
             selectedStickerPackId == STICKER_TAB_RECENT -> STICKER_TAB_RECENT
+            selectedStickerPackId == STICKER_TAB_ALL -> STICKER_TAB_ALL
             installedPacks.any { it.id == selectedStickerPackId } -> selectedStickerPackId
             installedPacks.isNotEmpty() -> installedPacks.first().id
             else -> STICKER_TAB_RECENT
@@ -266,6 +278,7 @@ fun EmojiStickerPicker(
                                 recentEmojis = prefsState.recentEmojis,
                                 surfaceElevated = surfaceElevated,
                                 activePillBg = activePillBg,
+                                accentColor = accentColor,
                                 textPrimary = textPrimary,
                                 textMuted = textMuted,
                                 onEmojiSelected = onEmojiSelected
@@ -273,17 +286,21 @@ fun EmojiStickerPicker(
                         }
 
                         PickerTab.STICKERS -> {
-                            StickersPanelContent(
+                            PremiumStickersPanelContent(
                                 installedPacks = installedPacks,
                                 recentStickers = prefsState.recentStickers(),
+                                favoriteStickers = prefsState.favoriteStickers(),
+                                favoriteStickerIds = prefsState.favoriteStickerIds.toSet(),
                                 selectedPackId = resolvedStickerPackId,
                                 onSelectPack = { selectedStickerPackId = it },
+                                accentColor = accentColor,
                                 activePillBg = activePillBg,
                                 activePillContent = activePillContent,
                                 surfaceElevated = surfaceElevated,
                                 textPrimary = textPrimary,
                                 textMuted = textMuted,
                                 onStickerSelected = onStickerSelected,
+                                onToggleFavoriteSticker = onToggleFavoriteSticker,
                                 onAddCustomImage = {
                                     val target = resolvedStickerPackId.takeIf { id ->
                                         installedPacks.any { it.id == id && !it.isBuiltIn }
@@ -304,9 +321,12 @@ fun EmojiStickerPicker(
     if (showPackManager) {
         StickerPackManagerDialog(
             prefsState = prefsState,
+            accentColor = accentColor,
             onDismiss = { showPackManager = false },
             onToggleBuiltInPack = onToggleBuiltInPack,
             onCreateCustomPack = onCreateCustomPack,
+            onUpdateCustomPack = onUpdateCustomPack,
+            onMoveCustomPack = onMoveCustomPack,
             onDeleteCustomPack = onDeleteCustomPack,
             onImportStickerIntoPack = { packId ->
                 showPackManager = false
@@ -365,6 +385,7 @@ private fun EmojiPanelContent(
     recentEmojis: List<String>,
     surfaceElevated: Color,
     activePillBg: Color,
+    accentColor: Color,
     textPrimary: Color,
     textMuted: Color,
     onEmojiSelected: (String) -> Unit
@@ -414,7 +435,7 @@ private fun EmojiPanelContent(
                         onValueChange = onSearchQueryChanged,
                         singleLine = true,
                         textStyle = TextStyle(fontSize = 14.sp, color = textPrimary),
-                        cursorBrush = SolidColor(ChatAccentGreen),
+                        cursorBrush = SolidColor(accentColor),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("emoji_search_input")
@@ -457,7 +478,7 @@ private fun EmojiPanelContent(
                             Icon(
                                 imageVector = Icons.Rounded.Schedule,
                                 contentDescription = category.label,
-                                tint = if (isSelected) ChatAccentGreen else textMuted,
+                                tint = if (isSelected) accentColor else textMuted,
                                 modifier = Modifier.size(19.dp)
                             )
                         } else {
@@ -524,317 +545,24 @@ private fun EmojiPanelContent(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun StickersPanelContent(
-    installedPacks: List<StickerPack>,
-    recentStickers: List<StickerItem>,
-    selectedPackId: String,
-    onSelectPack: (String) -> Unit,
-    activePillBg: Color,
-    activePillContent: Color,
-    surfaceElevated: Color,
-    textPrimary: Color,
-    textMuted: Color,
-    onStickerSelected: (StickerItem) -> Unit,
-    onAddCustomImage: () -> Unit,
-    onOpenPackManager: () -> Unit,
-    onDeleteCustomSticker: (String) -> Unit,
-    onRemoveRecentSticker: (String) -> Unit
-) {
-    val activePack = installedPacks.firstOrNull { it.id == selectedPackId }
-    val isRecentTab = selectedPackId == STICKER_TAB_RECENT
-    val stickers = if (isRecentTab) {
-        recentStickers
-    } else {
-        activePack?.stickers.orEmpty()
-    }
-    var pendingDeleteSticker by remember { mutableStateOf<StickerItem?>(null) }
-    var recentContextMenuStickerId by remember { mutableStateOf<String?>(null) }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Pack selector strip (Recent + installed packs + quick Manage icon)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = if (selectedPackId == STICKER_TAB_RECENT) activePillBg else surfaceElevated,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .clickable { onSelectPack(STICKER_TAB_RECENT) }
-                    .testTag("sticker_pack_recent")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Schedule,
-                        contentDescription = "Recent stickers",
-                        tint = if (selectedPackId == STICKER_TAB_RECENT) activePillContent else textMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            installedPacks.forEach { pack ->
-                val isSelected = selectedPackId == pack.id
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (isSelected) activePillBg else surfaceElevated,
-                    modifier = Modifier
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { onSelectPack(pack.id) }
-                        .testTag("sticker_pack_${pack.id}")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(text = pack.iconEmoji, fontSize = 18.sp)
-                        if (isSelected) {
-                            Text(
-                                text = pack.title,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = activePillContent,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pack header + Add Own Image as Sticker + Manage Packs
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = if (selectedPackId == STICKER_TAB_RECENT) "Recently Used" else activePack?.title.orEmpty(),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = activePillBg,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onAddCustomImage)
-                        .testTag("add_custom_sticker_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AddPhotoAlternate,
-                            contentDescription = "Add image as sticker",
-                            tint = activePillContent,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = "Create",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = activePillContent
-                        )
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = surfaceElevated,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onOpenPackManager)
-                ) {
-                    Text(
-                        text = "Packs",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = textMuted,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                    )
-                }
-            }
-        }
-
-        if (stickers.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (selectedPackId == STICKER_TAB_RECENT) {
-                        "Tap any sticker to send it and it will appear here."
-                    } else {
-                        "No stickers in this pack yet. Tap Create to add your own PNG or WebP image."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = textMuted,
-                    textAlign = TextAlign.Center
-                )
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 84.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("sticker_grid")
-            ) {
-                items(items = stickers, key = { it.id }) { sticker ->
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .height(86.dp)
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(surfaceElevated.copy(alpha = 0.65f))
-                                .combinedClickable(
-                                    onClick = { onStickerSelected(sticker) },
-                                    onLongClick = {
-                                        if (isRecentTab) {
-                                            recentContextMenuStickerId = sticker.id
-                                        } else if (sticker.isCustom) {
-                                            pendingDeleteSticker = sticker
-                                        }
-                                    }
-                                )
-                                .padding(6.dp)
-                                .testTag("sticker_item_${sticker.id}"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            StickerArtwork(
-                                sticker = sticker,
-                                contentDescription = sticker.label,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            if (sticker.isAnimated) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = Color.Black.copy(alpha = 0.65f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(2.dp)
-                                ) {
-                                    Text(
-                                        text = "WEBP",
-                                        fontSize = 8.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isRecentTab) {
-                            DropdownMenu(
-                                expanded = recentContextMenuStickerId == sticker.id,
-                                onDismissRequest = { recentContextMenuStickerId = null },
-                                modifier = Modifier.testTag("recent_sticker_menu_${sticker.id}")
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Remove from Recent") },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.RemoveCircleOutline,
-                                            contentDescription = null
-                                        )
-                                    },
-                                    onClick = {
-                                        recentContextMenuStickerId = null
-                                        onRemoveRecentSticker(sticker.id)
-                                    },
-                                    modifier = Modifier.testTag("remove_recent_sticker_${sticker.id}")
-                                )
-                                if (sticker.isCustom) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "Delete custom sticker",
-                                                color = MaterialTheme.colorScheme.error
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Delete,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
-                                        },
-                                        onClick = {
-                                            recentContextMenuStickerId = null
-                                            pendingDeleteSticker = sticker
-                                        },
-                                        modifier = Modifier.testTag("delete_custom_from_recent_${sticker.id}")
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pendingDeleteSticker?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteSticker = null },
-            title = { Text("Delete custom sticker?") },
-            text = { Text("Remove \"${target.label}\" from your sticker pack?") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteCustomSticker(target.id)
-                        pendingDeleteSticker = null
-                    }
-                ) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteSticker = null }) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
-}
-
 @Composable
 private fun StickerPackManagerDialog(
     prefsState: EmojiStickerPrefsState,
+    accentColor: Color,
     onDismiss: () -> Unit,
     onToggleBuiltInPack: (String) -> Unit,
     onCreateCustomPack: (title: String, iconEmoji: String) -> Unit,
+    onUpdateCustomPack: (packId: String, title: String, iconEmoji: String) -> Unit,
+    onMoveCustomPack: (packId: String, direction: Int) -> Unit,
     onDeleteCustomPack: (String) -> Unit,
     onImportStickerIntoPack: (String) -> Unit
 ) {
     var newPackName by remember { mutableStateOf("") }
     var newPackIcon by remember { mutableStateOf("💖") }
-    val iconChoices = listOf("💖", "⭐", "🎁", "😘", "😂", "🔥")
+    var editingPackId by remember { mutableStateOf<String?>(null) }
+    var editPackName by remember { mutableStateOf("") }
+    var editPackIcon by remember { mutableStateOf("⭐") }
+    val iconChoices = listOf("💖", "⭐", "🎁", "😘", "😂", "🔥", "🎉", "💬")
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -842,7 +570,7 @@ private fun StickerPackManagerDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Add or remove sticker packs, or create your own pack with PNG/WebP images.",
+                    text = "Add, edit, reorder, or remove sticker packs with PNG/WebP images.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -873,13 +601,17 @@ private fun StickerPackManagerDialog(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     iconChoices.forEach { icon ->
                         val selected = icon == newPackIcon
                         Surface(
                             shape = CircleShape,
-                            color = if (selected) ChatAccentGreen.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant,
+                            color = if (selected) accentColor.copy(alpha = 0.24f) else MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(34.dp)
                                 .clip(CircleShape)
                                 .clickable { newPackIcon = icon }
@@ -896,7 +628,7 @@ private fun StickerPackManagerDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp),
+                        .height(240.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(EmojiStickerCatalog.builtInStickerPacks, key = { it.id }) { pack ->
@@ -944,39 +676,87 @@ private fun StickerPackManagerDialog(
                             )
                         }
                         items(prefsState.customPacks, key = { it.id }) { meta ->
+                            val index = prefsState.customPacks.indexOfFirst { it.id == meta.id }
+                            val canMoveUp = index > 0
+                            val canMoveDown = index in 0 until prefsState.customPacks.lastIndex
                             val count = prefsState.customStickers.count { it.packId == meta.id }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.weight(1f)
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(text = meta.iconEmoji, fontSize = 22.sp)
-                                    Column {
-                                        Text(
-                                            text = meta.title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            text = "$count custom stickers",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(text = meta.iconEmoji, fontSize = 22.sp)
+                                        Column {
+                                            Text(
+                                                text = meta.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "$count custom stickers",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
-                                }
-                                Row {
-                                    IconButton(onClick = { onImportStickerIntoPack(meta.id) }) {
+                                    IconButton(
+                                        onClick = { onImportStickerIntoPack(meta.id) },
+                                        modifier = Modifier.testTag("add_to_pack_${meta.id}")
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Rounded.AddPhotoAlternate,
                                             contentDescription = "Add image to ${meta.title}"
                                         )
                                     }
-                                    IconButton(onClick = { onDeleteCustomPack(meta.id) }) {
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(
+                                        enabled = canMoveUp,
+                                        onClick = { onMoveCustomPack(meta.id, -1) },
+                                        modifier = Modifier.testTag("move_pack_up_${meta.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowUpward,
+                                            contentDescription = "Move ${meta.title} up"
+                                        )
+                                    }
+                                    IconButton(
+                                        enabled = canMoveDown,
+                                        onClick = { onMoveCustomPack(meta.id, 1) },
+                                        modifier = Modifier.testTag("move_pack_down_${meta.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowDownward,
+                                            contentDescription = "Move ${meta.title} down"
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            editingPackId = meta.id
+                                            editPackName = meta.title
+                                            editPackIcon = meta.iconEmoji
+                                        },
+                                        modifier = Modifier.testTag("edit_pack_${meta.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Edit ${meta.title}"
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteCustomPack(meta.id) },
+                                        modifier = Modifier.testTag("delete_pack_${meta.id}")
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Delete,
                                             contentDescription = "Delete ${meta.title}",
@@ -996,4 +776,63 @@ private fun StickerPackManagerDialog(
             }
         }
     )
+
+    val activeEditId = editingPackId
+    if (activeEditId != null) {
+        AlertDialog(
+            onDismissRequest = { editingPackId = null },
+            title = { Text("Edit Sticker Pack") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editPackName,
+                        onValueChange = { editPackName = it.take(28) },
+                        label = { Text("Pack name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_pack_name_input")
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        iconChoices.forEach { icon ->
+                            val selected = icon == editPackIcon
+                            Surface(
+                                shape = CircleShape,
+                                color = if (selected) accentColor.copy(alpha = 0.24f) else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .clickable { editPackIcon = icon }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(text = icon, fontSize = 16.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = editPackName.isNotBlank(),
+                    onClick = {
+                        onUpdateCustomPack(activeEditId, editPackName, editPackIcon)
+                        editingPackId = null
+                    },
+                    modifier = Modifier.testTag("save_edit_pack_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingPackId = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }

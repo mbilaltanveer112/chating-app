@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
@@ -42,7 +43,6 @@ import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -945,7 +945,7 @@ fun ChatInfoScreen(
                         }
                         if (chat.isGroup) {
                             InfoActionRow(
-                                icon = Icons.Rounded.Logout,
+                                icon = Icons.AutoMirrored.Rounded.Logout,
                                 title = "Leave group",
                                 subtitle = if (isGroupOwner) "Transfer ownership first to leave" else "Exit this group conversation",
                                 tint = MaterialTheme.colorScheme.error,
@@ -1077,7 +1077,7 @@ fun ChatInfoScreen(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Delete chat?") },
-            text = { Text("This will remove \"$roomTitle\" from your chats.") },
+            text = { Text("This will remove \"$roomTitle\" from your chat list. Other participants keep the chat and messages.") },
             confirmButton = {
                 Button(
                     onClick = {

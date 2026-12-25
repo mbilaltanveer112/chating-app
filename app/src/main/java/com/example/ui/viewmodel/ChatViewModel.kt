@@ -252,19 +252,42 @@ class ChatViewModel(
                 ) { local, byFp, bundles -> Triple(local, byFp, bundles) }
                     .distinctUntilChanged()
 
+                val deletedAtFlow = activeChat
+                    .map { it?.deletedAtFor(currentUserId) }
+                    .distinctUntilChanged()
+                val keysAndRevFlow = combine(
+                    keysFlow,
+                    _serverDecryptRevision,
+                    deletedAtFlow
+                ) { keys, rev, deletedAt -> Triple(keys, rev, deletedAt) }
+
                 combine(
                     recentFlow,
                     olderFlow,
                     pendingFlow,
-                    keysFlow,
-                    _serverDecryptRevision
-                ) { recentMessages, olderMessages, pendingForChat, (localMaterial, materialsByFp, bundles), _ ->
-                    val mergedRaw = if (olderMessages.isEmpty()) {
+                    keysAndRevFlow
+                ) { recentMessages, olderMessages, pendingForChat, (keysTriple, _, deletedAt) ->
+                    val (localMaterial, materialsByFp, bundles) = keysTriple
+                    if (deletedAt != null && recentMessages.any { it.createdAt != null && it.createdAt.compareTo(deletedAt) <= 0 }) {
+                        exhaustedChats.add(id)
+                        _hasMoreMessages.value = false
+                    }
+                    val visibleRecent = if (deletedAt == null) {
                         recentMessages
                     } else {
-                        val byId = LinkedHashMap<String, ChatMessage>(olderMessages.size + recentMessages.size)
-                        olderMessages.forEach { byId[it.id] = it }
-                        recentMessages.forEach { byId[it.id] = it }
+                        recentMessages.filter { it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0 }
+                    }
+                    val visibleOlder = if (deletedAt == null) {
+                        olderMessages
+                    } else {
+                        olderMessages.filter { it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0 }
+                    }
+                    val mergedRaw = if (visibleOlder.isEmpty()) {
+                        visibleRecent
+                    } else {
+                        val byId = LinkedHashMap<String, ChatMessage>(visibleOlder.size + visibleRecent.size)
+                        visibleOlder.forEach { byId[it.id] = it }
+                        visibleRecent.forEach { byId[it.id] = it }
                         byId.values.sortedBy { it.createdAt?.toDate()?.time ?: 0L }
                     }
 
@@ -350,8 +373,12 @@ class ChatViewModel(
                     .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
                     .onStart {
                         _isSyncing.value = true
-                        if (!cachedForChat.isNullOrEmpty()) {
-                            emit(UiState.Success(cachedForChat))
+                        val currentDeletedAt = activeChat.value?.deletedAtFor(currentUserId)
+                        val visibleCached = cachedForChat?.filter {
+                            currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0
+                        }
+                        if (!visibleCached.isNullOrEmpty()) {
+                            emit(UiState.Success(visibleCached))
                         }
                     }
                     .catch { error ->
@@ -538,15 +565,23 @@ class ChatViewModel(
             result.onSuccess { olderBatch ->
                 lastOlderLoadFailureMs.remove(id)
                 olderLoadBackoffMs.remove(id)
-                if (olderBatch.size < ChatMessageDataSource.DEFAULT_PAGE_SIZE) {
+                val deletedAt = activeChat.value?.deletedAtFor(currentUserId)
+                val hitDeletedBoundary = deletedAt != null &&
+                    olderBatch.any { it.createdAt != null && it.createdAt.compareTo(deletedAt) <= 0 }
+                if (olderBatch.size < ChatMessageDataSource.DEFAULT_PAGE_SIZE || hitDeletedBoundary) {
                     exhaustedChats.add(id)
                     _hasMoreMessages.value = false
                 }
-                if (olderBatch.isNotEmpty()) {
+                val visibleOlder = if (deletedAt == null) {
+                    olderBatch
+                } else {
+                    olderBatch.filter { it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0 }
+                }
+                if (visibleOlder.isNotEmpty()) {
                     _olderMessages.update { map ->
                         val existing = map[id].orEmpty()
-                        val merged = LinkedHashMap<String, ChatMessage>(olderBatch.size + existing.size)
-                        olderBatch.forEach { merged[it.id] = it }
+                        val merged = LinkedHashMap<String, ChatMessage>(visibleOlder.size + existing.size)
+                        visibleOlder.forEach { merged[it.id] = it }
                         existing.forEach { merged[it.id] = it }
                         map + (id to merged.values.sortedBy { it.createdAt?.toDate()?.time ?: 0L })
                     }
@@ -572,6 +607,21 @@ class ChatViewModel(
         if (!current.isNullOrBlank()) {
             stopTyping(current)
         }
+    }
+
+    /**
+     * Evicts locally cached messages and pagination state for [chatId] after the user deletes
+     * the chat from their list, preventing stale pre-deletion messages from flashing on reopen.
+     */
+    fun evictChatCache(chatId: String) {
+        if (chatId.isBlank()) return
+        latestCachedByChat.remove(chatId)
+        exhaustedChats.remove(chatId)
+        lastOlderLoadFailureMs.remove(chatId)
+        olderLoadBackoffMs.remove(chatId)
+        _olderMessages.update { it - chatId }
+        _pendingMessages.update { it - chatId }
+        evictSharedChatCache(currentUserId, chatId)
     }
 
     /**
@@ -1311,7 +1361,8 @@ class ChatViewModel(
     fun markVisibleMessagesRead(
         chatId: String,
         messages: List<ChatMessage>,
-        activeChatRoom: ChatRoom? = null
+        activeChatRoom: ChatRoom? = null,
+        sendReadReceipts: Boolean = true
     ) {
         if (inFlightReceiptChatId != chatId) {
             inFlightReadMessageIds.clear()
@@ -1330,6 +1381,15 @@ class ChatViewModel(
             .map { it.id }
             .toSet()
         val roomNeedsRead = activeChatRoom?.id == chatId && activeChatRoom.isUnreadFor(currentUserId)
+
+        if (!sendReadReceipts) {
+            if (roomNeedsRead) {
+                viewModelScope.launch {
+                    dataSource.markChatAsRead(chatId)
+                }
+            }
+            return
+        }
 
         if (unreadIds.isEmpty() && !roomNeedsRead) return
 
@@ -1939,6 +1999,13 @@ class ChatViewModel(
         private fun putSharedCachedMessages(key: String, messages: List<ChatMessage>) {
             synchronized(sharedMessageCache) {
                 sharedMessageCache[key] = messages
+            }
+        }
+
+        fun evictSharedChatCache(userId: String, chatId: String) {
+            if (userId.isBlank() || chatId.isBlank()) return
+            synchronized(sharedMessageCache) {
+                sharedMessageCache.remove("$userId|$chatId")
             }
         }
 

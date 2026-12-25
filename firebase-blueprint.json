@@ -445,6 +445,10 @@
           "type": "array",
           "description": "UIDs that archived this chat."
         },
+        "deletedAtBy": {
+          "type": "object",
+          "description": "Map of participant UID to server timestamp when they deleted this chat from their list."
+        },
         "typingUids": {
           "type": "array",
           "description": "UIDs currently typing in this chat."

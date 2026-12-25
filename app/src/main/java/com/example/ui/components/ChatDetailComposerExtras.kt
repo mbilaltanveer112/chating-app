@@ -281,10 +281,25 @@ fun LocationPinDialog(
     var placeQuery by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
     val cleanQuery = placeQuery.trim()
-    val mapsUrl = remember(cleanQuery) {
-        if (cleanQuery.isEmpty()) ""
-        else "https://maps.google.com/?q=${Uri.encode(cleanQuery)}"
+    val looksLikeUrl = cleanQuery.startsWith("http://", ignoreCase = true) ||
+        cleanQuery.startsWith("https://", ignoreCase = true)
+    val mapsUrl = remember(cleanQuery, looksLikeUrl) {
+        when {
+            cleanQuery.isEmpty() -> ""
+            looksLikeUrl -> {
+                val safe = LinkExtractor.isSafeWebUrl(cleanQuery)
+                val lower = cleanQuery.lowercase()
+                val isMapHost = lower.contains("maps.google.") ||
+                    lower.contains("google.com/maps") ||
+                    lower.contains("maps.app.goo.gl") ||
+                    lower.contains("openstreetmap.org") ||
+                    lower.contains("maps.apple.com")
+                if (safe && isMapHost) cleanQuery else ""
+            }
+            else -> "https://maps.google.com/?q=${Uri.encode(cleanQuery)}"
+        }
     }
+    val hasInvalidLink = looksLikeUrl && mapsUrl.isEmpty()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -299,14 +314,18 @@ fun LocationPinDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Enter a place name, street address, or coordinates (no GPS permission required).",
+                    text = "Enter a place name, address, coordinates, or paste a map link (no GPS permission required).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = placeQuery,
-                    onValueChange = { if (it.length <= 160) placeQuery = it },
-                    label = { Text("Place, address, or lat, lng") },
+                    onValueChange = { if (it.length <= 260) placeQuery = it },
+                    label = { Text("Place, address, coords, or map URL") },
+                    isError = hasInvalidLink,
+                    supportingText = if (hasInvalidLink) {
+                        { Text("Paste a valid HTTPS Google Maps or OpenStreetMap link.") }
+                    } else null,
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -344,11 +363,13 @@ fun LocationPinDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val label = noteText.trim().ifBlank { cleanQuery }
+                    val label = noteText.trim().ifBlank {
+                        if (looksLikeUrl) "Shared Location" else cleanQuery
+                    }
                     onSendLocationMessage("Location: $label\n$mapsUrl")
                     onDismiss()
                 },
-                enabled = cleanQuery.isNotEmpty(),
+                enabled = mapsUrl.isNotBlank(),
                 modifier = Modifier.testTag("send_location_pin_button")
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))

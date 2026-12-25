@@ -11,6 +11,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -39,6 +41,8 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,6 +91,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.data.local.STATUS_AUDIENCE_EVERYONE
+import com.example.data.model.PublicProfile
 import com.example.data.model.StatusType
 import com.example.data.model.StatusUpdate
 import com.example.data.model.formatStatusTimestamp
@@ -171,7 +177,9 @@ fun AddStatusBottomSheet(
     onClearPhoto: () -> Unit,
     onPostText: (text: String, bgHex: String) -> Unit,
     onPostPhoto: (bitmap: Bitmap, caption: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    audienceLabel: String? = null,
+    onOpenPrivacy: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var statusText by remember { mutableStateOf("") }
@@ -212,6 +220,36 @@ fun AddStatusBottomSheet(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(if (pendingPhotoBitmap != null) "Change" else "Photo")
+                }
+            }
+
+            if (!audienceLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    onClick = { onOpenPrivacy?.invoke() },
+                    enabled = !isPosting && onOpenPrivacy != null,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("add_status_audience_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Visible to: $audienceLabel",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
 
@@ -404,6 +442,11 @@ fun StatusStoryViewerDialog(
     onDeleteStatus: (StatusUpdate) -> Unit,
     onReplyToStatus: ((StatusUpdate, String) -> Unit)? = null,
     onReactToStatus: ((StatusUpdate, String) -> Unit)? = null,
+    currentUserId: String = "",
+    usersMap: Map<String, PublicProfile> = emptyMap(),
+    statusAudienceMode: String = STATUS_AUDIENCE_EVERYONE,
+    statusHiddenUserIds: Set<String> = emptySet(),
+    onSaveStatusPrivacy: ((String, Set<String>) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     if (statuses.isEmpty()) {
@@ -421,7 +464,22 @@ fun StatusStoryViewerDialog(
     var progressFraction by remember(currentStatus.id) { mutableFloatStateOf(0f) }
     var isHoldingToPause by remember { mutableStateOf(false) }
     var replyText by remember(currentStatus.id) { mutableStateOf("") }
-    val isPaused = isHoldingToPause || replyText.isNotEmpty()
+    var showViewersSheet by remember { mutableStateOf(false) }
+    var showPrivacySheet by remember { mutableStateOf(false) }
+    val audienceMode = remember(statusAudienceMode) {
+        StatusAudienceMode.fromKey(statusAudienceMode)
+    }
+    val audienceSubtitle = remember(audienceMode, statusHiddenUserIds) {
+        if (audienceMode == StatusAudienceMode.EXCEPT_SELECTED && statusHiddenUserIds.isNotEmpty()) {
+            "${statusHiddenUserIds.size} excluded"
+        } else {
+            audienceMode.label
+        }
+    }
+    val viewerCount = remember(currentStatus, currentUserId) {
+        computeUniqueStatusViewerUids(listOf(currentStatus), currentUserId).size
+    }
+    val isPaused = isHoldingToPause || replyText.isNotEmpty() || showViewersSheet || showPrivacySheet
     val storyDurationMs = 5500f
 
     LaunchedEffect(currentStatus.id) {
@@ -610,13 +668,33 @@ fun StatusStoryViewerDialog(
                             }
                         }
                         Text(
-                            text = if (isHoldingToPause) "Paused" else formatStatusTimestamp(currentStatus.createdEpochMs),
+                            text = when {
+                                isHoldingToPause -> "Paused"
+                                isOwnStatus -> "${formatStatusTimestamp(currentStatus.createdEpochMs)} • $audienceSubtitle"
+                                else -> formatStatusTimestamp(currentStatus.createdEpochMs)
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.8f)
+                            color = Color.White.copy(alpha = 0.8f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
                     if (isOwnStatus) {
+                        if (onSaveStatusPrivacy != null) {
+                            IconButton(
+                                onClick = { showPrivacySheet = true },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("status_viewer_privacy_button")
+                            ) {
+                                Icon(
+                                    imageVector = audienceMode.icon,
+                                    contentDescription = "Status privacy settings",
+                                    tint = Color.White
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { onDeleteStatus(currentStatus) },
                             modifier = Modifier
@@ -652,6 +730,19 @@ fun StatusStoryViewerDialog(
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.52f))
+                    .then(
+                        if (isOwnStatus) {
+                            Modifier.pointerInput(currentStatus.id) {
+                                detectVerticalDragGestures { _, dragAmount ->
+                                    if (dragAmount < -18f) {
+                                        showViewersSheet = true
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -666,22 +757,38 @@ fun StatusStoryViewerDialog(
                 }
 
                 if (isOwnStatus) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        onClick = { showViewersSheet = true },
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("status_viewer_views_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Visibility,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                        val count = currentStatus.viewedByUids.size
-                        Text(
-                            text = if (count == 1) "1 view" else "$count views",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.9f)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = "Open status viewers",
+                                tint = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.Visibility,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (viewerCount == 1) "1 view" else "$viewerCount views",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 } else {
                     if (onReactToStatus != null) {
@@ -770,6 +877,42 @@ fun StatusStoryViewerDialog(
                     }
                 }
             }
+        }
+
+        if (isOwnStatus && showViewersSheet) {
+            StatusViewersSheet(
+                myStatuses = listOf(currentStatus),
+                currentUserId = currentUserId,
+                usersMap = usersMap,
+                audienceModeKey = statusAudienceMode,
+                excludedCount = statusHiddenUserIds.size,
+                isSingleStatus = true,
+                onOpenPrivacy = onSaveStatusPrivacy?.let {
+                    {
+                        showViewersSheet = false
+                        showPrivacySheet = true
+                    }
+                },
+                onDismiss = { showViewersSheet = false }
+            )
+        }
+
+        if (isOwnStatus && showPrivacySheet && onSaveStatusPrivacy != null) {
+            val availableContacts = remember(usersMap, currentUserId) {
+                usersMap.values
+                    .filter { it.userId.ifBlank { it.id } != currentUserId }
+                    .sortedBy { it.displayName.lowercase() }
+            }
+            StatusPrivacySheet(
+                currentModeKey = statusAudienceMode,
+                currentHiddenUserIds = statusHiddenUserIds,
+                availableContacts = availableContacts,
+                onDismiss = { showPrivacySheet = false },
+                onSave = { modeKey, hiddenIds ->
+                    onSaveStatusPrivacy(modeKey, hiddenIds)
+                    showPrivacySheet = false
+                }
+            )
         }
     }
 }

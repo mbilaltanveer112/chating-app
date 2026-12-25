@@ -75,11 +75,44 @@ import androidx.compose.runtime.mutableLongStateOf
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-private enum class CallHistoryFilter(val label: String) {
+enum class CallHistoryFilter(val label: String) {
     ALL("All"),
     MISSED("Missed"),
+    VOICE("Voice"),
+    VIDEO("Video"),
     INCOMING("Incoming"),
     OUTGOING("Outgoing")
+}
+
+/**
+ * Pure filter helper for call history entries matching direction/type chips and search text.
+ */
+fun filterCallHistory(
+    sessions: List<CallSession>,
+    filter: CallHistoryFilter,
+    searchQuery: String,
+    currentUserId: String,
+    usersMap: Map<String, PublicProfile>
+): List<CallSession> {
+    val q = searchQuery.trim().lowercase()
+    return sessions.filter { session ->
+        val dir = session.directionFor(currentUserId)
+        val matchesFilter = when (filter) {
+            CallHistoryFilter.ALL -> true
+            CallHistoryFilter.MISSED -> dir == CallDirection.MISSED || dir == CallDirection.REJECTED
+            CallHistoryFilter.VOICE -> !session.isVideo
+            CallHistoryFilter.VIDEO -> session.isVideo
+            CallHistoryFilter.INCOMING -> dir == CallDirection.INCOMING
+            CallHistoryFilter.OUTGOING -> dir == CallDirection.OUTGOING
+        }
+        if (!matchesFilter) return@filter false
+        if (q.isEmpty()) return@filter true
+        val peerUid = session.peerUidFor(currentUserId)
+        val profile = usersMap[peerUid]
+        val name = profile?.displayName ?: session.peerNameFor(currentUserId)
+        val handle = profile?.handle.orEmpty()
+        name.lowercase().contains(q) || handle.lowercase().contains(q)
+    }
 }
 
 private data class GroupedCallEntry(
@@ -209,15 +242,27 @@ fun CallsHistoryScreen(
                     .testTag("calls_search_input")
             )
 
+            val missedCount = remember(callHistoryState, currentUserId) {
+                val list = (callHistoryState as? UiState.Success)?.data.orEmpty()
+                list.count {
+                    val dir = it.directionFor(currentUserId)
+                    dir == CallDirection.MISSED || dir == CallDirection.REJECTED
+                }
+            }
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(CallHistoryFilter.entries) { filter ->
+                    val chipLabel = if (filter == CallHistoryFilter.MISSED && missedCount > 0) {
+                        "${filter.label} ($missedCount)"
+                    } else {
+                        filter.label
+                    }
                     FilterChip(
                         selected = selectedFilter == filter,
                         onClick = { selectedFilter = filter },
-                        label = { Text(filter.label) },
+                        label = { Text(chipLabel) },
                         modifier = Modifier.testTag("call_filter_${filter.name.lowercase()}")
                     )
                 }
@@ -244,23 +289,13 @@ fun CallsHistoryScreen(
                 }
                 is UiState.Success -> {
                     val grouped = remember(callHistoryState.data, selectedFilter, searchQuery, currentUserId, usersMap) {
-                        val q = searchQuery.trim().lowercase()
-                        val filtered = callHistoryState.data.filter { session ->
-                            val dir = session.directionFor(currentUserId)
-                            val matchesFilter = when (selectedFilter) {
-                                CallHistoryFilter.ALL -> true
-                                CallHistoryFilter.MISSED -> dir == CallDirection.MISSED || dir == CallDirection.REJECTED
-                                CallHistoryFilter.INCOMING -> dir == CallDirection.INCOMING
-                                CallHistoryFilter.OUTGOING -> dir == CallDirection.OUTGOING
-                            }
-                            if (!matchesFilter) return@filter false
-                            if (q.isEmpty()) return@filter true
-                            val peerUid = session.peerUidFor(currentUserId)
-                            val profile = usersMap[peerUid]
-                            val name = profile?.displayName ?: session.peerNameFor(currentUserId)
-                            val handle = profile?.handle.orEmpty()
-                            name.lowercase().contains(q) || handle.lowercase().contains(q)
-                        }
+                        val filtered = filterCallHistory(
+                            sessions = callHistoryState.data,
+                            filter = selectedFilter,
+                            searchQuery = searchQuery,
+                            currentUserId = currentUserId,
+                            usersMap = usersMap
+                        )
                         // Group consecutive repeated calls with same peer & direction bucket (e.g. "Bilal (3)")
                         val result = ArrayList<GroupedCallEntry>()
                         for (session in filtered) {

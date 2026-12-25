@@ -28,8 +28,10 @@ import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,9 +61,13 @@ import com.example.data.model.UserPrivate
 import com.example.data.model.UserStatusGroup
 import com.example.data.model.formatStatusTimestamp
 import com.example.data.model.groupStatusesForFeed
+import com.example.data.local.STATUS_AUDIENCE_EVERYONE
 import com.example.ui.components.AddStatusBottomSheet
 import com.example.ui.components.SegmentedStatusRingAvatar
+import com.example.ui.components.StatusAudienceMode
+import com.example.ui.components.StatusPrivacySheet
 import com.example.ui.components.StatusStoryViewerDialog
+import com.example.ui.components.StatusViewersSheet
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.StatusAddCircleBgDark
 import com.example.ui.theme.StatusAddCircleBgLight
@@ -101,6 +107,9 @@ fun UpdatesScreen(
     onReactToStatus: (ownerUid: String, ownerName: String, statusPreview: String, emoji: String) -> Unit = { _, _, _, _ -> },
     mutedStatusUserIds: Set<String> = emptySet(),
     onToggleMuteStatusUser: (userId: String, userName: String) -> Unit = { _, _ -> },
+    statusAudienceMode: String = STATUS_AUDIENCE_EVERYONE,
+    statusHiddenUserIds: Set<String> = emptySet(),
+    onSaveStatusPrivacy: (modeKey: String, hiddenUserIds: Set<String>) -> Unit = { _, _ -> },
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -115,6 +124,8 @@ fun UpdatesScreen(
 
     var showAddSheet by remember { mutableStateOf(false) }
     var showMutedSection by remember { mutableStateOf(false) }
+    var showPrivacySheet by remember { mutableStateOf(false) }
+    var showViewersSheet by remember { mutableStateOf(false) }
     var pendingPhotoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeViewer by remember { mutableStateOf<ActiveStatusViewerState?>(null) }
 
@@ -199,22 +210,37 @@ fun UpdatesScreen(
                     color = titleColor
                 )
 
-                IconButton(
-                    onClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { showPrivacySheet = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("status_privacy_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Status privacy settings",
+                            tint = titleColor,
+                            modifier = Modifier.size(22.dp)
                         )
-                    },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("updates_camera_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.PhotoCamera,
-                        contentDescription = "Add photo status",
-                        tint = titleColor,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    }
+                    IconButton(
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("updates_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoCamera,
+                            contentDescription = "Add photo status",
+                            tint = titleColor,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
 
@@ -249,7 +275,10 @@ fun UpdatesScreen(
                         onAddClick = {
                             pendingPhotoBitmap = null
                             showAddSheet = true
-                        }
+                        },
+                        currentUserId = currentUserId,
+                        statusAudienceMode = statusAudienceMode,
+                        onOpenViewers = { showViewersSheet = true }
                     )
                 }
 
@@ -439,9 +468,21 @@ fun UpdatesScreen(
     }
 
     if (showAddSheet) {
+        val addAudienceMode = remember(statusAudienceMode) {
+            StatusAudienceMode.fromKey(statusAudienceMode)
+        }
+        val addAudienceLabel = remember(addAudienceMode, statusHiddenUserIds) {
+            if (addAudienceMode == StatusAudienceMode.EXCEPT_SELECTED && statusHiddenUserIds.isNotEmpty()) {
+                "Except ${statusHiddenUserIds.size}"
+            } else {
+                addAudienceMode.label
+            }
+        }
         AddStatusBottomSheet(
             pendingPhotoBitmap = pendingPhotoBitmap,
             isPosting = isPosting,
+            audienceLabel = addAudienceLabel,
+            onOpenPrivacy = { showPrivacySheet = true },
             onPickPhoto = {
                 photoPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -491,7 +532,49 @@ fun UpdatesScreen(
                 val preview = status.text.ifBlank { "Photo status" }.take(60)
                 onReactToStatus(status.userId, syncedViewer.ownerName, preview, emoji)
             },
+            currentUserId = currentUserId,
+            usersMap = usersMap,
+            statusAudienceMode = statusAudienceMode,
+            statusHiddenUserIds = statusHiddenUserIds,
+            onSaveStatusPrivacy = { modeKey, hiddenIds ->
+                onSaveStatusPrivacy(modeKey, hiddenIds)
+                onNotify("Status privacy updated")
+            },
             onDismiss = { activeViewer = null }
+        )
+    }
+
+    if (showPrivacySheet) {
+        val availableContacts = remember(usersMap, currentUserId) {
+            usersMap.values
+                .filter { it.userId.ifBlank { it.id } != currentUserId }
+                .sortedBy { it.displayName.lowercase() }
+        }
+        StatusPrivacySheet(
+            currentModeKey = statusAudienceMode,
+            currentHiddenUserIds = statusHiddenUserIds,
+            availableContacts = availableContacts,
+            onDismiss = { showPrivacySheet = false },
+            onSave = { modeKey, hiddenIds ->
+                onSaveStatusPrivacy(modeKey, hiddenIds)
+                showPrivacySheet = false
+                onNotify("Status privacy updated")
+            }
+        )
+    }
+
+    if (showViewersSheet) {
+        StatusViewersSheet(
+            myStatuses = partition.myStatuses,
+            currentUserId = currentUserId,
+            usersMap = usersMap,
+            audienceModeKey = statusAudienceMode,
+            excludedCount = statusHiddenUserIds.size,
+            onOpenPrivacy = {
+                showViewersSheet = false
+                showPrivacySheet = true
+            },
+            onDismiss = { showViewersSheet = false }
         )
     }
 }
@@ -505,15 +588,28 @@ private fun MyStatusRow(
     subtitleColor: Color,
     addCircleBg: Color,
     onRowClick: () -> Unit,
-    onAddClick: () -> Unit
+    onAddClick: () -> Unit,
+    currentUserId: String = "",
+    statusAudienceMode: String = STATUS_AUDIENCE_EVERYONE,
+    onOpenViewers: () -> Unit = {}
 ) {
     val hasActive = myStatuses.isNotEmpty()
     val latestMs = myStatuses.lastOrNull()?.createdEpochMs ?: 0L
+    val viewerCount = remember(myStatuses, currentUserId) {
+        myStatuses
+            .flatMap { it.viewedByUids }
+            .filter { it.isNotBlank() && it != currentUserId }
+            .distinct()
+            .size
+    }
+    val audienceLabel = remember(statusAudienceMode) {
+        StatusAudienceMode.fromKey(statusAudienceMode).label
+    }
     val subtitle = if (!hasActive) {
-        "Tap to add status"
+        "Tap to add status • $audienceLabel"
     } else {
         val countLabel = if (myStatuses.size == 1) "1 update" else "${myStatuses.size} updates"
-        "${formatStatusTimestamp(latestMs)} • $countLabel"
+        "${formatStatusTimestamp(latestMs)} • $countLabel • $audienceLabel"
     }
     val hasCustomPhoto = !privateUser?.avatarData.isNullOrBlank() || !privateUser?.photoUrl.isNullOrBlank()
 
@@ -583,6 +679,36 @@ private fun MyStatusRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+
+        if (hasActive) {
+            Surface(
+                onClick = onOpenViewers,
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier
+                    .padding(end = 2.dp)
+                    .testTag("my_status_viewers_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = "Viewers",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "$viewerCount",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
         }
 
         IconButton(

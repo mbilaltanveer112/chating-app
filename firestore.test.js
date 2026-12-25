@@ -1916,6 +1916,166 @@ test("Polls: members create polls and update only their own pollVotes entry", as
   );
 });
 
+// --- Per-User Chat Deletion (WhatsApp-style) ---
+
+test("Per-user chat deletion: Alice deletes direct chat only for herself; Bob and shared doc stay intact", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const chatId = "dm_delete_isolation_1";
+  const msgId = "msg_keep_1";
+  const msgTs = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).set({
+      type: "direct",
+      title: "Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      createdBy: ALICE_UID,
+      lastMessageText: "Secret hello",
+      lastMessageType: "text",
+      lastMessageSenderId: BOB_UID,
+      lastMessageAt: msgTs,
+      pinnedBy: [ALICE_UID, BOB_UID],
+      archivedBy: [ALICE_UID],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID, BOB_UID],
+      readByUids: [BOB_UID],
+      createdAt: msgTs,
+      updatedAt: msgTs,
+    })
+  );
+
+  await assertSucceeds(
+    bobDb.collection("chats").doc(chatId).collection("messages").doc(msgId).set({
+      chatId,
+      senderId: BOB_UID,
+      senderName: "Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      text: "Secret hello",
+      deliveredByUids: [BOB_UID],
+      readByUids: [BOB_UID],
+      deleted: false,
+      createdAt: msgTs,
+      updatedAt: msgTs,
+    })
+  );
+
+  // Regular member cannot hard-delete shared chat document
+  await assertFails(aliceDb.collection("chats").doc(chatId).delete());
+  await assertFails(bobDb.collection("chats").doc(chatId).delete());
+
+  // Non-member Charlie cannot hide/delete the chat
+  await assertFails(
+    charlieDb.collection("chats").doc(chatId).update({
+      [`deletedAtBy.${CHARLIE_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice cannot set Bob's deletedAtBy entry
+  await assertFails(
+    aliceDb.collection("chats").doc(chatId).update({
+      [`deletedAtBy.${BOB_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice cannot unpin Bob while deleting for herself
+  await assertFails(
+    aliceDb.collection("chats").doc(chatId).update({
+      [`deletedAtBy.${ALICE_UID}`]: pastTimestamp(),
+      pinnedBy: [],
+      archivedBy: [],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice deletes the chat only for herself (removes only her own pin/archive)
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).update({
+      [`deletedAtBy.${ALICE_UID}`]: pastTimestamp(),
+      pinnedBy: [BOB_UID],
+      archivedBy: [],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob's chat metadata and existing message remain intact
+  const chatRefForBob = bobDb.collection("chats").doc(chatId);
+  const bobDoc = await assertSucceeds(chatRefForBob.get());
+  const bobData = bobDoc.data();
+  if (!bobData.memberUids.includes(BOB_UID) || !bobData.pinnedBy.includes(BOB_UID)) {
+    throw new Error("Bob's chat state must remain intact after Alice deletes");
+  }
+  const bobMsgDoc = await assertSucceeds(chatRefForBob.collection("messages").doc(msgId).get());
+  if (!bobMsgDoc.exists || bobMsgDoc.data().text !== "Secret hello") {
+    throw new Error("Existing message must remain readable for Bob");
+  }
+});
+
+test("Per-user chat deletion: group member deletion leaves group and other members intact", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const grpId = "grp_delete_isolation_1";
+  const ts = new Date(Date.now() - 4000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(grpId).set({
+      type: "group",
+      title: "Team Chat",
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      adminUids: [ALICE_UID],
+      createdBy: ALICE_UID,
+      lastMessageText: "Group hello",
+      lastMessageType: "text",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageAt: ts,
+      pinnedBy: [],
+      archivedBy: [],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Regular member Bob cannot hard-delete shared group document
+  await assertFails(bobDb.collection("chats").doc(grpId).delete());
+
+  // Bob deletes the group only for himself
+  await assertSucceeds(
+    bobDb.collection("chats").doc(grpId).update({
+      [`deletedAtBy.${BOB_UID}`]: pastTimestamp(),
+      pinnedBy: [],
+      archivedBy: [],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Charlie and Alice still see the group with Bob's membership preserved
+  const charlieDoc = await assertSucceeds(charlieDb.collection("chats").doc(grpId).get());
+  const members = charlieDoc.data().memberUids;
+  if (!members.includes(ALICE_UID) || !members.includes(BOB_UID) || !members.includes(CHARLIE_UID)) {
+    throw new Error("Group membership must remain preserved");
+  }
+
+  // Bob cannot overwrite Alice's deletion timestamp
+  await assertFails(
+    bobDb.collection("chats").doc(grpId).update({
+      [`deletedAtBy.${ALICE_UID}`]: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
 
 
 

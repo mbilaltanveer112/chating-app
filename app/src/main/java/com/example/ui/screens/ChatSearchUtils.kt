@@ -124,4 +124,66 @@ object ChatSearchMatcher {
                 profile.handle.lowercase().contains(normalizedQuery)
         }
     }
+
+    /**
+     * Searches cached/decrypted messages across all unlocked chats.
+     * Excludes deleted messages, View Once messages, and undecryptable entries to preserve privacy.
+     */
+    fun searchMessagesAcrossChats(
+        messagesByChat: Map<String, List<com.example.data.model.ChatMessage>>,
+        chats: List<ChatRoom>,
+        currentUserId: String,
+        query: String,
+        lockedChatIds: Set<String> = emptySet(),
+        maxResults: Int = 40
+    ): List<GlobalMessageMatch> {
+        val q = query.trim().lowercase()
+        if (q.length < 2) return emptyList()
+        val roomsById = chats.associateBy { it.id }
+        val matches = mutableListOf<GlobalMessageMatch>()
+
+        messagesByChat.forEach { (chatId, messages) ->
+            if (lockedChatIds.contains(chatId)) return@forEach
+            val room = roomsById[chatId] ?: return@forEach
+            val chatTitle = room.displayTitleFor(currentUserId)
+            messages.forEach { msg ->
+                if (msg.deleted || msg.viewOnce || msg.decryptionError.isNotBlank()) return@forEach
+                val cleanText = msg.text.replace("\u2063", "").trim()
+                val fileName = msg.mediaFileName.trim()
+                val matchedText = when {
+                    cleanText.lowercase().contains(q) -> cleanText
+                    fileName.isNotEmpty() && fileName.lowercase().contains(q) -> "File: $fileName"
+                    else -> null
+                }
+                if (matchedText != null) {
+                    matches.add(
+                        GlobalMessageMatch(
+                            chatId = chatId,
+                            chatTitle = chatTitle,
+                            isGroup = room.isGroup,
+                            messageId = msg.id,
+                            senderName = if (msg.senderId == currentUserId) "You" else msg.senderName.ifBlank { chatTitle },
+                            snippet = matchedText,
+                            timestampMs = msg.createdAt?.toDate()?.time ?: 0L
+                        )
+                    )
+                }
+            }
+        }
+
+        return matches
+            .sortedByDescending { it.timestampMs }
+            .take(maxResults)
+    }
 }
+
+data class GlobalMessageMatch(
+    val chatId: String,
+    val chatTitle: String,
+    val isGroup: Boolean,
+    val messageId: String,
+    val senderName: String,
+    val snippet: String,
+    val timestampMs: Long
+)
+

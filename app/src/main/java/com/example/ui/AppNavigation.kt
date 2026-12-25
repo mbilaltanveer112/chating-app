@@ -17,12 +17,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +55,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -100,8 +103,10 @@ import com.example.ui.auth.signOutUser
 import com.example.security.AppLockController
 import com.example.data.local.ChatExtrasState
 import com.example.data.local.ChatExtrasStore
+import com.example.ui.components.AdaptiveEmptyChatPane
 import com.example.ui.components.AppLockScreen
 import com.example.ui.components.ChatRecoveryCodeDialog
+import com.example.ui.components.shouldUseSplitChatLayout
 import com.example.ui.components.RecoveryDialogTab
 import com.example.ui.components.TwoStepChallengeOverlay
 import com.example.ui.components.UnlockSecurityDialog
@@ -326,6 +331,8 @@ private fun AuthenticatedPulseChatApp(
     val isAppLocked by viewModel.isAppLocked.collectAsStateWithLifecycle()
     val lockedVaultUnlocked by viewModel.lockedVaultUnlocked.collectAsStateWithLifecycle()
     val unlockedChatIds by viewModel.unlockedChatIds.collectAsStateWithLifecycle()
+    val currentDeviceId by viewModel.deviceId.collectAsStateWithLifecycle()
+    val cachedMessagesByChat by viewModel.cachedMessagesByChat.collectAsStateWithLifecycle()
 
     val scope = rememberCoroutineScope()
     val chatExtrasStore = remember(context) { ChatExtrasStore(context.applicationContext) }
@@ -656,14 +663,20 @@ private fun AuthenticatedPulseChatApp(
                     )
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
                     val openChatId = selectedChatId
-                    if (openChatId != null) {
+                    val hasOverlay = showGlobalStarredScreen || showPrivacySecurityScreen
+                    val useSplitChatLayout = shouldUseSplitChatLayout(
+                        availableWidthDp = maxWidth.value,
+                        isChatsTabSelected = currentTab == TopDestination.CHATS,
+                        hasOverlayOpen = hasOverlay
+                    )
+                    val renderChatDetailPane: @Composable (String, Boolean) -> Unit = { targetChatId, showInnerScaffold ->
                         val chatViewModel: ChatViewModel = viewModel(
-                            key = "${currentUserId}_chat_$openChatId",
+                            key = "${currentUserId}_chat_$targetChatId",
                             factory = ChatViewModel.provideFactory(
                                 currentUserId = currentUserId,
-                                initialChatId = openChatId,
+                                initialChatId = targetChatId,
                                 privacySettingsFlow = viewModel.privacySettings,
                                 spamGuardStateFlow = viewModel.spamGuardState,
                                 blockedUserIdsFlow = viewModel.blockedUserIds,
@@ -687,9 +700,9 @@ private fun AuthenticatedPulseChatApp(
                         val chatForwarding by chatViewModel.forwardingMessage.collectAsStateWithLifecycle()
                         val chatUploadProgress by chatViewModel.uploadProgress.collectAsStateWithLifecycle()
 
-                        LaunchedEffect(chatViewModel, openChatId) {
-                            if (chatViewModel.chatId.value != openChatId) {
-                                chatViewModel.selectChat(openChatId)
+                        LaunchedEffect(chatViewModel, targetChatId) {
+                            if (chatViewModel.chatId.value != targetChatId) {
+                                chatViewModel.selectChat(targetChatId)
                             }
                         }
 
@@ -704,19 +717,17 @@ private fun AuthenticatedPulseChatApp(
                         }
 
                         val resolvedChat = chatRoom ?: activeChat
-                        val activeChatTheme = remember(openChatId, chatThemesMap) {
-                            ChatThemePreference.resolveForChat(chatThemesMap, openChatId)
+                        val activeChatTheme = remember(targetChatId, chatThemesMap) {
+                            ChatThemePreference.resolveForChat(chatThemesMap, targetChatId)
                         }
                         val peerUid = resolvedChat?.otherMemberUid(currentUserId)
                         val peerHasKeyBundle = peerUid != null && keyBundles.containsKey(peerUid)
                         val safetyNumber = remember(peerUid, keyBundles, localE2eeMaterial) {
                             if (peerUid != null) viewModel.computeSafetyNumberForPeer(peerUid) else ""
                         }
-                        Scaffold(
-                            snackbarHost = { SnackbarHost(snackbarHostState) }
-                        ) { _ ->
+                        val chatContent: @Composable () -> Unit = {
                             ChatDetailScreen(
-                                chatId = openChatId,
+                                chatId = targetChatId,
                                 currentUserId = currentUserId,
                                 chat = resolvedChat,
                                 allChats = allChats,
@@ -729,7 +740,7 @@ private fun AuthenticatedPulseChatApp(
                                 chatTheme = activeChatTheme,
                                 blockedUserIds = blockedUserIds,
                                 blockedEitherWayUserIds = blockedEitherWayUserIds,
-                                isChatLocked = lockedChatIdsSet.contains(openChatId),
+                                isChatLocked = lockedChatIdsSet.contains(targetChatId),
                                 e2eeEnabled = privacySettings.e2eeEnabled,
                                 peerHasKeyBundle = peerHasKeyBundle,
                                 safetyNumber = safetyNumber,
@@ -773,7 +784,12 @@ private fun AuthenticatedPulseChatApp(
                                     chatViewModel.markVisibleMessagesDelivered(id, msgs, room)
                                 },
                                 onMarkMessagesRead = { id, msgs, room ->
-                                    chatViewModel.markVisibleMessagesRead(id, msgs, room)
+                                    chatViewModel.markVisibleMessagesRead(
+                                        chatId = id,
+                                        messages = msgs,
+                                        activeChatRoom = room,
+                                        sendReadReceipts = chatExtras.readReceiptsEnabled
+                                    )
                                 },
                                 onSetReply = chatViewModel::setReplyingTo,
                                 onSetEditingMessage = chatViewModel::setEditingMessage,
@@ -798,10 +814,11 @@ private fun AuthenticatedPulseChatApp(
                                 onLoadLocalRecoveryCode = viewModel::loadLocalRecoveryCode,
                                 onRestoreWithRecoveryCode = viewModel::restoreChatsWithRecoveryCode,
                                 onDeleteChat = { room ->
+                                    chatViewModel.evictChatCache(room.id)
                                     chatViewModel.clearChat()
                                     viewModel.deleteChat(room.id)
                                 },
-                                onUpdateChatTheme = { theme -> viewModel.updateChatTheme(openChatId, theme) },
+                                onUpdateChatTheme = { theme -> viewModel.updateChatTheme(targetChatId, theme) },
                                 allDiscoverableUsers = (usersState as? UiState.Success)?.data.orEmpty(),
                                 onStartVoiceCall = { room, peer ->
                                     runWithCallPermissions(isVideo = false) {
@@ -834,6 +851,19 @@ private fun AuthenticatedPulseChatApp(
                                 onNotify = viewModel::notifyMessage
                             )
                         }
+                        if (showInnerScaffold) {
+                            Scaffold(
+                                snackbarHost = { SnackbarHost(snackbarHostState) }
+                            ) { _ ->
+                                chatContent()
+                            }
+                        } else {
+                            chatContent()
+                        }
+                    }
+
+                    if (openChatId != null && !useSplitChatLayout && !hasOverlay) {
+                        renderChatDetailPane(openChatId, true)
                     } else if (showGlobalStarredScreen) {
                         val navScope = rememberCoroutineScope()
                         GlobalStarredScreen(
@@ -934,6 +964,21 @@ private fun AuthenticatedPulseChatApp(
                                 onGenerateRecoveryCode = viewModel::generateAndSaveRecoveryCode,
                                 onLoadLocalRecoveryCode = viewModel::loadLocalRecoveryCode,
                                 onRestoreWithRecoveryCode = viewModel::restoreChatsWithRecoveryCode,
+                                activeSessions = usersMap[currentUserId]?.activeSessions.orEmpty(),
+                                currentDeviceId = currentDeviceId,
+                                onRemoveSession = viewModel::removeActiveSession,
+                                onSignOutOtherSessions = viewModel::signOutOtherSessions,
+                                readReceiptsEnabled = chatExtras.readReceiptsEnabled,
+                                onToggleReadReceipts = { enabled ->
+                                    scope.launch {
+                                        chatExtrasStore.setReadReceiptsEnabled(currentUserId, enabled)
+                                        viewModel.notifyMessage(
+                                            if (enabled) "Read receipts turned on"
+                                            else "Read receipts turned off on this device"
+                                        )
+                                    }
+                                },
+                                onNotify = viewModel::notifyMessage,
                                 onSubmitProblemReport = { category, description, onDone ->
                                     viewModel.submitReport(
                                         reportedUserId = "",
@@ -1006,7 +1051,17 @@ private fun AuthenticatedPulseChatApp(
 
                                     when (currentTab) {
                                         TopDestination.CHATS -> {
-                                            androidx.compose.foundation.layout.Column(modifier = Modifier.fillMaxSize()) {
+                                            Row(modifier = Modifier.fillMaxSize()) {
+                                            androidx.compose.foundation.layout.Column(
+                                                modifier = if (useSplitChatLayout) {
+                                                    Modifier
+                                                        .weight(0.42f)
+                                                        .widthIn(min = 320.dp, max = 440.dp)
+                                                        .fillMaxHeight()
+                                                } else {
+                                                    Modifier.fillMaxSize()
+                                                }
+                                            ) {
                                                 if (privacySettings.migrationConsentStatus == "pending") {
                                                     androidx.compose.material3.Surface(
                                                         shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
@@ -1190,9 +1245,53 @@ private fun AuthenticatedPulseChatApp(
                                                 onUpdateChatTheme = { room, theme ->
                                                     viewModel.updateChatTheme(room.id, theme)
                                                 },
+                                                onApplyGlobalChatTheme = { theme ->
+                                                    viewModel.updateChatTheme(
+                                                        ChatThemePreference.GLOBAL_DEFAULT_CHAT_ID,
+                                                        theme
+                                                    )
+                                                },
+                                                messagesByChat = cachedMessagesByChat,
+                                                onOpenChatById = { chatId ->
+                                                    allChats.firstOrNull { it.id == chatId }?.let { room ->
+                                                        openChatRespectingLock(room)
+                                                    } ?: viewModel.openChat(chatId)
+                                                },
+                                                onScanQrTarget = { target ->
+                                                    when (target) {
+                                                        is com.example.ui.components.PulseQrTarget.GroupInvite -> {
+                                                            viewModel.joinGroupByInviteCode(target.code) { chatId ->
+                                                                viewModel.openChat(chatId)
+                                                            }
+                                                        }
+                                                        is com.example.ui.components.PulseQrTarget.UserProfile -> {
+                                                            viewModel.openDirectChatByHandle(target.handle) { chatId ->
+                                                                viewModel.openChat(chatId)
+                                                            }
+                                                        }
+                                                        is com.example.ui.components.PulseQrTarget.Invalid -> {
+                                                            viewModel.notifyMessage(target.reason)
+                                                        }
+                                                    }
+                                                },
                                                 onNewChatClick = { showNewChatDialog = true }
                                             )
                                                 }
+                                            }
+                                            if (useSplitChatLayout) {
+                                                VerticalDivider()
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(0.58f)
+                                                        .fillMaxHeight()
+                                                ) {
+                                                    if (openChatId != null) {
+                                                        renderChatDetailPane(openChatId, false)
+                                                    } else {
+                                                        AdaptiveEmptyChatPane()
+                                                    }
+                                                }
+                                            }
                                             }
                                         }
                                         TopDestination.UPDATES -> {
@@ -1274,6 +1373,13 @@ private fun AuthenticatedPulseChatApp(
                                                             if (muted) "Muted status updates from $name"
                                                             else "Unmuted status updates from $name"
                                                         )
+                                                    }
+                                                },
+                                                statusAudienceMode = chatExtras.statusAudienceMode,
+                                                statusHiddenUserIds = chatExtras.statusHiddenUserIds,
+                                                onSaveStatusPrivacy = { modeKey, hiddenIds ->
+                                                    scope.launch {
+                                                        chatExtrasStore.setStatusPrivacy(currentUserId, modeKey, hiddenIds)
                                                     }
                                                 },
                                                 onNotify = viewModel::notifyMessage

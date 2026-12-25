@@ -34,6 +34,7 @@ data class CustomStickerPackMeta(
 data class EmojiStickerPrefsState(
     val recentEmojis: List<String> = EmojiStickerCatalog.DEFAULT_RECENT_EMOJIS,
     val recentStickerIds: List<String> = emptyList(),
+    val favoriteStickerIds: List<String> = emptyList(),
     val installedBuiltInPackIds: Set<String> = EmojiStickerCatalog.defaultInstalledPackIds,
     val customPacks: List<CustomStickerPackMeta> = emptyList(),
     val customStickers: List<StickerItem> = emptyList()
@@ -62,6 +63,12 @@ data class EmojiStickerPrefsState(
 
     fun recentStickers(): List<StickerItem> =
         recentStickerIds.mapNotNull { findStickerById(it) }
+
+    fun favoriteStickers(): List<StickerItem> =
+        favoriteStickerIds.mapNotNull { findStickerById(it) }
+
+    fun isFavoriteSticker(stickerId: String): Boolean =
+        favoriteStickerIds.contains(stickerId)
 }
 
 /**
@@ -85,6 +92,7 @@ class EmojiStickerStore(private val context: Context) {
         val recentEmojis = decodeStringList(prefs[KEY_RECENT_EMOJIS])
             .ifEmpty { EmojiStickerCatalog.DEFAULT_RECENT_EMOJIS }
         val recentStickers = decodeStringList(prefs[KEY_RECENT_STICKERS])
+        val favoriteStickers = decodeStringList(prefs[KEY_FAVORITE_STICKERS])
         val installedRaw = prefs[KEY_INSTALLED_PACKS]
         val installed = if (installedRaw != null) {
             decodeStringList(installedRaw).toSet()
@@ -100,6 +108,7 @@ class EmojiStickerStore(private val context: Context) {
         _state.value = EmojiStickerPrefsState(
             recentEmojis = recentEmojis,
             recentStickerIds = recentStickers,
+            favoriteStickerIds = favoriteStickers,
             installedBuiltInPackIds = installed,
             customPacks = customPacks,
             customStickers = customStickers
@@ -144,6 +153,26 @@ class EmojiStickerStore(private val context: Context) {
         }
     }
 
+    /** Toggles a sticker in/out of the user's persisted Favorites collection. Returns true if now favorited. */
+    fun toggleFavoriteSticker(stickerId: String): Boolean {
+        if (stickerId.isBlank()) return false
+        hasMutatedBeforeLoad.set(true)
+        val current = _state.value.favoriteStickerIds
+        val nowFavorite = !current.contains(stickerId)
+        val updated = if (nowFavorite) {
+            (listOf(stickerId) + current.filterNot { it == stickerId }).take(MAX_FAVORITE_STICKERS)
+        } else {
+            current.filterNot { it == stickerId }
+        }
+        _state.value = _state.value.copy(favoriteStickerIds = updated)
+        scope.launch {
+            context.emojiStickerDataStore.edit { prefs ->
+                prefs[KEY_FAVORITE_STICKERS] = encodeStringList(updated)
+            }
+        }
+        return nowFavorite
+    }
+
     fun toggleBuiltInPack(packId: String) {
         hasMutatedBeforeLoad.set(true)
         val current = _state.value.installedBuiltInPackIds
@@ -179,6 +208,57 @@ class EmojiStickerStore(private val context: Context) {
         return pack
     }
 
+    /** Updates the title and icon emoji of an existing custom sticker pack. */
+    fun updateCustomPack(packId: String, title: String, iconEmoji: String): Boolean {
+        val cleanTitle = title.trim().take(28)
+        if (cleanTitle.isEmpty()) return false
+        val current = _state.value.customPacks
+        val idx = current.indexOfFirst { it.id == packId }
+        if (idx < 0) return false
+        val existing = current[idx]
+        val nextIcon = iconEmoji.trim().ifBlank { existing.iconEmoji }
+        if (existing.title == cleanTitle && existing.iconEmoji == nextIcon) return false
+
+        hasMutatedBeforeLoad.set(true)
+        val updated = current.toMutableList().apply {
+            this[idx] = existing.copy(title = cleanTitle, iconEmoji = nextIcon)
+        }
+        _state.value = _state.value.copy(customPacks = updated)
+        scope.launch {
+            context.emojiStickerDataStore.edit { prefs ->
+                prefs[KEY_CUSTOM_PACKS] = encodeCustomPacks(updated)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Moves a custom sticker pack earlier ([direction] < 0) or later ([direction] > 0) in order.
+     * Returns true if the order changed.
+     */
+    fun moveCustomPack(packId: String, direction: Int): Boolean {
+        if (direction == 0) return false
+        val current = _state.value.customPacks
+        val fromIdx = current.indexOfFirst { it.id == packId }
+        if (fromIdx < 0) return false
+        val step = if (direction < 0) -1 else 1
+        val toIdx = (fromIdx + step).coerceIn(0, current.lastIndex)
+        if (toIdx == fromIdx) return false
+
+        hasMutatedBeforeLoad.set(true)
+        val updated = current.toMutableList().apply {
+            val item = removeAt(fromIdx)
+            add(toIdx, item)
+        }
+        _state.value = _state.value.copy(customPacks = updated)
+        scope.launch {
+            context.emojiStickerDataStore.edit { prefs ->
+                prefs[KEY_CUSTOM_PACKS] = encodeCustomPacks(updated)
+            }
+        }
+        return true
+    }
+
     fun deleteCustomPack(packId: String) {
         hasMutatedBeforeLoad.set(true)
         val removedStickers = _state.value.customStickers.filter { it.packId == packId }
@@ -186,10 +266,12 @@ class EmojiStickerStore(private val context: Context) {
         val updatedStickers = _state.value.customStickers.filterNot { it.packId == packId }
         val removedIds = removedStickers.map { it.id }.toSet()
         val updatedRecent = _state.value.recentStickerIds.filterNot { removedIds.contains(it) }
+        val updatedFavorites = _state.value.favoriteStickerIds.filterNot { removedIds.contains(it) }
         _state.value = _state.value.copy(
             customPacks = updatedPacks,
             customStickers = updatedStickers,
-            recentStickerIds = updatedRecent
+            recentStickerIds = updatedRecent,
+            favoriteStickerIds = updatedFavorites
         )
         scope.launch {
             removedStickers.forEach { st ->
@@ -199,6 +281,7 @@ class EmojiStickerStore(private val context: Context) {
                 prefs[KEY_CUSTOM_PACKS] = encodeCustomPacks(updatedPacks)
                 prefs[KEY_CUSTOM_STICKERS] = encodeCustomStickers(updatedStickers)
                 prefs[KEY_RECENT_STICKERS] = encodeStringList(updatedRecent)
+                prefs[KEY_FAVORITE_STICKERS] = encodeStringList(updatedFavorites)
             }
         }
     }
@@ -208,15 +291,18 @@ class EmojiStickerStore(private val context: Context) {
         hasMutatedBeforeLoad.set(true)
         val updatedStickers = _state.value.customStickers.filterNot { it.id == stickerId }
         val updatedRecent = _state.value.recentStickerIds.filterNot { it == stickerId }
+        val updatedFavorites = _state.value.favoriteStickerIds.filterNot { it == stickerId }
         _state.value = _state.value.copy(
             customStickers = updatedStickers,
-            recentStickerIds = updatedRecent
+            recentStickerIds = updatedRecent,
+            favoriteStickerIds = updatedFavorites
         )
         scope.launch {
             target.localFilePath?.let { path -> runCatching { File(path).delete() } }
             context.emojiStickerDataStore.edit { prefs ->
                 prefs[KEY_CUSTOM_STICKERS] = encodeCustomStickers(updatedStickers)
                 prefs[KEY_RECENT_STICKERS] = encodeStringList(updatedRecent)
+                prefs[KEY_FAVORITE_STICKERS] = encodeStringList(updatedFavorites)
             }
         }
     }
@@ -308,10 +394,12 @@ class EmojiStickerStore(private val context: Context) {
         const val DEFAULT_CUSTOM_PACK_ID = "custom_my_stickers"
         private const val MAX_RECENT_EMOJIS = 36
         private const val MAX_RECENT_STICKERS = 24
+        private const val MAX_FAVORITE_STICKERS = 60
         private const val MAX_CUSTOM_STICKER_BYTES = 4 * 1024 * 1024
 
         private val KEY_RECENT_EMOJIS = stringPreferencesKey("recent_emojis")
         private val KEY_RECENT_STICKERS = stringPreferencesKey("recent_stickers")
+        private val KEY_FAVORITE_STICKERS = stringPreferencesKey("favorite_stickers")
         private val KEY_INSTALLED_PACKS = stringPreferencesKey("installed_built_in_packs")
         private val KEY_CUSTOM_PACKS = stringPreferencesKey("custom_packs_json")
         private val KEY_CUSTOM_STICKERS = stringPreferencesKey("custom_stickers_json")

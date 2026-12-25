@@ -218,7 +218,10 @@ import com.example.ui.components.ReportDialog
 import com.example.ui.components.SafetyNumberDialog
 import com.example.ui.components.SharedMediaGallerySheet
 import com.example.ui.components.SwipeToReplyContainer
+import com.example.ui.components.AnimatedAudioWaveIndicator
+import com.example.ui.components.ChatHeaderStatusMode
 import com.example.ui.components.TypingDots
+import com.example.ui.components.resolveChatHeaderStatusMode
 import com.example.ui.components.TypingIndicatorBubble
 import com.example.ui.components.UnreadMessagesPill
 import com.example.ui.components.shouldStartNewMessageGroup
@@ -259,23 +262,11 @@ import com.example.util.VoiceRecorderManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import com.example.ui.components.nextVoicePlaybackSpeed
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
-
-private fun deleteLastGraphemeCluster(text: String): String {
-    if (text.isEmpty()) return text
-    val iterator = BreakIterator.getCharacterInstance()
-    iterator.setText(text)
-    val end = iterator.last()
-    val start = iterator.previous()
-    return if (start != BreakIterator.DONE && end != BreakIterator.DONE && start >= 0) {
-        text.substring(0, start)
-    } else {
-        text.dropLast(1)
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1106,10 +1097,12 @@ fun ChatDetailScreen(
             },
             onNotify = onNotify,
             onToggleBlock = {
-                if (isPeerBlocked && otherUid != null) {
-                    onUnblockUser(otherUid, roomTitle)
-                } else if (otherUid != null) {
-                    showBlockConfirmDialog = true
+                if (otherUid != null) {
+                    if (isPeerBlocked) {
+                        onUnblockUser(otherUid, roomTitle)
+                    } else {
+                        showBlockConfirmDialog = true
+                    }
                 }
             },
             onOpenReport = {
@@ -1285,67 +1278,24 @@ fun ChatDetailScreen(
                                         )
                                     }
                                 }
-                                AnimatedContent(
-                                    targetState = othersTyping,
-                                    transitionSpec = {
-                                        fadeIn(animationSpec = tween(180)) togetherWith
-                                            fadeOut(animationSpec = tween(140))
-                                    },
-                                    label = "chat_header_typing_status"
-                                ) { isTypingNow ->
-                                    if (isTypingNow) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            modifier = Modifier.testTag("top_bar_typing_status")
-                                        ) {
-                                            TypingDots(
-                                                color = effectiveAccent,
-                                                dotSize = 4.dp
-                                            )
-                                            Text(
-                                                text = if (chat?.isGroup == true) "$typingSummary..." else "is typing...",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.5.sp),
-                                                color = effectiveAccent,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    } else {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            modifier = Modifier.testTag("chat_header_presence_status")
-                                        ) {
-                                            if (peerVisibleOnline && !isBlockedEitherWay && chat?.isGroup != true) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(7.dp)
-                                                        .clip(CircleShape)
-                                                        .background(OnlineGreen)
-                                                        .testTag("chat_header_online_dot")
-                                                )
-                                            }
-                                            Text(
-                                                text = statusSubtitle,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.5.sp),
-                                                fontWeight = if (peerVisibleOnline && !isBlockedEitherWay && chat?.isGroup != true) {
-                                                    FontWeight.Medium
-                                                } else {
-                                                    FontWeight.Normal
-                                                },
-                                                color = when {
-                                                    isPeerBlocked -> MaterialTheme.colorScheme.error
-                                                    peerVisibleOnline && chat?.isGroup != true -> ChatAccentGreen
-                                                    else -> headerSecondary
-                                                },
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
+                                val headerStatusMode = resolveChatHeaderStatusMode(
+                                    isRecording = isRecording,
+                                    isRecordingPaused = isRecordingPaused,
+                                    isPreviewReady = previewVoiceFile != null,
+                                    othersTyping = othersTyping
+                                )
+                                com.example.ui.components.ChatDetailHeaderStatus(
+                                    mode = headerStatusMode,
+                                    pendingVoiceViewOnce = pendingVoiceViewOnce,
+                                    isGroup = chat?.isGroup == true,
+                                    typingSummary = typingSummary,
+                                    statusSubtitle = statusSubtitle,
+                                    peerVisibleOnline = peerVisibleOnline,
+                                    isPeerBlocked = isPeerBlocked,
+                                    isBlockedEitherWay = isBlockedEitherWay,
+                                    effectiveAccent = effectiveAccent,
+                                    headerSecondary = headerSecondary
+                                )
                             }
                         }
                     },
@@ -1673,30 +1623,19 @@ fun ChatDetailScreen(
                         }
                     )
                 }
-                androidx.compose.animation.AnimatedVisibility(visible = !showInChatSearch && pinnedMessageInChat != null) {
-                    pinnedMessageInChat?.let { pinnedMsg ->
-                        val pinnedPreview = pinnedMsg.displayText.ifBlank {
-                            when (pinnedMsg.messageType) {
-                                MessageType.IMAGE, MessageType.AI_IMAGE -> "Photo"
-                                MessageType.VIDEO -> "Video"
-                                MessageType.VOICE -> "Voice note"
-                                MessageType.DOCUMENT -> pinnedMsg.mediaFileName.ifBlank { "Document" }
-                                else -> "Pinned message"
-                            }
+                ChatDetailPinnedBanner(
+                    visible = !showInChatSearch,
+                    pinnedMessage = pinnedMessageInChat,
+                    currentUserId = currentUserId,
+                    fallbackSenderName = roomTitle,
+                    accentColor = effectiveAccent,
+                    onJumpToMessage = scrollToMessage,
+                    onUnpin = {
+                        scope.launch {
+                            chatExtrasStore.unpinMessage(currentUserId, chat?.id ?: chatId)
                         }
-                        PinnedMessageBanner(
-                            message = pinnedMsg,
-                            previewText = pinnedPreview,
-                            accentColor = effectiveAccent,
-                            onJumpToMessage = { scrollToMessage(pinnedMsg.id) },
-                            onUnpin = {
-                                scope.launch {
-                                    chatExtrasStore.unpinMessage(currentUserId, chat?.id ?: chatId)
-                                }
-                            }
-                        )
                     }
-                }
+                )
                 val chatScheduledMessages = remember(chatExtras.scheduledMessagesById, chat?.id, chatId) {
                     val activeId = chat?.id ?: chatId
                     chatExtras.scheduledMessagesById.values
@@ -2772,11 +2711,7 @@ fun ChatDetailScreen(
                                                                                 activeColorOverride = if (useClassicLightChat) ChatAccentGreen else textColor,
                                                                                 playbackSpeed = voicePlaybackSpeed,
                                                                                 onCycleSpeed = {
-                                                                                    val next = when {
-                                                                                        voicePlaybackSpeed < 1.25f -> 1.5f
-                                                                                        voicePlaybackSpeed < 1.75f -> 2f
-                                                                                        else -> 1f
-                                                                                    }
+                                                                                    val next = nextVoicePlaybackSpeed(voicePlaybackSpeed)
                                                                                     voicePlaybackSpeed = next
                                                                                     voicePlayer.setPlaybackSpeed(next)
                                                                                 },
@@ -3237,9 +3172,20 @@ fun ChatDetailScreen(
                             onCreateCustomPack = { title, icon ->
                                 emojiStickerStore.createCustomPack(title, icon)
                             },
+                            onUpdateCustomPack = { packId, title, icon ->
+                                val updated = emojiStickerStore.updateCustomPack(packId, title, icon)
+                                if (updated) onNotify("Sticker pack updated")
+                            },
+                            onMoveCustomPack = { packId, direction ->
+                                emojiStickerStore.moveCustomPack(packId, direction)
+                            },
                             onDeleteCustomPack = emojiStickerStore::deleteCustomPack,
                             onDeleteCustomSticker = emojiStickerStore::deleteCustomSticker,
                             onRemoveRecentSticker = emojiStickerStore::removeRecentSticker,
+                            onToggleFavoriteSticker = { stickerId ->
+                                val nowFav = emojiStickerStore.toggleFavoriteSticker(stickerId)
+                                onNotify(if (nowFav) "Added to favorite stickers" else "Removed from favorites")
+                            },
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
@@ -3355,13 +3301,26 @@ fun ChatDetailScreen(
                             }
                         },
                         showEmojiBar = showEmojiBar,
+                        activePickerTab = pickerTab,
                         onToggleEmojiBar = {
-                            if (showEmojiBar) {
+                            if (showEmojiBar && pickerTab == PickerTab.EMOJI) {
                                 showEmojiBar = false
                                 runCatching { composerFocusRequester.requestFocus() }
                                 keyboardController?.show()
                             } else {
                                 keyboardController?.hide()
+                                pickerTab = PickerTab.EMOJI
+                                showEmojiBar = true
+                            }
+                        },
+                        onToggleStickerBar = {
+                            if (showEmojiBar && pickerTab == PickerTab.STICKERS) {
+                                showEmojiBar = false
+                                runCatching { composerFocusRequester.requestFocus() }
+                                keyboardController?.show()
+                            } else {
+                                keyboardController?.hide()
+                                pickerTab = PickerTab.STICKERS
                                 showEmojiBar = true
                             }
                         },
@@ -3426,6 +3385,12 @@ fun ChatDetailScreen(
                         },
                         onSeekPreview = { fraction ->
                             previewProgress = voicePlayer.seekToFraction("__voice_preview__", fraction)
+                        },
+                        playbackSpeed = voicePlaybackSpeed,
+                        onCycleSpeed = {
+                            val next = nextVoicePlaybackSpeed(voicePlaybackSpeed)
+                            voicePlaybackSpeed = next
+                            voicePlayer.setPlaybackSpeed(next)
                         },
                         onSendRecording = {
                             val room = chat ?: return@WhatsAppComposerBar
@@ -3547,6 +3512,7 @@ fun ChatDetailScreen(
                         },
                         actionButtonColor = composerActionBg,
                         actionIconColor = composerActionIcon,
+                        accentColor = effectiveAccent,
                         inputFocusRequester = composerFocusRequester,
                         onInputFocused = {
                             if (showEmojiBar) showEmojiBar = false
@@ -3564,549 +3530,141 @@ fun ChatDetailScreen(
     }
     }
 
-    // Extracted Attachment Action Bottom Sheet
-    if (showAttachSheet && chat != null) {
-        ChatDetailAttachmentSheet(
-            isGroup = chat.isGroup,
-            onPickGallery = {
-                multiPhotoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            },
-            onOpenCamera = {
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.CAMERA
-                ) == PackageManager.PERMISSION_GRANTED
-                if (granted) {
-                    val uri = MediaUtils.createCameraPhotoUri(context)
-                    cameraTempUri = uri
-                    cameraLauncher.launch(uri)
-                } else {
-                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                }
-            },
-            onPickVideo = {
-                videoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                )
-            },
-            onPickDocument = {
-                documentPicker.launch(arrayOf("*/*"))
-            },
-            onOpenLocation = { showLocationPinDialog = true },
-            onOpenQuickReply = { showQuickRepliesSheet = true },
-            onOpenSchedule = {
-                editingScheduledEntry = null
-                showScheduleSheet = true
-            },
-            onToggleFormattingBar = { showFormattingBar = !showFormattingBar },
-            onOpenCreatePoll = { showCreatePollSheet = true },
-            onDismiss = { showAttachSheet = false }
-        )
-    }
-
-    if (showScheduleSheet && chat != null) {
-        val activeRoom = chat
-        ScheduleMessageBottomSheet(
-            initialText = inputText,
-            existingEntry = editingScheduledEntry,
-            chatTitle = roomTitle,
-            onConfirm = { text, scheduledAtMs ->
-                val id = editingScheduledEntry?.id
-                    ?: "sched_${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
-                val entry = ScheduledMessageEntry(
-                    id = id,
-                    chatId = activeRoom.id,
-                    chatTitle = roomTitle,
-                    text = text,
-                    scheduledAtEpochMs = scheduledAtMs
-                )
-                val wasEditing = editingScheduledEntry != null
-                showScheduleSheet = false
-                editingScheduledEntry = null
-                if (!wasEditing && inputText.trim() == text.trim()) {
-                    inputText = ""
-                    onComposerTextChanged(activeRoom.id, "")
-                }
-                scope.launch {
-                    chatExtrasStore.upsertScheduledMessage(currentUserId, entry)
-                    ScheduledMessageScheduler.schedule(context, currentUserId, entry)
-                    onNotify(if (wasEditing) "Schedule updated" else "Message scheduled")
-                }
-            },
-            onDismiss = {
-                showScheduleSheet = false
-                editingScheduledEntry = null
-            }
-        )
-    }
-
-    if (showScheduledQueueSheet && chat != null) {
-        val activeRoom = chat
-        val queueItems = chatExtras.scheduledMessagesById.values
-            .filter { it.chatId == activeRoom.id }
-            .sortedBy { it.scheduledAtEpochMs }
-        ScheduledMessagesQueueSheet(
-            items = queueItems,
-            onSendNow = { entry ->
-                onSendText(activeRoom, entry.text)
-                scope.launch {
-                    chatExtrasStore.deleteScheduledMessage(currentUserId, entry.id)
-                    ScheduledMessageScheduler.cancel(context, entry.id)
-                }
-                onNotify("Scheduled message sent")
-            },
-            onEdit = { entry ->
-                showScheduledQueueSheet = false
-                editingScheduledEntry = entry
-                showScheduleSheet = true
-            },
-            onCancel = { entry ->
-                scope.launch {
-                    chatExtrasStore.deleteScheduledMessage(currentUserId, entry.id)
-                    ScheduledMessageScheduler.cancel(context, entry.id)
-                }
-                onNotify("Scheduled message canceled")
-            },
-            onDismiss = { showScheduledQueueSheet = false }
-        )
-    }
-
-    if (showCreatePollSheet && chat != null) {
-        val activeRoom = chat
-        CreatePollBottomSheet(
-            onCreatePoll = { question, options, allowMultiple ->
-                showCreatePollSheet = false
-                onSendPoll(activeRoom, question, options, allowMultiple)
-            },
-            onDismiss = { showCreatePollSheet = false }
-        )
-    }
-
-    if (showQuickRepliesSheet && chat != null) {
-        QuickRepliesBottomSheet(
-            replies = chatExtras.quickReplies,
-            onSelectReply = { snippet ->
-                inputText = if (inputText.isBlank()) snippet else "$inputText $snippet"
-            },
-            onAddReply = { snippet ->
-                scope.launch {
-                    chatExtrasStore.addQuickReply(currentUserId, snippet)
-                    onNotify("Quick reply saved")
-                }
-            },
-            onUpdateReply = { oldText, newText ->
-                scope.launch {
-                    chatExtrasStore.updateQuickReply(currentUserId, oldText, newText)
-                    onNotify("Quick reply updated")
-                }
-            },
-            onDeleteReply = { snippet ->
-                scope.launch {
-                    chatExtrasStore.removeQuickReply(currentUserId, snippet)
-                }
-            },
-            onDismiss = { showQuickRepliesSheet = false }
-        )
-    }
-
-    if (showLocationPinDialog && chat != null) {
-        val room = chat
-        LocationPinDialog(
-            onSendLocationMessage = { locationText ->
-                initialUnreadFirstId = null
-                initialUnreadCount = 0
-                onSendText(room, locationText)
-            },
-            onDismiss = { showLocationPinDialog = false }
-        )
-    }
-
-    val pendingReminderMsg = reminderTargetMessage
-    if (pendingReminderMsg != null && chat != null) {
-        val room = chat
-        val existing = chatExtras.remindersByMessageId[pendingReminderMsg.id]
-        MessageReminderSheet(
-            previewText = pendingReminderMsg.displayText,
-            existingReminderEpochMs = existing?.remindAtEpochMs,
-            onSelectReminderTime = { remindAt ->
-                val entry = MessageReminderEntry(
-                    messageId = pendingReminderMsg.id,
-                    chatId = room.id,
-                    chatTitle = roomTitle,
-                    previewText = pendingReminderMsg.displayText.ifBlank { "Message" },
-                    remindAtEpochMs = remindAt
-                )
-                scope.launch {
-                    chatExtrasStore.setMessageReminder(
-                        userId = currentUserId,
-                        entry = entry
-                    )
-                    ReminderNotificationScheduler.scheduleReminder(context, currentUserId, entry)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    } else {
-                        onNotify("Reminder scheduled")
-                    }
-                }
-            },
-            onClearReminder = {
-                scope.launch {
-                    chatExtrasStore.clearMessageReminder(currentUserId, pendingReminderMsg.id)
-                    ReminderNotificationScheduler.cancelReminder(context, pendingReminderMsg.id)
-                    onNotify("Reminder cleared")
-                }
-            },
-            onDismiss = { reminderTargetMessage = null }
-        )
-    }
-
-    if (pendingMultiBitmaps.isNotEmpty() && chat != null) {
-        MultiPhotoSendSheet(
-            bitmaps = pendingMultiBitmaps,
-            caption = pendingMultiCaption,
-            accentColor = effectiveAccent,
-            onAccentColor = effectiveOnAccent,
-            onCaptionChange = { pendingMultiCaption = it },
-            onRemoveAt = { idx ->
-                if (idx in pendingMultiBitmaps.indices) pendingMultiBitmaps.removeAt(idx)
-            },
-            onAddMore = {
-                multiPhotoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            },
-            viewOnce = pendingMultiViewOnce,
-            onToggleViewOnce = { pendingMultiViewOnce = !pendingMultiViewOnce },
-            onSendAll = {
-                val room = chat
-                val batch = pendingMultiBitmaps.toList()
-                val cap = pendingMultiCaption.trim()
-                val sendVo = pendingMultiViewOnce
-                pendingMultiBitmaps.clear()
-                pendingMultiCaption = ""
-                pendingMultiViewOnce = false
-                initialUnreadFirstId = null
-                initialUnreadCount = 0
-                batch.forEachIndexed { idx, bmp ->
-                    if (sendVo) {
-                        onSendViewOnceBitmap(room, bmp)
-                    } else {
-                        onSendBitmap(room, bmp, if (idx == 0) cap else "", false)
-                    }
-                }
-                onNotify(if (sendVo) "Sending ${batch.size} View Once photos" else "Sending ${batch.size} photos")
-            },
-            onDismiss = {
-                pendingMultiBitmaps.clear()
-                pendingMultiCaption = ""
-                pendingMultiViewOnce = false
-            }
-        )
-    }
-
-    // Pre-send Image Preview Dialog
-    val previewBmp = pendingPreviewBitmap
-    if (previewBmp != null && chat != null) {
-        AlertDialog(
-            onDismissRequest = {
-                pendingPreviewBitmap = null
-                pendingSingleViewOnce = false
-            },
-            title = { Text("Preview Photo") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Image(
-                        bitmap = previewBmp.asImageBitmap(),
-                        contentDescription = "Photo preview before sending",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(220.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = pendingCaption,
-                            onValueChange = { pendingCaption = it },
-                            enabled = !pendingSingleViewOnce,
-                            label = {
-                                Text(
-                                    if (pendingSingleViewOnce) "View once hides caption"
-                                    else "Add a caption..."
-                                )
-                            },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ViewOnceToggleButton(
-                            enabled = pendingSingleViewOnce,
-                            accentColor = effectiveAccent,
-                            onToggle = { pendingSingleViewOnce = !pendingSingleViewOnce },
-                            testTag = "single_photo_view_once_toggle"
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val bmpToSend = previewBmp
-                        val cap = pendingCaption
-                        val sendVo = pendingSingleViewOnce
-                        pendingPreviewBitmap = null
-                        pendingCaption = ""
-                        pendingSingleViewOnce = false
-                        if (sendVo) {
-                            onSendViewOnceBitmap(chat, bmpToSend)
-                        } else {
-                            onSendBitmap(chat, bmpToSend, cap, false)
-                        }
-                    },
-                    modifier = Modifier.testTag("send_photo_confirm_button")
-                ) {
-                    Text(if (pendingSingleViewOnce) "Send View Once" else "Send Photo")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        pendingPreviewBitmap = null
-                        pendingSingleViewOnce = false
-                    }
-                ) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
-
-    // Secure View Once Photo Viewer (FLAG_SECURE enforced, no save/share/forward)
-    val voBmp = activeViewOnceBitmap
-    if (voBmp != null) {
-        ViewOncePhotoViewerDialog(
-            bitmap = voBmp,
-            senderName = activeViewOnceSender,
-            onDismiss = {
-                activeViewOnceBitmap = null
-                activeViewOnceSender = ""
-            }
-        )
-    }
-
-    // Full-screen Image Viewer (supports both Firebase Storage URLs and local/legacy Bitmaps)
-    val fsBmp = viewerBitmap
-    val fsUrl = viewerImageUrl
-    if (fsBmp != null || !fsUrl.isNullOrBlank()) {
-        FullScreenImageDialog(
-            bitmap = fsBmp,
-            imageUrl = fsUrl,
-            caption = viewerCaption,
-            isAiImage = viewerIsAi,
-            onDismiss = {
-                viewerBitmap = null
-                viewerImageUrl = null
-            },
-            onSaveToGallery = {
-                scope.launch {
-                    val resolvedBmp = fsBmp ?: fsUrl?.let { MediaUtils.downloadUrlToBitmap(it) }
-                    if (resolvedBmp == null) {
-                        onNotify("Unable to download photo for saving")
-                    } else {
-                        MediaUtils.saveBitmapToGallery(context, resolvedBmp)
-                            .onSuccess { onNotify("Saved to Photos/PulseChat") }
-                            .onFailure { onNotify(it.localizedMessage ?: "Failed to save image") }
-                    }
-                }
-            }
-        )
-    }
-
-    // Forward Message Sheet
-    if (forwardingMessage != null) {
-        ChatPickerBottomSheet(
-            title = "Forward message to...",
-            chats = allChats,
-            currentUserId = currentUserId,
-            onSelectChat = onConfirmForward,
-            onDismiss = { onSetForward(null) }
-        )
-    }
-
-    // Message Read Receipt Info Sheet
-    val inspectMessage = inspectReadInfoMessageId?.let { id -> messages.firstOrNull { it.id == id } }
-    if (inspectMessage != null) {
-        MessageReadInfoBottomSheet(
-            message = inspectMessage,
-            chat = chat,
-            currentUserId = currentUserId,
-            usersMap = usersMap,
-            blockedUserIds = blockedUserIds + blockedEitherWayUserIds,
-            allChats = allChats,
-            nowMillis = presenceClockMs,
-            onDismiss = { inspectReadInfoMessageId = null }
-        )
-    }
-
-    // Full Categorized Reaction Emoji Picker Sheet
-    val reactionPickerMsg = reactionPickerMessageId?.let { id -> messages.firstOrNull { it.id == id } }
-    if (reactionPickerMsg != null && chat != null) {
-        FullReactionEmojiSheet(
-            currentUserReaction = reactionPickerMsg.reactions[currentUserId],
-            onSelectEmoji = { emoji -> onToggleReaction(chat.id, reactionPickerMsg, emoji) },
-            onDismiss = { reactionPickerMessageId = null }
-        )
-    }
-
-    // Who Reacted Details Sheet
-    val reactionDetailsMsg = reactionDetailsMessageId?.let { id -> messages.firstOrNull { it.id == id } }
-    if (reactionDetailsMsg != null && chat != null) {
-        ReactionDetailsSheet(
-            message = reactionDetailsMsg,
-            currentUserId = currentUserId,
-            usersMap = usersMap,
-            onRemoveOwnReaction = { emoji -> onToggleReaction(chat.id, reactionDetailsMsg, emoji) },
-            onDismiss = { reactionDetailsMessageId = null }
-        )
-    }
-
-    // Per-Chat Background & Accent Theme Sheet
-    if (showThemeSheet && chat != null) {
-        ChatThemeBottomSheet(
-            chatTitle = roomTitle,
-            initialTheme = chatTheme,
-            isDarkTheme = isDarkTheme,
-            onApplyTheme = onUpdateChatTheme,
-            onDismiss = { showThemeSheet = false }
-        )
-    }
-
-    if (showWallpaperSheet && chat != null) {
-        ChatWallpaperPickerSheet(
-            title = "Chat Wallpaper",
-            subtitle = roomTitle,
-            initialTheme = chatTheme,
-            isDarkTheme = isDarkTheme,
-            onApplyTheme = onUpdateChatTheme,
-            onDismiss = { showWallpaperSheet = false }
-        )
-    }
-
-    if (showSharedMediaSheet && chat != null) {
-        SharedMediaGallerySheet(
-            chatTitle = roomTitle,
-            messages = currentMessages,
-            starredMessageIds = chatExtras.starredMessageIds,
-            accentColor = effectiveAccent,
-            onJumpToMessage = { target ->
-                showSharedMediaSheet = false
-                scrollToMessage(target.id)
-            },
-            onOpenImage = { imgMsg ->
-                showSharedMediaSheet = false
-                if (imgMsg.mediaUrl.isNotBlank()) {
-                    viewerImageUrl = imgMsg.mediaUrl
-                    viewerBitmap = null
-                    viewerCaption = imgMsg.displayText
-                    viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
-                } else {
-                    val bmp = MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
-                    if (bmp != null) {
-                        viewerBitmap = bmp
-                        viewerImageUrl = null
-                        viewerCaption = imgMsg.displayText
-                        viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
-                    }
-                }
-            },
-            onToggleStar = { target ->
-                scope.launch {
-                    val starred = chatExtrasStore.toggleStar(currentUserId, target.id)
-                    onNotify(if (starred) "Message starred" else "Removed from starred")
-                }
-            },
-            onDismiss = { showSharedMediaSheet = false }
-        )
-    }
-
-    if (showSafetyNumberDialog && chat != null) {
-        SafetyNumberDialog(
-            peerName = roomTitle,
-            safetyNumber = safetyNumber,
-            myKeyFingerprint = myKeyFingerprint,
-            myKeyVersion = myKeyVersion,
-            peerHasKeyBundle = peerHasKeyBundle,
-            onRotateKeys = onRotateE2eeKeys,
-            onDismiss = { showSafetyNumberDialog = false }
-        )
-    }
-
-    if (showRecoveryCodeDialog) {
-        ChatRecoveryCodeDialog(
-            initialTab = recoveryInitialTab,
-            isBackupProtected = recoveryBackupState.isBackupProtected,
-            isLockedOnThisDevice = recoveryBackupState.isLockedOnThisDevice,
-            hasLocalRecoveryCode = recoveryBackupState.hasLocalRecoveryCode,
-            onGenerateRecoveryCode = onGenerateRecoveryCode,
-            onLoadLocalRecoveryCode = onLoadLocalRecoveryCode,
-            onRestoreWithCode = onRestoreWithRecoveryCode,
-            onDismiss = { showRecoveryCodeDialog = false }
-        )
-    }
-
-    if (showDisappearingDialog && chat != null) {
-        DisappearingTimerDialog(
-            title = "Disappearing Messages",
-            subtitle = "New messages in this conversation will automatically disappear and be removed after the selected timer.",
-            currentDurationSeconds = chat.disappearingDurationSeconds,
-            onSelectDuration = { seconds -> onSetDisappearingTimer(chat, seconds) },
-            onDismiss = { showDisappearingDialog = false }
-        )
-    }
-
-    if (showBlockConfirmDialog && otherUid != null) {
-        val target = otherProfile ?: PublicProfile(userId = otherUid, displayName = roomTitle)
-        BlockUserConfirmDialog(
-            displayName = target.displayName,
-            onConfirmBlock = { onBlockUser(target) },
-            onDismiss = { showBlockConfirmDialog = false }
-        )
-    }
-
-    val activeReportTarget = reportTarget
-    if (activeReportTarget != null && chat != null) {
-        val (targetUid, targetName, initialCat) = activeReportTarget
-        val msgCtx = reportMessageContext
-        ReportDialog(
-            title = if (msgCtx != null) "Report Message" else "Report Account",
-            targetUserName = targetName,
-            messagePreview = msgCtx?.text.orEmpty(),
-            initialCategory = initialCat,
-            onSubmit = { category, description, done ->
-                onSubmitReport(
-                    targetUid,
-                    targetName,
-                    category,
-                    description,
-                    chat.id,
-                    msgCtx?.id.orEmpty(),
-                    msgCtx?.text.orEmpty(),
-                    done
-                )
-            },
-            onDismiss = {
-                reportTarget = null
-                reportMessageContext = null
-            }
-        )
-    }
+    ChatDetailOverlays(
+        context = context,
+        scope = scope,
+        chat = chat,
+        allChats = allChats,
+        currentUserId = currentUserId,
+        roomTitle = roomTitle,
+        otherUid = otherUid,
+        otherProfile = otherProfile,
+        usersMap = usersMap,
+        messages = messages,
+        currentMessages = currentMessages,
+        blockedUserIds = blockedUserIds,
+        blockedEitherWayUserIds = blockedEitherWayUserIds,
+        presenceClockMs = presenceClockMs,
+        chatExtras = chatExtras,
+        chatExtrasStore = chatExtrasStore,
+        chatTheme = chatTheme,
+        isDarkTheme = isDarkTheme,
+        effectiveAccent = effectiveAccent,
+        effectiveOnAccent = effectiveOnAccent,
+        safetyNumber = safetyNumber,
+        myKeyFingerprint = myKeyFingerprint,
+        myKeyVersion = myKeyVersion,
+        peerHasKeyBundle = peerHasKeyBundle,
+        recoveryBackupState = recoveryBackupState,
+        recoveryInitialTab = recoveryInitialTab,
+        inputText = inputText,
+        onInputTextChanged = { inputText = it },
+        onComposerTextChanged = onComposerTextChanged,
+        onClearUnreadMarkers = {
+            initialUnreadFirstId = null
+            initialUnreadCount = 0
+        },
+        scrollToMessage = scrollToMessage,
+        showAttachSheet = showAttachSheet,
+        onDismissAttachSheet = { showAttachSheet = false },
+        showFormattingBar = showFormattingBar,
+        onToggleFormattingBar = { showFormattingBar = !showFormattingBar },
+        showScheduleSheet = showScheduleSheet,
+        onShowScheduleSheetChange = { showScheduleSheet = it },
+        editingScheduledEntry = editingScheduledEntry,
+        onEditingScheduledEntryChange = { editingScheduledEntry = it },
+        showScheduledQueueSheet = showScheduledQueueSheet,
+        onShowScheduledQueueSheetChange = { showScheduledQueueSheet = it },
+        showCreatePollSheet = showCreatePollSheet,
+        onShowCreatePollSheetChange = { showCreatePollSheet = it },
+        showQuickRepliesSheet = showQuickRepliesSheet,
+        onShowQuickRepliesSheetChange = { showQuickRepliesSheet = it },
+        showLocationPinDialog = showLocationPinDialog,
+        onShowLocationPinDialogChange = { showLocationPinDialog = it },
+        reminderTargetMessage = reminderTargetMessage,
+        onDismissReminderSheet = { reminderTargetMessage = null },
+        pendingMultiBitmaps = pendingMultiBitmaps,
+        pendingMultiCaption = pendingMultiCaption,
+        onPendingMultiCaptionChange = { pendingMultiCaption = it },
+        pendingMultiViewOnce = pendingMultiViewOnce,
+        onPendingMultiViewOnceChange = { pendingMultiViewOnce = it },
+        pendingPreviewBitmap = pendingPreviewBitmap,
+        onDismissPreviewBitmap = { pendingPreviewBitmap = null },
+        pendingCaption = pendingCaption,
+        onPendingCaptionChange = { pendingCaption = it },
+        pendingSingleViewOnce = pendingSingleViewOnce,
+        onPendingSingleViewOnceChange = { pendingSingleViewOnce = it },
+        activeViewOnceBitmap = activeViewOnceBitmap,
+        activeViewOnceSender = activeViewOnceSender,
+        onDismissViewOnceViewer = {
+            activeViewOnceBitmap = null
+            activeViewOnceSender = ""
+        },
+        viewerBitmap = viewerBitmap,
+        viewerImageUrl = viewerImageUrl,
+        viewerCaption = viewerCaption,
+        viewerIsAi = viewerIsAi,
+        onOpenImageViewer = { bmp, url, caption, isAi ->
+            viewerBitmap = bmp
+            viewerImageUrl = url
+            viewerCaption = caption
+            viewerIsAi = isAi
+        },
+        onDismissImageViewer = {
+            viewerBitmap = null
+            viewerImageUrl = null
+        },
+        forwardingMessage = forwardingMessage,
+        onConfirmForward = onConfirmForward,
+        onSetForward = onSetForward,
+        inspectReadInfoMessageId = inspectReadInfoMessageId,
+        onDismissReadInfo = { inspectReadInfoMessageId = null },
+        reactionPickerMessageId = reactionPickerMessageId,
+        onDismissReactionPicker = { reactionPickerMessageId = null },
+        reactionDetailsMessageId = reactionDetailsMessageId,
+        onDismissReactionDetails = { reactionDetailsMessageId = null },
+        showThemeSheet = showThemeSheet,
+        onDismissThemeSheet = { showThemeSheet = false },
+        showWallpaperSheet = showWallpaperSheet,
+        onDismissWallpaperSheet = { showWallpaperSheet = false },
+        showSharedMediaSheet = showSharedMediaSheet,
+        onDismissSharedMediaSheet = { showSharedMediaSheet = false },
+        showSafetyNumberDialog = showSafetyNumberDialog,
+        onDismissSafetyNumberDialog = { showSafetyNumberDialog = false },
+        showRecoveryCodeDialog = showRecoveryCodeDialog,
+        onDismissRecoveryCodeDialog = { showRecoveryCodeDialog = false },
+        showDisappearingDialog = showDisappearingDialog,
+        onDismissDisappearingDialog = { showDisappearingDialog = false },
+        showBlockConfirmDialog = showBlockConfirmDialog,
+        onDismissBlockConfirmDialog = { showBlockConfirmDialog = false },
+        reportTarget = reportTarget,
+        reportMessageContext = reportMessageContext,
+        onDismissReportDialog = {
+            reportTarget = null
+            reportMessageContext = null
+        },
+        multiPhotoPicker = multiPhotoPicker,
+        videoPicker = videoPicker,
+        documentPicker = documentPicker,
+        cameraLauncher = cameraLauncher,
+        cameraPermissionLauncher = cameraPermissionLauncher,
+        notificationPermissionLauncher = notificationPermissionLauncher,
+        onCameraTempUriCreated = { cameraTempUri = it },
+        onSendText = onSendText,
+        onSendPoll = onSendPoll,
+        onSendBitmap = onSendBitmap,
+        onSendViewOnceBitmap = onSendViewOnceBitmap,
+        onToggleReaction = onToggleReaction,
+        onUpdateChatTheme = onUpdateChatTheme,
+        onRotateE2eeKeys = onRotateE2eeKeys,
+        onGenerateRecoveryCode = onGenerateRecoveryCode,
+        onLoadLocalRecoveryCode = onLoadLocalRecoveryCode,
+        onRestoreWithRecoveryCode = onRestoreWithRecoveryCode,
+        onSetDisappearingTimer = onSetDisappearingTimer,
+        onBlockUser = onBlockUser,
+        onSubmitReport = onSubmitReport,
+        onNotify = onNotify
+    )
 }
 
 

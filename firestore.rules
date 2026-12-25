@@ -120,6 +120,29 @@ service cloud.firestore {
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
 
+    function isValidSelfChatDeleteUpdate(inc, ex, changed) {
+      let uid = request.auth.uid;
+      let exDeleted = ex.get('deletedAtBy', {});
+      let incDeleted = inc.get('deletedAtBy', {});
+      let exPinned = ex.get('pinnedBy', []);
+      let incPinned = inc.get('pinnedBy', []);
+      let exArchived = ex.get('archivedBy', []);
+      let incArchived = inc.get('archivedBy', []);
+      return changed.hasOnly(['deletedAtBy', 'pinnedBy', 'archivedBy', 'updatedAt']) &&
+             incDeleted is map &&
+             incDeleted.size() <= 20 &&
+             incDeleted.diff(exDeleted).affectedKeys().hasOnly([uid]) &&
+             uid in incDeleted &&
+             incDeleted[uid] is timestamp &&
+             incDeleted[uid] <= request.time &&
+             (!('pinnedBy' in changed) ||
+              (incPinned.removeAll([uid]).hasAll(exPinned.removeAll([uid])) &&
+               exPinned.removeAll([uid]).hasAll(incPinned.removeAll([uid])))) &&
+             (!('archivedBy' in changed) ||
+              (incArchived.removeAll([uid]).hasAll(exArchived.removeAll([uid])) &&
+               exArchived.removeAll([uid]).hasAll(incArchived.removeAll([uid]))));
+    }
+
     function isValidPublicProfile(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
@@ -396,6 +419,7 @@ service cloud.firestore {
              (!('lastMessageAt' in data) || (data.lastMessageAt is timestamp && data.lastMessageAt <= request.time)) &&
              (!('pinnedBy' in data) || isBoundedStringList(data.pinnedBy, 0, 20)) &&
              (!('archivedBy' in data) || isBoundedStringList(data.archivedBy, 0, 20)) &&
+             (!('deletedAtBy' in data) || (data.deletedAtBy is map && data.deletedAtBy.size() <= 20)) &&
              (!('typingUids' in data) || isBoundedStringList(data.typingUids, 0, 20)) &&
              (!('typingTimestamps' in data) || (data.typingTimestamps is map && data.typingTimestamps.size() <= 20)) &&
              (!('deliveredByUids' in data) || isBoundedStringList(data.deliveredByUids, 0, 20)) &&
@@ -1011,7 +1035,7 @@ service cloud.firestore {
                          'type', 'title', 'description', 'avatarData', 'inviteCode',
                          'memberUids', 'memberNames', 'adminUids', 'createdBy',
                          'lastMessageText', 'lastMessageType', 'lastMessageSenderId',
-                         'lastMessageAt', 'pinnedBy', 'archivedBy', 'typingUids',
+                         'lastMessageAt', 'pinnedBy', 'archivedBy', 'deletedAtBy', 'typingUids',
                          'typingTimestamps', 'deliveredByUids', 'readByUids',
                          'disappearingDurationSeconds', 'disappearingUpdatedBy', 'disappearingUpdatedAt',
                          'createdAt', 'updatedAt'
@@ -1060,7 +1084,13 @@ service cloud.firestore {
                              incoming().memberUids.size() == existing().memberUids.size() - 1 &&
                              incoming().diff(existing()).affectedKeys().hasOnly([
                                'memberUids', 'memberNames', 'adminUids', 'updatedAt'
-                             ]))
+                             ])) ||
+                            // Action 8: Any chat member hides/deletes this chat only for themselves
+                            isValidSelfChatDeleteUpdate(
+                              incoming(),
+                              existing(),
+                              incoming().diff(existing()).affectedKeys()
+                            )
                           )) ||
                          // Action 5: Group owner transfers ownership to an existing group member
                          (request.auth.uid == existing().createdBy &&
@@ -1087,10 +1117,8 @@ service cloud.firestore {
                        );
 
       allow delete: if isSignedIn() && isValidId(chatId) &&
-                       (
-                         request.auth.uid in existing().memberUids ||
-                         (isAdminRoleIn(['super_admin', 'admin', 'moderator']) && existing().type == 'group')
-                       );
+                       isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
+                       existing().type == 'group';
 
       // 4. Messages Subcollection (Denormalized memberUids + Parent Gate + Block Gate on create)
       match /messages/{messageId} {

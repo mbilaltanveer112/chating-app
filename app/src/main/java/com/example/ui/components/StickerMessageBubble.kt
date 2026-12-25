@@ -269,7 +269,7 @@ fun StickerMessageBubble(
     isGroup: Boolean,
     displayReplySender: String,
     modifier: Modifier = Modifier,
-    stickerSize: Dp = 148.dp
+    stickerSize: Dp = 156.dp
 ) {
     val context = LocalContext.current
     val builtInSticker = remember(msg.stickerKey) {

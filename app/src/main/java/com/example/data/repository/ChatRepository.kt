@@ -425,6 +425,45 @@ class ChatRepository(
         handleFirestoreError(e, OperationType.UPDATE, "public_profiles/${auth.currentUser?.uid}")
     }
 
+    suspend fun removeActiveSession(deviceKey: String): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        val safeKey = sanitizeDeviceKey(deviceKey)
+        db.collection("public_profiles").document(uid).update(
+            mapOf(
+                "activeSessions.$safeKey" to FieldValue.delete(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "public_profiles/${auth.currentUser?.uid}")
+    }
+
+    suspend fun signOutOtherSessions(currentDeviceId: String): Result<Int> = runCatching {
+        val uid = requireUserId()
+        val currentKey = sanitizeDeviceKey(currentDeviceId)
+        val publicRef = db.collection("public_profiles").document(uid)
+        val snap = publicRef.get().await()
+        @Suppress("UNCHECKED_CAST")
+        val rawSessions = (snap.get("activeSessions") as? Map<String, Any?>).orEmpty()
+        val toRemove = rawSessions.keys.filter { it != currentKey }
+        if (toRemove.isNotEmpty()) {
+            val updates = mutableMapOf<String, Any>(
+                "activeSessions.$currentKey" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            toRemove.forEach { key ->
+                updates["activeSessions.$key"] = FieldValue.delete()
+            }
+            publicRef.update(updates).await()
+        }
+        toRemove.size
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "public_profiles/${auth.currentUser?.uid}")
+    }
+
     suspend fun updateProfile(
         displayName: String,
         bio: String,
@@ -836,12 +875,19 @@ class ChatRepository(
     }
 
     suspend fun deleteChat(chatId: String): Result<Unit> = runCatching {
-        requireUserId()
-        db.collection("chats").document(chatId).delete().await()
+        val uid = requireUserId()
+        db.collection("chats").document(chatId).update(
+            mapOf(
+                "deletedAtBy.$uid" to FieldValue.serverTimestamp(),
+                "pinnedBy" to FieldValue.arrayRemove(uid),
+                "archivedBy" to FieldValue.arrayRemove(uid),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
         Unit
     }.onFailure { e ->
         if (e is CancellationException) throw e
-        handleFirestoreError(e, OperationType.DELETE, "chats/$chatId")
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId")
     }
 
     // --- Messages (Paginated: latest 30 first, older chunks on scroll up) ---

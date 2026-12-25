@@ -128,6 +128,7 @@ fun ChatThemeBottomSheet(
     initialTheme: ChatThemePreference,
     isDarkTheme: Boolean,
     onApplyTheme: (ChatThemePreference?) -> Unit,
+    onApplyToAllChats: ((ChatThemePreference?) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -474,6 +475,19 @@ fun ChatThemeBottomSheet(
                         .testTag("apply_chat_theme_button")
                 ) {
                     Text("Apply Theme", fontWeight = FontWeight.Bold)
+                }
+            }
+            if (onApplyToAllChats != null) {
+                TextButton(
+                    onClick = {
+                        onApplyToAllChats(if (draft.isDefault) null else draft)
+                        onDismiss()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("apply_theme_all_chats_button")
+                ) {
+                    Text("Apply this theme as default for all chats")
                 }
             }
         }

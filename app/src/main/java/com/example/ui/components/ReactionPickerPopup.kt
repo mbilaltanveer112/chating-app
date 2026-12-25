@@ -81,6 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -209,7 +210,7 @@ fun MessageReactionActionPopup(
                     stiffness = Spring.StiffnessMedium
                 )
             ),
-            exit = fadeOut()
+            exit = fadeOut() + scaleOut(targetScale = 0.90f)
         ) {
             Column(
                 horizontalAlignment = if (isFromMe) Alignment.End else Alignment.Start,
@@ -232,8 +233,21 @@ fun MessageReactionActionPopup(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val popupScope = rememberCoroutineScope()
-                        QUICK_REACTION_EMOJIS.forEach { emoji ->
+                        QUICK_REACTION_EMOJIS.forEachIndexed { idx, emoji ->
                             val isSelected = currentUserReaction == emoji
+                            val enterAnim = remember(emoji) { Animatable(0f) }
+                            LaunchedEffect(emoji, visible) {
+                                if (visible) {
+                                    delay(idx * 22L)
+                                    enterAnim.animateTo(
+                                        targetValue = 1f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                }
+                            }
                             val baseScale by animateFloatAsState(
                                 targetValue = if (isSelected) 1.12f else 1f,
                                 animationSpec = spring(
@@ -247,7 +261,13 @@ fun MessageReactionActionPopup(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(38.dp)
-                                    .scale(baseScale * tapPulse.value)
+                                    .graphicsLayer {
+                                        val s = baseScale * tapPulse.value * (0.65f + 0.35f * enterAnim.value)
+                                        scaleX = s
+                                        scaleY = s
+                                        alpha = enterAnim.value.coerceIn(0f, 1f)
+                                        translationY = (1f - enterAnim.value) * 14f
+                                    }
                                     .clip(CircleShape)
                                     .background(
                                         if (isSelected) MaterialTheme.colorScheme.primaryContainer

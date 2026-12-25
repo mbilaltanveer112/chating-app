@@ -66,9 +66,10 @@ class MongoAuthRepositoryTest {
         )
         val res = repo.loginWithUsername("bilal_ahmed", "Strong#Pass2026")
         assertTrue(res.isFailure)
-        assertTrue(
-            res.exceptionOrNull()?.message.orEmpty().contains("AUTH_BACKEND_BASE_URL")
-        )
+        val message = res.exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("temporarily unavailable", ignoreCase = true))
+        assertTrue(message.contains("Google Sign-In", ignoreCase = true))
+        assertFalse(message.contains("AUTH_BACKEND_BASE_URL"))
     }
 
     @Test

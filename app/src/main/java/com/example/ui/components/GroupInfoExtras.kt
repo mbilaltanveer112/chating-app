@@ -457,6 +457,7 @@ fun LeaveGroupDialog(
 @Composable
 fun JoinGroupByCodeDialog(
     onJoin: (String) -> Unit,
+    onScanQr: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var codeInput by remember { mutableStateOf("") }
@@ -503,6 +504,21 @@ fun JoinGroupByCodeDialog(
                         .fillMaxWidth()
                         .testTag("join_group_code_input")
                 )
+                if (onScanQr != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onScanQr()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("join_group_scan_qr_button")
+                    ) {
+                        Text("Scan Group QR Code")
+                    }
+                }
             }
         },
         confirmButton = {

@@ -16,10 +16,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -319,7 +319,7 @@ fun ScheduledMessagesQueueSheet(
                                     modifier = Modifier.testTag("scheduled_send_now_${entry.id}")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Send,
+                                        imageVector = Icons.AutoMirrored.Rounded.Send,
                                         contentDescription = "Send now",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
