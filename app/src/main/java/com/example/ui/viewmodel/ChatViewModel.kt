@@ -387,7 +387,10 @@ class ChatViewModel(
                         if (fsErr == null && error is CancellationException) throw error
                         val root = fsErr ?: error
                         Log.w(TAG, "Error observing messages for $id", root)
-                        val fallback = latestCachedByChat[id] ?: cachedForChat
+                        val currentDeletedAt = activeChat.value?.deletedAtFor(currentUserId)
+                        val fallback = (latestCachedByChat[id] ?: cachedForChat)?.filter {
+                            currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0
+                        }
                         if (!fallback.isNullOrEmpty()) {
                             emit(UiState.Success(fallback))
                         } else {

@@ -296,7 +296,11 @@ class ChatDeletionBehaviorTest {
             viewOnce: Boolean
         ): Result<String> = Result.success("msg_stub")
         override suspend fun markMessagesDelivered(chatId: String, messageIds: List<String>): Result<Unit> = Result.success(Unit)
-        override suspend fun markMessagesRead(chatId: String, messageIds: List<String>): Result<Unit> = Result.success(Unit)
+        override suspend fun markMessagesRead(
+            chatId: String,
+            messageIds: List<String>,
+            alsoRecordDeliveredTimestampIds: Set<String>
+        ): Result<Unit> = Result.success(Unit)
         override suspend fun markChatAsDelivered(chatId: String): Result<Unit> = Result.success(Unit)
         override suspend fun markChatAsRead(chatId: String): Result<Unit> = Result.success(Unit)
         override suspend fun setTyping(chatId: String, isTyping: Boolean): Result<Unit> = Result.success(Unit)
@@ -304,7 +308,13 @@ class ChatDeletionBehaviorTest {
         override suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> = Result.success(Unit)
         override suspend fun editMessage(chatId: String, messageId: String, newText: String, encryptedPayload: String?, wrappedKeys: Map<String, Map<String, String>>?): Result<Unit> = Result.success(Unit)
         override suspend fun purgeExpiredMessages(chatId: String, expiredMessageIds: List<String>): Result<Unit> = Result.success(Unit)
-        override suspend fun consumeViewOnceMessage(chatId: String, messageId: String, totalMemberCount: Int, currentOpenedCount: Int, memberUids: List<String>): Result<Boolean> = Result.success(false)
-        override suspend fun votePoll(chatId: String, message: ChatMessage, optionIndices: List<Int>): Result<Unit> = Result.success(Unit)
+        override suspend fun updateDisappearingTimer(
+            chatId: String,
+            memberUids: List<String>,
+            actorName: String,
+            durationSeconds: Long
+        ): Result<Unit> = Result.success(Unit)
+        override suspend fun consumeViewOnceMessage(chatId: String, messageId: String): Result<Boolean> = Result.success(false)
+        override suspend fun votePoll(chatId: String, messageId: String, selectedIndices: Set<Int>): Result<Unit> = Result.success(Unit)
     }
 }
