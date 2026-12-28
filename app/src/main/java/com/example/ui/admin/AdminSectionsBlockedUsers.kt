@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -73,7 +74,7 @@ private enum class BlockedFilterTab(val label: String, val backendStatus: String
 fun AdminBlockedUsersSection(
     currentAdminRole: AdminRole,
     blockedUsersState: AdminBlockedUsersUiState,
-    onRefresh: (search: String, status: String) -> Unit,
+    onRefresh: (search: String, status: String, page: Int) -> Unit,
     onSubmitReview: (
         blockerUid: String,
         targetUid: String,
@@ -84,6 +85,7 @@ fun AdminBlockedUsersSection(
 ) {
     var search by remember { mutableStateOf("") }
     var selectedTab by remember { mutableStateOf(BlockedFilterTab.ACTIVE) }
+    var currentPage by remember { mutableIntStateOf(1) }
     var reviewTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var reviewTargetLabel by remember { mutableStateOf("") }
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
@@ -142,7 +144,10 @@ fun AdminBlockedUsersSection(
                 subtitle = "Read-only oversight of user blocking relationships, history, and totals",
                 trailing = {
                     OutlinedButton(
-                        onClick = { onRefresh("", "all") },
+                        onClick = {
+                            currentPage = 1
+                            onRefresh(search, selectedTab.backendStatus, 1)
+                        },
                         modifier = Modifier.testTag("admin_blocked_refresh_button")
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh blocked users", modifier = Modifier.size(16.dp))
@@ -274,7 +279,7 @@ fun AdminBlockedUsersSection(
                             style = MaterialTheme.typography.bodySmall,
                             color = AdminTokens.TextSecondary
                         )
-                        OutlinedButton(onClick = { onRefresh(search, selectedTab.backendStatus) }) {
+                        OutlinedButton(onClick = { onRefresh(search, selectedTab.backendStatus, currentPage) }) {
                             Text("Retry")
                         }
                     }
@@ -345,6 +350,65 @@ fun AdminBlockedUsersSection(
                         } else {
                             items(filteredStats, key = { it.uid }) { stat ->
                                 UserBlockStatCard(stat = stat)
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    val pag = blockedUsersState.snapshot.pagination
+                    val activeHasMore = when (selectedTab) {
+                        BlockedFilterTab.ACTIVE -> pag.hasMoreActive
+                        BlockedFilterTab.TOTALS -> pag.hasMoreStats
+                        else -> pag.hasMoreHistory
+                    }
+                    val totalItems = when (selectedTab) {
+                        BlockedFilterTab.ACTIVE -> pag.totalActiveBlocks
+                        BlockedFilterTab.TOTALS -> pag.totalStats
+                        else -> pag.totalHistoryEvents
+                    }
+                    AdminPanelCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                enabled = pag.page > 1,
+                                onClick = {
+                                    val prev = (pag.page - 1).coerceAtLeast(1)
+                                    currentPage = prev
+                                    onRefresh(search, selectedTab.backendStatus, prev)
+                                },
+                                modifier = Modifier.testTag("admin_blocked_prev_page")
+                            ) {
+                                Text("Previous")
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "Page ${pag.page} • $totalItems record(s)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AdminTokens.TextPrimary
+                                )
+                                if (pag.scannedUsers > 0) {
+                                    Text(
+                                        text = "Scanned ${pag.scannedUsers} user(s)" +
+                                            if (pag.truncated) " (cap reached)" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (pag.truncated) AdminTokens.Amber else AdminTokens.TextMuted
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                enabled = activeHasMore,
+                                onClick = {
+                                    val next = pag.page + 1
+                                    currentPage = next
+                                    onRefresh(search, selectedTab.backendStatus, next)
+                                },
+                                modifier = Modifier.testTag("admin_blocked_next_page")
+                            ) {
+                                Text("Next")
                             }
                         }
                     }

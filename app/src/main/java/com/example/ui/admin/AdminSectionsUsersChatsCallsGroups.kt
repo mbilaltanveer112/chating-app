@@ -2,6 +2,8 @@ package com.example.ui.admin
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,7 +49,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AdminAnalyticsCalculator
+import com.example.data.model.AdminChatListItem
 import com.example.data.model.AdminChatSummary
+import com.example.data.model.AdminChatsPage
 import com.example.data.model.AdminRole
 import com.example.data.model.AdminUserBlockStat
 import com.example.data.model.CallSession
@@ -55,6 +59,7 @@ import com.example.data.model.CallStatus
 import com.example.data.model.ChatRoom
 import com.example.data.model.E2EE_ADMIN_CONTENT_NOTICE
 import com.example.data.model.PublicProfile
+import com.google.firebase.Timestamp
 import com.example.data.model.UserModerationRecord
 import com.example.data.model.UserReport
 import com.example.data.model.formatCallDuration
@@ -62,6 +67,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AdminUsersSection(
     currentAdminUid: String,
@@ -218,7 +224,10 @@ fun AdminUsersSection(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(onClick = { inspectTarget = profile }) {
                             Text("View Profile")
                         }
@@ -234,12 +243,34 @@ fun AdminUsersSection(
                                     Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Text(" Reactivate")
                                 }
+                            } else if (mod?.isFlagged == true) {
+                                OutlinedButton(
+                                    onClick = {
+                                        actionReason = ""
+                                        actionTarget = profile to "active"
+                                    },
+                                    modifier = Modifier.testTag("admin_user_clear_flag_${profile.userId}")
+                                ) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Text(" Clear Flag")
+                                }
+                                Button(
+                                    onClick = {
+                                        actionReason = ""
+                                        actionTarget = profile to "suspended"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AdminTokens.Rose)
+                                ) {
+                                    Icon(Icons.Rounded.Block, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Text(" Suspend")
+                                }
                             } else {
                                 OutlinedButton(
                                     onClick = {
                                         actionReason = ""
                                         actionTarget = profile to "flagged"
-                                    }
+                                    },
+                                    modifier = Modifier.testTag("admin_user_flag_${profile.userId}")
                                 ) {
                                     Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Text(" Flag")
@@ -362,6 +393,10 @@ fun AdminUsersSection(
 fun AdminMessagesChatsSection(
     chats: List<ChatRoom>,
     reports: List<UserReport>,
+    paginatedChats: AdminChatsPage = AdminChatsPage(),
+    paginatedChatsLoading: Boolean = false,
+    isBackendConfigured: Boolean = false,
+    onSearchServerChats: ((search: String, reset: Boolean) -> Unit)? = null,
     onInspectChatSummary: (suspend (ChatRoom) -> AdminChatSummary)? = null,
     onOpenReportInModeration: () -> Unit
 ) {
@@ -397,6 +432,10 @@ fun AdminMessagesChatsSection(
         reports.filter { it.chatId.isNotBlank() || it.messagePreview.isNotBlank() }
     }
 
+    val useServerPaginated = isBackendConfigured &&
+        onSearchServerChats != null &&
+        (paginatedChats.scannedCount > 0 || paginatedChats.chats.isNotEmpty() || paginatedChatsLoading)
+
     val filteredChats = remember(chats, search) {
         val q = search.trim().lowercase(Locale.US)
         if (q.isEmpty()) chats
@@ -407,6 +446,8 @@ fun AdminMessagesChatsSection(
                 room.memberNames.values.any { it.lowercase(Locale.US).contains(q) }
         }
     }
+
+    val displayedCount = if (useServerPaginated) paginatedChats.chats.size else chats.size
 
     LazyColumn(
         modifier = Modifier
@@ -454,7 +495,7 @@ fun AdminMessagesChatsSection(
                 FilterChip(
                     selected = tab == "metadata",
                     onClick = { tab = "metadata" },
-                    label = { Text("Chat Metadata (${chats.size})") }
+                    label = { Text("Chat Metadata ($displayedCount)") }
                 )
                 FilterChip(
                     selected = tab == "reported_evidence",
@@ -466,18 +507,93 @@ fun AdminMessagesChatsSection(
 
         if (tab == "metadata") {
             item {
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = { Text("Search participants, group title, or chat ID...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = { Text("Search participants, group title, or chat ID...") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("admin_chats_search")
+                    )
+                    if (isBackendConfigured && onSearchServerChats != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (paginatedChats.scannedCount > 0) {
+                                    "Scanned ${paginatedChats.scannedCount} chat(s)" +
+                                        if (paginatedChats.hasMore) " • more available" else ""
+                                } else {
+                                    "Search all conversations on server"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AdminTokens.TextMuted,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = { onSearchServerChats(search, true) },
+                                enabled = !paginatedChatsLoading,
+                                modifier = Modifier.testTag("admin_chats_search_server")
+                            ) {
+                                Text("Search All")
+                            }
+                        }
+                    }
+                }
             }
 
-            if (filteredChats.isEmpty()) {
+            if (useServerPaginated) {
+                if (paginatedChatsLoading && paginatedChats.chats.isEmpty()) {
+                    item {
+                        AdminPanelCard {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Text("Searching conversations...", color = AdminTokens.TextSecondary)
+                            }
+                        }
+                    }
+                } else if (paginatedChats.chats.isEmpty()) {
+                    item {
+                        AdminPanelCard {
+                            Text("No conversations match your search.", color = AdminTokens.TextMuted)
+                        }
+                    }
+                } else {
+                    items(paginatedChats.chats, key = { it.chatId }) { item ->
+                        AdminServerChatMetadataCard(
+                            item = item,
+                            dateFmt = dateFmt,
+                            onInspect = {
+                                inspectedSummary = null
+                                inspectedRoom = item.toMetadataChatRoom()
+                            }
+                        )
+                    }
+                    if (paginatedChats.hasMore) {
+                        item {
+                            OutlinedButton(
+                                onClick = { onSearchServerChats?.invoke(search, false) },
+                                enabled = !paginatedChatsLoading,
+                                modifier = Modifier.fillMaxWidth().testTag("admin_chats_load_more")
+                            ) {
+                                if (paginatedChatsLoading) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text(" Loading...")
+                                } else {
+                                    Text("Load More Conversations")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (filteredChats.isEmpty()) {
                 item {
                     AdminPanelCard {
                         Text("No conversations match your search.", color = AdminTokens.TextMuted)
@@ -658,7 +774,10 @@ fun AdminMessagesChatsSection(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text("Created: $createdStr • Last activity: $lastActStr", style = MaterialTheme.typography.bodySmall)
-                    Text("Encryption Status: Server-Managed Encryption (TLS + AES-256-GCM at rest)", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "Encryption Status: End-to-End Encrypted (zero-knowledge; admin decryption blocked)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     Text("Disappearing Timer: ${room.disappearingOption.shortLabel}", style = MaterialTheme.typography.bodySmall)
                 }
             },
@@ -667,6 +786,78 @@ fun AdminMessagesChatsSection(
             }
         )
     }
+}
+
+@Composable
+private fun AdminServerChatMetadataCard(
+    item: AdminChatListItem,
+    dateFmt: SimpleDateFormat,
+    onInspect: () -> Unit
+) {
+    val isGroup = item.type.equals("group", ignoreCase = true)
+    val participants = item.participants.joinToString(", ") { p ->
+        p.displayName.ifBlank { p.username.ifBlank { p.uid.take(10) } }
+    }
+    val lastAct = item.lastActivityEpochMs.takeIf { it > 0L }?.let { dateFmt.format(Date(it)) }
+        ?: item.createdAtEpochMs.takeIf { it > 0L }?.let { dateFmt.format(Date(it)) }
+        ?: "Pending"
+    AdminPanelCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isGroup) item.title.ifBlank { "Untitled Group" } else "Direct Conversation",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = AdminTokens.TextPrimary
+                )
+                Text(
+                    text = "ID: ${item.chatId} • Last activity: $lastAct",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AdminTokens.TextMuted,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            AdminStatusPill(
+                label = if (isGroup) "Group (${item.participantCount})" else "Direct (${item.participantCount})",
+                color = if (isGroup) AdminTokens.AccentIndigo else AdminTokens.AccentCyan
+            )
+        }
+        Text(
+            text = "Participants: ${participants.ifBlank { "${item.participantCount} member(s)" }} • ${item.messageCount} msg(s)",
+            style = MaterialTheme.typography.bodySmall,
+            color = AdminTokens.TextSecondary
+        )
+        Text(
+            text = E2EE_ADMIN_CONTENT_NOTICE,
+            style = MaterialTheme.typography.labelSmall,
+            color = AdminTokens.TextMuted
+        )
+        OutlinedButton(
+            onClick = onInspect,
+            modifier = Modifier.testTag("admin_chat_inspect_${item.chatId}")
+        ) {
+            Icon(Icons.Rounded.EnhancedEncryption, contentDescription = null, modifier = Modifier.size(16.dp))
+            Text(" Inspect Metadata")
+        }
+    }
+}
+
+private fun AdminChatListItem.toMetadataChatRoom(): ChatRoom {
+    val names = participants.associate { p ->
+        p.uid to p.displayName.ifBlank { p.username.ifBlank { p.uid.take(10) } }
+    }
+    return ChatRoom(
+        id = chatId,
+        type = type,
+        title = title,
+        memberUids = participants.map { it.uid },
+        memberNames = names,
+        createdAt = createdAtEpochMs.takeIf { it > 0L }?.let { Timestamp(Date(it)) },
+        lastMessageAt = lastActivityEpochMs.takeIf { it > 0L }?.let { Timestamp(Date(it)) }
+    )
 }
 
 @Composable

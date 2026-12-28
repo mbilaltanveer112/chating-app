@@ -78,15 +78,14 @@ enum class AdminRole(
  */
 object AdminClaimsParser {
     fun resolveRoleFromClaims(claims: Map<String, Any?>): AdminRole? {
-        val explicitAdminFlag = claims["admin"] as? Boolean
-        if (explicitAdminFlag == false) return null
+        if ((claims["admin"] as? Boolean) != true) return null
 
         val rawRole = (claims["adminRole"] as? String)
             ?: (claims["role"] as? String)
         val parsedRole = AdminRole.fromWireOrNull(rawRole)
         if (parsedRole != null) return parsedRole
 
-        return if (explicitAdminFlag == true) AdminRole.ADMIN else null
+        return AdminRole.ADMIN
     }
 
     fun resolveEffectiveAdminRole(
@@ -96,13 +95,16 @@ object AdminClaimsParser {
         adminDocStatus: String?,
         adminDocRole: String?
     ): AdminRole? {
-        if ((claims["admin"] as? Boolean) == false) return null
+        if ((claims["admin"] as? Boolean) != true) return null
         val claimRole = resolveRoleFromClaims(claims) ?: return null
-        if (adminDocExists && (adminDocActive == false || adminDocStatus?.lowercase(Locale.US) == "suspended")) {
+        if (!adminDocExists) return null
+        if (adminDocActive != true) return null
+        val normalizedStatus = adminDocStatus?.trim()?.lowercase(Locale.US).orEmpty()
+        if (normalizedStatus.isNotEmpty() && normalizedStatus != "active") {
             return null
         }
-        val docRole = if (adminDocExists) AdminRole.fromWireOrNull(adminDocRole) else null
-        return docRole ?: claimRole
+        val docRole = AdminRole.fromWireOrNull(adminDocRole) ?: return null
+        return if (docRole == claimRole) docRole else null
     }
 }
 
@@ -123,10 +125,10 @@ enum class AdminSection(val title: String) {
 }
 
 const val SERVER_MANAGED_ADMIN_NOTICE =
-    "Server-managed encryption (TLS in transit + AES-256-GCM at rest). Full message inspection is restricted to verified Super Admin accounts and is audit logged."
+    "Strict zero-knowledge end-to-end encryption is enforced. Administrators can view metadata only and cannot decrypt private messages, media, or encryption keys."
 
 const val E2EE_ADMIN_CONTENT_NOTICE =
-    "Full message inspection is restricted to verified Super Admin accounts."
+    "Private messages are end-to-end encrypted. Administrators can inspect metadata only and cannot decrypt private message content."
 
 data class AdminBlockedUserEntry(
     val id: String = "",
@@ -176,10 +178,24 @@ data class AdminBlockedUsersSummary(
     val uniqueBlockedUsers: Int = 0
 )
 
+data class AdminBlockedUsersPagination(
+    val page: Int = 1,
+    val pageSize: Int = 50,
+    val totalActiveBlocks: Int = 0,
+    val totalHistoryEvents: Int = 0,
+    val totalStats: Int = 0,
+    val hasMoreActive: Boolean = false,
+    val hasMoreHistory: Boolean = false,
+    val hasMoreStats: Boolean = false,
+    val scannedUsers: Int = 0,
+    val truncated: Boolean = false
+)
+
 data class AdminBlockedUsersSnapshot(
     val activeBlocks: List<AdminBlockedUserEntry> = emptyList(),
     val historyEvents: List<AdminBlockHistoryEntry> = emptyList(),
     val userBlockStats: List<AdminUserBlockStat> = emptyList(),
+    val pagination: AdminBlockedUsersPagination = AdminBlockedUsersPagination(),
     val summary: AdminBlockedUsersSummary = AdminBlockedUsersSummary(),
     val generatedAtEpochMs: Long = 0L
 )
@@ -206,8 +222,8 @@ data class AdminChatSummary(
     val messageCount: Long? = null,
     val createdAtEpochMs: Long = 0L,
     val lastActivityEpochMs: Long = 0L,
-    val encryptionStatus: String = "server_managed_encryption",
-    val contentNotice: String = SERVER_MANAGED_ADMIN_NOTICE
+    val encryptionStatus: String = "end_to_end_encrypted",
+    val contentNotice: String = E2EE_ADMIN_CONTENT_NOTICE
 )
 
 data class AdminChatListItem(
@@ -220,8 +236,32 @@ data class AdminChatListItem(
     val lastMessageType: String = "text",
     val lastActivityEpochMs: Long = 0L,
     val createdAtEpochMs: Long = 0L,
-    val encryptionStatus: String = "server_managed_encryption"
+    val encryptionStatus: String = "end_to_end_encrypted"
 )
+
+data class AdminChatsPage(
+    val chats: List<AdminChatListItem> = emptyList(),
+    val totalMatched: Int = 0,
+    val scannedCount: Int = 0,
+    val hasMore: Boolean = false,
+    val nextCursor: String? = null
+)
+
+data class AdminWhitelistEntry(
+    val entryId: String = "",
+    val email: String = "",
+    val uid: String = "",
+    val displayName: String = "",
+    val role: String = AdminRole.MODERATOR.wireValue,
+    val active: Boolean = true,
+    val notes: String = "",
+    val addedByUid: String = "",
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L
+) {
+    val roleEnum: AdminRole get() = AdminRole.fromWire(role)
+    val identifier: String get() = email.ifBlank { uid.ifBlank { entryId } }
+}
 
 data class AdminInspectedMessage(
     val messageId: String = "",
@@ -330,7 +370,7 @@ data class AdminAppSettings(
     val maxGroupSize: Int = 20,
     val defaultDisappearingSeconds: Long = 0L,
     val communityGuidelines: String = "Respect privacy, prohibit spam, harassment, impersonation, and malicious links.",
-    val privacyPolicy: String = "Messages use server-managed encryption (TLS in transit and AES-256-GCM at rest). Verified Super Admins can access message content for moderation and security with full audit logging.",
+    val privacyPolicy: String = "Private messages use client-side end-to-end encryption (X3DH + AES-GCM). Administrators can view metadata and user-submitted reports only; they cannot decrypt private messages, media, or encryption keys.",
     val termsOfService: String = "Use PulseChat responsibly. Accounts violating safety policies may be suspended.",
     val updatedByUid: String = "",
     val updatedByName: String = "",
@@ -346,6 +386,8 @@ data class AdminAnnouncement(
     val targetGroupId: String = "",
     val targetUserIds: List<String> = emptyList(),
     val status: String = "draft",
+    val deliveryPending: Boolean = false,
+    val deliveryNote: String = "",
     val scheduledAtEpochMs: Long = 0L,
     val sentCount: Int = 0,
     val failedCount: Int = 0,

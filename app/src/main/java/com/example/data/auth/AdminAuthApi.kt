@@ -78,6 +78,8 @@ data class AdminBroadcastResponseDto(
     @field:Json(name = "ok") val ok: Boolean = false,
     @field:Json(name = "announcementId") val announcementId: String = "",
     @field:Json(name = "status") val status: String = "sent",
+    @field:Json(name = "deliveryPending") val deliveryPending: Boolean = false,
+    @field:Json(name = "deliveryNote") val deliveryNote: String = "",
     @field:Json(name = "sentCount") val sentCount: Int = 0,
     @field:Json(name = "failedCount") val failedCount: Int = 0,
     @field:Json(name = "recipientCount") val recipientCount: Int = 0
@@ -119,6 +121,50 @@ data class AdminSingleRoleResponseDto(
 data class AdminRevokeRoleResponseDto(
     @field:Json(name = "ok") val ok: Boolean = false,
     @field:Json(name = "revokedUid") val revokedUid: String = ""
+)
+
+data class AdminWhitelistEntryDto(
+    @field:Json(name = "entryId") val entryId: String = "",
+    @field:Json(name = "email") val email: String = "",
+    @field:Json(name = "uid") val uid: String = "",
+    @field:Json(name = "displayName") val displayName: String = "",
+    @field:Json(name = "role") val role: String = "moderator",
+    @field:Json(name = "active") val active: Boolean = true,
+    @field:Json(name = "notes") val notes: String = "",
+    @field:Json(name = "addedByUid") val addedByUid: String = "",
+    @field:Json(name = "createdAtEpochMs") val createdAtEpochMs: Long = 0L,
+    @field:Json(name = "updatedAtEpochMs") val updatedAtEpochMs: Long = 0L
+)
+
+data class AdminWhitelistListResponseDto(
+    @field:Json(name = "ok") val ok: Boolean = false,
+    @field:Json(name = "entries") val entries: List<AdminWhitelistEntryDto> = emptyList()
+)
+
+data class AdminWhitelistSingleResponseDto(
+    @field:Json(name = "ok") val ok: Boolean = false,
+    @field:Json(name = "entry") val entry: AdminWhitelistEntryDto? = null
+)
+
+data class AdminCreateWhitelistRequestDto(
+    @field:Json(name = "email") val email: String = "",
+    @field:Json(name = "uid") val uid: String = "",
+    @field:Json(name = "displayName") val displayName: String = "",
+    @field:Json(name = "role") val role: String = "moderator",
+    @field:Json(name = "active") val active: Boolean = true,
+    @field:Json(name = "notes") val notes: String = ""
+)
+
+data class AdminUpdateWhitelistRequestDto(
+    @field:Json(name = "role") val role: String? = null,
+    @field:Json(name = "active") val active: Boolean? = null,
+    @field:Json(name = "displayName") val displayName: String? = null,
+    @field:Json(name = "notes") val notes: String? = null
+)
+
+data class AdminDeleteWhitelistResponseDto(
+    @field:Json(name = "ok") val ok: Boolean = false,
+    @field:Json(name = "deletedEntryId") val deletedEntryId: String = ""
 )
 
 data class AdminBlockedUserEntryDto(
@@ -167,11 +213,25 @@ data class AdminBlockedUsersSummaryDto(
     @field:Json(name = "uniqueBlockedUsers") val uniqueBlockedUsers: Int = 0
 )
 
+data class AdminBlockedUsersPaginationDto(
+    @field:Json(name = "page") val page: Int = 1,
+    @field:Json(name = "pageSize") val pageSize: Int = 50,
+    @field:Json(name = "totalActiveBlocks") val totalActiveBlocks: Int = 0,
+    @field:Json(name = "totalHistoryEvents") val totalHistoryEvents: Int = 0,
+    @field:Json(name = "totalStats") val totalStats: Int = 0,
+    @field:Json(name = "hasMoreActive") val hasMoreActive: Boolean = false,
+    @field:Json(name = "hasMoreHistory") val hasMoreHistory: Boolean = false,
+    @field:Json(name = "hasMoreStats") val hasMoreStats: Boolean = false,
+    @field:Json(name = "scannedUsers") val scannedUsers: Int = 0,
+    @field:Json(name = "truncated") val truncated: Boolean = false
+)
+
 data class AdminBlockedUsersResponseDto(
     @field:Json(name = "ok") val ok: Boolean = false,
     @field:Json(name = "activeBlocks") val activeBlocks: List<AdminBlockedUserEntryDto> = emptyList(),
     @field:Json(name = "historyEvents") val historyEvents: List<AdminBlockHistoryEntryDto> = emptyList(),
     @field:Json(name = "userBlockStats") val userBlockStats: List<AdminUserBlockStatDto> = emptyList(),
+    @field:Json(name = "pagination") val pagination: AdminBlockedUsersPaginationDto = AdminBlockedUsersPaginationDto(),
     @field:Json(name = "summary") val summary: AdminBlockedUsersSummaryDto = AdminBlockedUsersSummaryDto(),
     @field:Json(name = "generatedAtEpochMs") val generatedAtEpochMs: Long = 0L
 )
@@ -207,7 +267,7 @@ data class AdminChatSummaryResponseDto(
     @field:Json(name = "messageCount") val messageCount: Long = 0L,
     @field:Json(name = "createdAtEpochMs") val createdAtEpochMs: Long = 0L,
     @field:Json(name = "lastActivityEpochMs") val lastActivityEpochMs: Long = 0L,
-    @field:Json(name = "encryptionStatus") val encryptionStatus: String = "server_managed_encryption",
+    @field:Json(name = "encryptionStatus") val encryptionStatus: String = "end_to_end_encrypted",
     @field:Json(name = "contentNotice") val contentNotice: String = ""
 )
 
@@ -221,14 +281,18 @@ data class AdminChatListItemDto(
     @field:Json(name = "lastMessageType") val lastMessageType: String = "text",
     @field:Json(name = "lastActivityEpochMs") val lastActivityEpochMs: Long = 0L,
     @field:Json(name = "createdAtEpochMs") val createdAtEpochMs: Long = 0L,
-    @field:Json(name = "encryptionStatus") val encryptionStatus: String = "server_managed_encryption"
+    @field:Json(name = "encryptionStatus") val encryptionStatus: String = "end_to_end_encrypted"
 )
 
 data class AdminChatsListResponseDto(
     @field:Json(name = "ok") val ok: Boolean = false,
     @field:Json(name = "chats") val chats: List<AdminChatListItemDto> = emptyList(),
     @field:Json(name = "totalMatched") val totalMatched: Int = 0,
-    @field:Json(name = "serverManagedEncryptionConfigured") val serverManagedEncryptionConfigured: Boolean = false
+    @field:Json(name = "scannedCount") val scannedCount: Int = 0,
+    @field:Json(name = "hasMore") val hasMore: Boolean = false,
+    @field:Json(name = "nextCursor") val nextCursor: String? = null,
+    @field:Json(name = "encryptionStatus") val encryptionStatus: String = "end_to_end_encrypted",
+    @field:Json(name = "contentNotice") val contentNotice: String = ""
 )
 
 data class AdminInspectedMessageDto(
@@ -351,11 +415,35 @@ interface AdminAuthApi {
         @Path("uid") uid: String
     ): AdminRevokeRoleResponseDto
 
+    @GET("admin/whitelist")
+    suspend fun listAdminWhitelist(@Header("Authorization") bearerToken: String): AdminWhitelistListResponseDto
+
+    @POST("admin/whitelist")
+    suspend fun createWhitelistEntry(
+        @Header("Authorization") bearerToken: String,
+        @Body body: AdminCreateWhitelistRequestDto
+    ): AdminWhitelistSingleResponseDto
+
+    @PATCH("admin/whitelist/{entryId}")
+    suspend fun updateWhitelistEntry(
+        @Header("Authorization") bearerToken: String,
+        @Path("entryId") entryId: String,
+        @Body body: AdminUpdateWhitelistRequestDto
+    ): AdminWhitelistSingleResponseDto
+
+    @DELETE("admin/whitelist/{entryId}")
+    suspend fun deleteWhitelistEntry(
+        @Header("Authorization") bearerToken: String,
+        @Path("entryId") entryId: String
+    ): AdminDeleteWhitelistResponseDto
+
     @GET("admin/blocked-users")
     suspend fun getBlockedUsers(
         @Header("Authorization") bearerToken: String,
         @Query("search") search: String = "",
-        @Query("status") status: String = "all"
+        @Query("status") status: String = "all",
+        @Query("page") page: Int = 1,
+        @Query("pageSize") pageSize: Int = 50
     ): AdminBlockedUsersResponseDto
 
     @POST("admin/blocked-users/review")
@@ -375,7 +463,8 @@ interface AdminAuthApi {
         @Header("Authorization") bearerToken: String,
         @Query("search") search: String = "",
         @Query("type") type: String = "all",
-        @Query("limit") limit: Int = 50
+        @Query("limit") limit: Int = 40,
+        @Query("cursor") cursor: String? = null
     ): AdminChatsListResponseDto
 
     @GET("admin/chats/{chatId}/messages")

@@ -520,6 +520,10 @@
         "readTimestamps": { "type": "object" },
         "reactions": { "type": "object" },
         "deleted": { "type": "boolean" },
+        "deletedForUids": {
+          "type": "array",
+          "description": "Participant UIDs who hid this message only for themselves via Delete for Me."
+        },
         "isEncrypted": { "type": "boolean" },
         "encryptionVersion": { "type": "integer" },
         "encryptedPayload": { "type": "string" },

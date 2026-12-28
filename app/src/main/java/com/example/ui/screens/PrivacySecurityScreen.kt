@@ -190,7 +190,7 @@ fun PrivacySecurityScreen(
                     Column {
                         Text("Privacy & Security", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Server-managed encryption, locks & protection",
+                            text = "End-to-end encryption, locks & protection",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -233,7 +233,7 @@ fun PrivacySecurityScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Server-Managed Encryption Active",
+                            text = "End-to-End Encryption Active",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -246,8 +246,8 @@ fun PrivacySecurityScreen(
                 }
             }
 
-            // 1. Encryption & Admin Access (Honest Disclosure)
-            SecuritySectionCard(title = "Encryption & Admin Access") {
+            // 1. Encryption & Privacy Architecture
+            SecuritySectionCard(title = "Encryption & Privacy") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -260,63 +260,25 @@ fun PrivacySecurityScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.EnhancedEncryption,
-                            contentDescription = "Server-managed encryption",
+                            contentDescription = "End-to-end encryption",
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Account-Protected Encryption",
+                            text = "Zero-Knowledge End-to-End Encryption",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
-                        text = "Your messages are protected while sending and while stored. " +
-                            "When standard server protection is active, authorized safety admins can review content for moderation and security, and every review is logged.",
+                        text = "Private messages are protected with client-side keys (X3DH + AES-GCM). Administrators cannot decrypt your private messages, media attachments, or encryption keys. Only metadata and message excerpts you explicitly attach to safety reports are visible to moderators.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    val consentLabel = when (privacySettings.migrationConsentStatus) {
-                        "accepted" -> "Accepted — older messages can be upgraded"
-                        "declined" -> "Declined — older messages stay as they are"
-                        else -> "Pending your decision"
-                    }
                     Text(
-                        text = "Older message upgrade preference: $consentLabel",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = "Your existing encryption keys and older message history remain preserved without automatic migration.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                onUpdatePrivacySettings {
-                                    it.copy(
-                                        e2eeEnabled = false,
-                                        encryptionPolicyVersion = "server_managed_v1",
-                                        migrationConsentStatus = "declined"
-                                    )
-                                }
-                            },
-                            modifier = Modifier.testTag("btn_decline_migration_consent")
-                        ) {
-                            Text("Keep As-Is")
-                        }
-                        Button(
-                            onClick = {
-                                onUpdatePrivacySettings {
-                                    it.copy(
-                                        e2eeEnabled = false,
-                                        encryptionPolicyVersion = "server_managed_v1",
-                                        adminAccessDisclosureAcceptedAtEpochMs = System.currentTimeMillis(),
-                                        migrationConsentStatus = "accepted"
-                                    )
-                                }
-                            },
-                            modifier = Modifier.testTag("btn_accept_migration_consent")
-                        ) {
-                            Text("Accept & Upgrade")
-                        }
-                    }
                 }
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SecurityNavRow(

@@ -106,6 +106,11 @@ data class ArchiveUndoPrompt(
     val restoreArchivedState: Boolean
 )
 
+data class DeleteUndoPrompt(
+    val message: String,
+    val chatId: String
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class PulseChatViewModel(
     private val chatRepository: ChatRepository,
@@ -187,6 +192,12 @@ class PulseChatViewModel(
 
     private val _archiveUndoEvents = MutableSharedFlow<ArchiveUndoPrompt>(extraBufferCapacity = 8)
     val archiveUndoEvents = _archiveUndoEvents.asSharedFlow()
+
+    private val _deleteUndoEvents = MutableSharedFlow<DeleteUndoPrompt>(extraBufferCapacity = 8)
+    val deleteUndoEvents = _deleteUndoEvents.asSharedFlow()
+
+    private val _pendingDeleteChatIds = MutableStateFlow<Set<String>>(emptySet())
+    private val pendingDeleteJobs = mutableMapOf<String, Job>()
 
     private val _deviceId = MutableStateFlow("")
     val deviceId: StateFlow<String> = _deviceId.asStateFlow()
@@ -474,11 +485,14 @@ class PulseChatViewModel(
     val chats: StateFlow<UiState<List<ChatRoom>>> = combine(
         allObservedChats,
         chatLockConfig,
-        blockedUserIds
-    ) { chatsState, lockConfig, blockedIds ->
+        blockedUserIds,
+        _pendingDeleteChatIds
+    ) { chatsState, lockConfig, blockedIds, pendingDeleteIds ->
         when (chatsState) {
             is UiState.Success -> {
-                val visibleRooms = chatsState.data.filterNot { it.isDeletedFor(currentUserId) }
+                val visibleRooms = chatsState.data.filterNot {
+                    pendingDeleteIds.contains(it.id) || it.isDeletedFor(currentUserId)
+                }
                 maybeNotifyIncomingMessages(visibleRooms, lockConfig.lockedChatIds.toSet(), blockedIds)
                 acknowledgeIncomingDeliveries(visibleRooms, blockedIds)
                 UiState.Success(visibleRooms)
@@ -593,6 +607,7 @@ class PulseChatViewModel(
 
                     val liveMessages = rawMessages.filter {
                         !it.isExpired(now) &&
+                            !it.isDeletedFor(currentUserId) &&
                             (deletedAt == null || it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0)
                     }
                     val pendingServerMsgs = if (serverMessageRepository.isConfigured()) {
@@ -2344,6 +2359,18 @@ class PulseChatViewModel(
         }
     }
 
+    fun deleteMessageForMe(chatId: String, messageId: String) {
+        viewModelScope.launch {
+            chatRepository.deleteMessageForMe(chatId, messageId)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Message deleted for you")
+                }
+                .onFailure { e ->
+                    _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to delete message for you")
+                }
+        }
+    }
+
     fun togglePinChat(chat: ChatRoom) {
         viewModelScope.launch {
             chatRepository.togglePinChat(chat.id, chat.isPinnedBy(currentUserId))
@@ -2432,19 +2459,48 @@ class PulseChatViewModel(
         }
     }
 
-    fun deleteChat(chatId: String) {
+    fun deleteChat(chatId: String, chatTitle: String = "") {
+        if (chatId.isBlank()) return
+        if (_selectedChatId.value == chatId) {
+            _selectedChatId.value = null
+        }
+        notifiedMessageTimestamps.remove(chatId)
+        pendingDeleteJobs.remove(chatId)?.cancel()
+        _pendingDeleteChatIds.update { it + chatId }
+        val job = viewModelScope.launch {
+            delay(DELETE_UNDO_FALLBACK_TIMEOUT_MS)
+            commitPendingDelete(chatId)
+        }
+        pendingDeleteJobs[chatId] = job
+        val label = if (chatTitle.isNotBlank()) "Deleted \"$chatTitle\"" else "Chat deleted"
+        _deleteUndoEvents.tryEmit(DeleteUndoPrompt(message = label, chatId = chatId))
+    }
+
+    fun undoDeleteChat(chatId: String) {
+        if (chatId.isBlank()) return
+        pendingDeleteJobs.remove(chatId)?.cancel()
+        val wasPending = _pendingDeleteChatIds.value.contains(chatId)
+        _pendingDeleteChatIds.update { it - chatId }
+        if (wasPending) {
+            _snackbarEvents.tryEmit("Chat restored")
+        }
+    }
+
+    fun commitPendingDelete(chatId: String) {
+        if (chatId.isBlank()) return
+        val pendingJob = pendingDeleteJobs.remove(chatId)
+        val wasPending = _pendingDeleteChatIds.value.contains(chatId)
+        if (pendingJob == null && !wasPending) return
+        pendingJob?.cancel()
         viewModelScope.launch {
-            if (_selectedChatId.value == chatId) {
-                _selectedChatId.value = null
-            }
             _cachedMessagesByChat.update { it - chatId }
-            notifiedMessageTimestamps.remove(chatId)
             ChatViewModel.evictSharedChatCache(currentUserId, chatId)
             chatRepository.deleteChat(chatId)
                 .onSuccess {
-                    _snackbarEvents.tryEmit("Chat deleted from your list")
+                    _pendingDeleteChatIds.update { it - chatId }
                 }
                 .onFailure { e ->
+                    _pendingDeleteChatIds.update { it - chatId }
                     _snackbarEvents.tryEmit(e.localizedMessage ?: "Failed to delete chat")
                 }
         }
@@ -2765,6 +2821,7 @@ class PulseChatViewModel(
         private const val STOP_TIMEOUT_MILLIS = 5000L
         private const val TYPING_IDLE_TIMEOUT_MS = 3000L
         private const val TYPING_HEARTBEAT_INTERVAL_MS = 3500L
+        private const val DELETE_UNDO_FALLBACK_TIMEOUT_MS = 12_000L
 
         fun provideFactory(
             context: Context,

@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
@@ -51,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -330,6 +332,7 @@ internal fun ChatRoomListItem(
     isLocked: Boolean,
     isMuted: Boolean = false,
     draftText: String = "",
+    clearedAtMs: Long = 0L,
     isDarkTheme: Boolean,
     themeSpec: String?,
     typingClockMs: Long,
@@ -341,6 +344,7 @@ internal fun ChatRoomListItem(
     onToggleLock: (ChatRoom) -> Unit,
     onToggleMute: (ChatRoom) -> Unit,
     onCustomizeTheme: (ChatRoom) -> Unit,
+    onClearChat: (ChatRoom) -> Unit = {},
     onDeleteChat: (ChatRoom) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -385,7 +389,9 @@ internal fun ChatRoomListItem(
     val roomTitle = room.displayTitleFor(currentUserId)
     val isPinned = room.isPinnedBy(currentUserId)
     val isArchived = room.isArchivedBy(currentUserId)
-    val isUnread = room.isUnreadFor(currentUserId)
+    val isLocallyCleared = clearedAtMs > 0L &&
+        (room.lastMessageAt?.toDate()?.time?.let { it <= clearedAtMs } ?: true)
+    val isUnread = !isLocallyCleared && room.isUnreadFor(currentUserId)
     val roomTheme = remember(themeSpec) { ChatThemePreference.fromWireString(themeSpec) }
     val roomAccent = if (roomTheme.accent == ChatAccentOption.DEFAULT) {
         MaterialTheme.colorScheme.primary
@@ -407,13 +413,13 @@ internal fun ChatRoomListItem(
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             when (value) {
-                SwipeToDismissBoxValue.EndToStart -> {
+                SwipeToDismissBoxValue.StartToEnd -> {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleArchive(room)
                 }
-                SwipeToDismissBoxValue.StartToEnd -> {
+                SwipeToDismissBoxValue.EndToStart -> {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onTogglePin(room)
+                    onDeleteChat(room)
                 }
                 SwipeToDismissBoxValue.Settled -> Unit
             }
@@ -427,68 +433,71 @@ internal fun ChatRoomListItem(
             enableDismissFromStartToEnd = true,
             enableDismissFromEndToStart = true,
             backgroundContent = {
-                val isPinSwipe = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd ||
-                    dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(
-                            when {
-                                isPinSwipe -> roomAccent.copy(alpha = 0.2f)
-                                isArchived -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.secondaryContainer
+                val direction = dismissState.dismissDirection
+                if (direction == SwipeToDismissBoxValue.Settled) {
+                    Spacer(modifier = Modifier.fillMaxSize())
+                } else {
+                    val isArchiveSwipe = direction == SwipeToDismissBoxValue.StartToEnd
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(
+                                when {
+                                    isArchiveSwipe && isArchived -> MaterialTheme.colorScheme.primaryContainer
+                                    isArchiveSwipe -> roomAccent.copy(alpha = 0.2f)
+                                    else -> MaterialTheme.colorScheme.errorContainer
+                                }
+                            )
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = if (isArchiveSwipe) Alignment.CenterStart else Alignment.CenterEnd
+                    ) {
+                        if (isArchiveSwipe) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
+                                    contentDescription = if (isArchived) "Unarchive chat" else "Archive chat",
+                                    tint = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer else roomAccent
+                                )
+                                Text(
+                                    text = if (isArchived) "Unarchive" else "Archive",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer else roomAccent
+                                )
                             }
-                        )
-                        .padding(horizontal = 20.dp),
-                    contentAlignment = if (isPinSwipe) Alignment.CenterStart else Alignment.CenterEnd
-                ) {
-                    if (isPinSwipe) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PushPin,
-                                contentDescription = if (isPinned) "Unpin chat" else "Pin chat",
-                                tint = roomAccent
-                            )
-                            Text(
-                                text = if (isPinned) "Unpin" else "Pin",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = roomAccent
-                            )
-                        }
-                    } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = if (isArchived) "Unarchive" else "Archive",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Icon(
-                                imageVector = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
-                                contentDescription = if (isArchived) "Unarchive chat" else "Archive chat",
-                                tint = if (isArchived) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSecondaryContainer
-                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Delete",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "Delete chat",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
                         }
                     }
                 }
             }
         ) {
+            val baseSurface = MaterialTheme.colorScheme.surface
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = when {
-                    isUnread -> roomAccent.copy(alpha = 0.14f)
-                    hasCustomTheme -> roomAccent.copy(alpha = if (isDarkTheme) 0.08f else 0.05f)
-                    else -> MaterialTheme.colorScheme.surface
+                    isUnread -> roomAccent.copy(alpha = 0.14f).compositeOver(baseSurface)
+                    hasCustomTheme -> roomAccent.copy(alpha = if (isDarkTheme) 0.08f else 0.05f).compositeOver(baseSurface)
+                    else -> baseSurface
                 },
                 border = if (hasCustomTheme) {
                     BorderStroke(1.5.dp, roomAccent.copy(alpha = 0.55f))
@@ -634,7 +643,7 @@ internal fun ChatRoomListItem(
                                         dotSize = 4.dp
                                     )
                                     Spacer(modifier = Modifier.width(2.dp))
-                                } else if (room.lastMessageSenderId == currentUserId) {
+                                } else if (!isLocallyCleared && room.lastMessageSenderId == currentUserId) {
                                     val receiptStatus = room.lastMessageStatusFor(currentUserId) ?: ReadReceiptStatus.SENT
                                     val (icon, desc, statusPrefix) = when (receiptStatus) {
                                         ReadReceiptStatus.SENDING -> Triple(Icons.Rounded.Schedule, "Sending", "Sending •")
@@ -668,7 +677,7 @@ internal fun ChatRoomListItem(
                                 } else {
                                     room.lastMessageText
                                 }
-                                val isEncryptedPreview = !othersTyping && (
+                                val isEncryptedPreview = !othersTyping && !isLocallyCleared && (
                                     room.lastMessageText == "[Encrypted message]" ||
                                         room.lastMessageText == "Encrypted message" ||
                                         room.lastMessageText.startsWith("Encrypted ")
@@ -736,7 +745,11 @@ internal fun ChatRoomListItem(
                                     }
                                 } else {
                                     Text(
-                                        text = if (normalizedPreview.isNotBlank()) normalizedPreview else "Say hello!",
+                                        text = when {
+                                            isLocallyCleared -> "Chat cleared"
+                                            normalizedPreview.isNotBlank() -> normalizedPreview
+                                            else -> "Say hello!"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Normal,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -831,6 +844,14 @@ internal fun ChatRoomListItem(
                 onClick = {
                     menuExpanded = false
                     onToggleArchive(room)
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Clear chat") },
+                leadingIcon = { Icon(Icons.Rounded.CleaningServices, contentDescription = null) },
+                onClick = {
+                    menuExpanded = false
+                    onClearChat(room)
                 }
             )
             DropdownMenuItem(

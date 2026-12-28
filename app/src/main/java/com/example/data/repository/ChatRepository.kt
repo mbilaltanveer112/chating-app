@@ -1370,19 +1370,65 @@ class ChatRepository(
     }
 
     override suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> = runCatching {
-        requireUserId()
+        val uid = requireUserId()
+        require(chatId.isNotBlank() && messageId.isNotBlank()) { "Invalid message reference." }
+        val msgRef = db.collection("chats").document(chatId)
+            .collection("messages").document(messageId)
+        db.runTransaction { tx ->
+            val snap = tx.get(msgRef)
+            if (!snap.exists()) throw IllegalStateException("Message no longer exists.")
+            val senderId = snap.getString("senderId").orEmpty()
+            if (senderId != uid) {
+                throw SecurityException("Only the sender can delete this message for everyone.")
+            }
+            if (snap.getBoolean("deleted") == true) {
+                throw IllegalStateException("Message was already deleted.")
+            }
+            val updates = mutableMapOf<String, Any>(
+                "text" to "This message was deleted",
+                "deleted" to true,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val stringFieldsToClear = listOf(
+                "mediaData",
+                "mediaUrl",
+                "mediaStoragePath",
+                "mediaFileName",
+                "mediaMimeType",
+                "encryptedPayload",
+                "encryptedMediaData",
+                "serverEncryptedPayload",
+                "serverEncryptedMedia",
+                "serverWrappedDek"
+            )
+            stringFieldsToClear.forEach { field ->
+                if (!snap.getString(field).isNullOrEmpty()) {
+                    updates[field] = ""
+                }
+            }
+            if ((snap.getLong("mediaSizeBytes") ?: 0L) != 0L) {
+                updates["mediaSizeBytes"] = 0L
+            }
+            if ((snap.get("wrappedKeys") as? Map<*, *>)?.isNotEmpty() == true) {
+                updates["wrappedKeys"] = emptyMap<String, Any>()
+            }
+            tx.update(msgRef, updates)
+            Unit
+        }.await()
+        Unit
+    }.onFailure { e ->
+        if (e is CancellationException) throw e
+        handleFirestoreError(e, OperationType.UPDATE, "chats/$chatId/messages/$messageId")
+    }
+
+    override suspend fun deleteMessageForMe(chatId: String, messageId: String): Result<Unit> = runCatching {
+        val uid = requireUserId()
+        require(chatId.isNotBlank() && messageId.isNotBlank()) { "Invalid message reference." }
         db.collection("chats").document(chatId)
             .collection("messages").document(messageId)
             .update(
                 mapOf(
-                    "text" to "This message was deleted",
-                    "deleted" to true,
-                    "mediaData" to "",
-                    "mediaUrl" to "",
-                    "mediaStoragePath" to "",
-                    "encryptedPayload" to "",
-                    "encryptedMediaData" to "",
-                    "wrappedKeys" to emptyMap<String, Any>(),
+                    "deletedForUids" to FieldValue.arrayUnion(uid),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()

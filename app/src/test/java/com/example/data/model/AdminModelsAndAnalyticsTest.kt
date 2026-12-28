@@ -95,10 +95,19 @@ class AdminModelsAndAnalyticsTest {
         )
         assertEquals(
             AdminRole.MODERATOR,
-            AdminClaimsParser.resolveRoleFromClaims(mapOf("adminRole" to "moderator"))
+            AdminClaimsParser.resolveRoleFromClaims(mapOf("admin" to true, "adminRole" to "moderator"))
         )
         assertEquals(
             AdminRole.SUPPORT_AGENT,
+            AdminClaimsParser.resolveRoleFromClaims(mapOf("admin" to true, "adminRole" to "support_agent"))
+        )
+        // Bare adminRole without admin==true must fail closed
+        assertEquals(
+            null,
+            AdminClaimsParser.resolveRoleFromClaims(mapOf("adminRole" to "moderator"))
+        )
+        assertEquals(
+            null,
             AdminClaimsParser.resolveRoleFromClaims(mapOf("adminRole" to "support_agent"))
         )
         assertEquals(
@@ -135,14 +144,37 @@ class AdminModelsAndAnalyticsTest {
                 adminDocRole = "moderator"
             )
         )
+        // Claim alone without active matching /admins/{uid} doc must fail closed
         assertEquals(
-            AdminRole.SUPER_ADMIN,
+            null,
             AdminClaimsParser.resolveEffectiveAdminRole(
                 claims = mapOf("admin" to true, "adminRole" to "super_admin"),
                 adminDocExists = false,
                 adminDocActive = null,
                 adminDocStatus = null,
                 adminDocRole = null
+            )
+        )
+        // Role mismatch between claim and /admins/{uid} doc must fail closed
+        assertEquals(
+            null,
+            AdminClaimsParser.resolveEffectiveAdminRole(
+                claims = mapOf("admin" to true, "adminRole" to "super_admin"),
+                adminDocExists = true,
+                adminDocActive = true,
+                adminDocStatus = "active",
+                adminDocRole = "moderator"
+            )
+        )
+        // Matching active claim + /admins/{uid} doc succeeds
+        assertEquals(
+            AdminRole.SUPER_ADMIN,
+            AdminClaimsParser.resolveEffectiveAdminRole(
+                claims = mapOf("admin" to true, "adminRole" to "super_admin"),
+                adminDocExists = true,
+                adminDocActive = true,
+                adminDocStatus = "active",
+                adminDocRole = "super_admin"
             )
         )
         // Client-side / Firestore /admins/{uid} document alone without server-signed custom claims must never grant access

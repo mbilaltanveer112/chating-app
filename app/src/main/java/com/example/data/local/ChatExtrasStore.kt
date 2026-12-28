@@ -58,8 +58,21 @@ data class ChatExtrasState(
     val consumedViewOnceMessageIds: Set<String> = emptySet(),
     val readReceiptsEnabled: Boolean = true,
     val statusAudienceMode: String = STATUS_AUDIENCE_EVERYONE,
-    val statusHiddenUserIds: Set<String> = emptySet()
-)
+    val statusHiddenUserIds: Set<String> = emptySet(),
+    val clearedAtMillisByChat: Map<String, Long> = emptyMap()
+) {
+    fun clearedAtFor(chatId: String): Long? =
+        if (chatId.isBlank()) null else clearedAtMillisByChat[chatId]?.takeIf { it > 0L }
+
+    fun isMessageVisible(chatId: String, messageCreatedAtMs: Long?): Boolean =
+        !isMessageClearedLocally(clearedAtFor(chatId), messageCreatedAtMs)
+}
+
+fun isMessageClearedLocally(clearedAtMs: Long?, messageCreatedAtMs: Long?): Boolean {
+    if (clearedAtMs == null || clearedAtMs <= 0L) return false
+    if (messageCreatedAtMs == null) return false
+    return messageCreatedAtMs <= clearedAtMs
+}
 
 const val STATUS_AUDIENCE_EVERYONE = "everyone"
 const val STATUS_AUDIENCE_CONTACTS = "contacts"
@@ -99,6 +112,7 @@ class ChatExtrasStore(context: Context) {
         val readReceiptsKey = booleanPreferencesKey("read_receipts_enabled_$userId")
         val statusAudienceKey = stringPreferencesKey("status_audience_mode_$userId")
         val statusHiddenKey = stringSetPreferencesKey("status_hidden_users_$userId")
+        val clearedAtKey = stringPreferencesKey("cleared_at_map_$userId")
         return appContext.chatExtrasDataStore.data.map { prefs ->
             val pinnedMap = parseStringMap(prefs[pinnedKey].orEmpty())
             val draftMap = parseStringMap(prefs[draftKey].orEmpty())
@@ -125,7 +139,8 @@ class ChatExtrasStore(context: Context) {
                 consumedViewOnceMessageIds = prefs[viewOnceConsumedKey].orEmpty(),
                 readReceiptsEnabled = prefs[readReceiptsKey] ?: true,
                 statusAudienceMode = normalizeStatusAudienceMode(prefs[statusAudienceKey]),
-                statusHiddenUserIds = prefs[statusHiddenKey].orEmpty()
+                statusHiddenUserIds = prefs[statusHiddenKey].orEmpty(),
+                clearedAtMillisByChat = parseLongMap(prefs[clearedAtKey].orEmpty())
             )
         }
     }
@@ -413,6 +428,21 @@ class ChatExtrasStore(context: Context) {
         }
     }
 
+    suspend fun clearChatLocally(
+        userId: String,
+        chatId: String,
+        clearedAtMs: Long = System.currentTimeMillis()
+    ) {
+        if (userId.isBlank() || chatId.isBlank() || clearedAtMs <= 0L) return
+        val clearedAtKey = stringPreferencesKey("cleared_at_map_$userId")
+        appContext.chatExtrasDataStore.edit { prefs ->
+            val map = parseLongMap(prefs[clearedAtKey].orEmpty()).toMutableMap()
+            val prev = map[chatId] ?: 0L
+            map[chatId] = maxOf(prev, clearedAtMs)
+            prefs[clearedAtKey] = encodeLongMap(map)
+        }
+    }
+
     private fun normalizeStatusAudienceMode(raw: String?): String = when (raw?.lowercase()) {
         STATUS_AUDIENCE_CONTACTS -> STATUS_AUDIENCE_CONTACTS
         STATUS_AUDIENCE_EXCEPT -> STATUS_AUDIENCE_EXCEPT
@@ -430,6 +460,27 @@ class ChatExtrasStore(context: Context) {
                 }
             }
         }.getOrDefault(emptyMap())
+    }
+
+    private fun parseLongMap(raw: String): Map<String, Long> {
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val v = obj.optLong(k, 0L)
+                    if (k.isNotBlank() && v > 0L) put(k, v)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeLongMap(map: Map<String, Long>): String {
+        val root = JSONObject()
+        map.forEach { (k, v) ->
+            if (k.isNotBlank() && v > 0L) root.put(k, v)
+        }
+        return root.toString()
     }
 
     private fun parseStringList(raw: String): List<String> {

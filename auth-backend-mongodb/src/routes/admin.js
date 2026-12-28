@@ -1080,7 +1080,7 @@ export function createAdminRouter({
     }
   });
 
-  // POST /admin/users/:uid/status — Suspend or Reactivate user account
+  // POST /admin/users/:uid/status — Suspend, Flag, or Reactivate user account
   router.post('/users/:uid/status', async (req, res) => {
     try {
       const adminActor = await requireAdminBearer(req, res, ['super_admin', 'admin', 'moderator']);
@@ -1091,12 +1091,12 @@ export function createAdminRouter({
         return res.status(400).json({ error: 'Invalid user ID.' });
       }
       if (targetUid === adminActor.uid) {
-        return res.status(400).json({ error: 'You cannot suspend your own account.' });
+        return res.status(400).json({ error: 'You cannot modify your own moderation status.' });
       }
 
       const nextStatus = String(req.body?.status || '').trim().toLowerCase();
-      if (!['suspended', 'active'].includes(nextStatus)) {
-        return res.status(400).json({ error: "Status must be 'suspended' or 'active'." });
+      if (!['suspended', 'flagged', 'active'].includes(nextStatus)) {
+        return res.status(400).json({ error: "Status must be 'suspended', 'flagged', or 'active'." });
       }
       const reason = String(req.body?.reason || '').trim().slice(0, 300);
 
@@ -1105,6 +1105,7 @@ export function createAdminRouter({
         return res.status(403).json({ error: 'Only a Super Admin can modify another Super Admin.' });
       }
 
+      // Flagged accounts remain enabled and keep active sessions; only suspended accounts are disabled & revoked.
       const disableAccount = nextStatus === 'suspended';
       try {
         await firebaseAuth.updateUser(targetUid, { disabled: disableAccount });
@@ -1135,7 +1136,20 @@ export function createAdminRouter({
         }
       }
 
-      const actionName = disableAccount ? 'USER_SUSPENDED' : 'USER_REACTIVATED';
+      const actionName =
+        nextStatus === 'suspended'
+          ? 'USER_SUSPENDED'
+          : nextStatus === 'flagged'
+            ? 'USER_FLAGGED'
+            : 'USER_REACTIVATED';
+      const defaultDetail =
+        nextStatus === 'suspended'
+          ? 'Account suspended'
+          : nextStatus === 'flagged'
+            ? 'Account flagged for review'
+            : 'Account reactivated';
+      const severity = nextStatus === 'active' ? 'info' : 'warning';
+
       await Promise.all([
         writeActivityLog({
           adminUid: adminActor.uid,
@@ -1144,11 +1158,11 @@ export function createAdminRouter({
           action: actionName,
           targetType: 'user',
           targetId: targetUid,
-          details: reason || (disableAccount ? 'Account suspended' : 'Account reactivated')
+          details: reason || defaultDetail
         }),
         writeSecurityEvent({
           eventType: actionName,
-          severity: disableAccount ? 'warning' : 'info',
+          severity,
           actorUid: adminActor.uid,
           targetUid,
           description: reason || `${actionName} by ${adminActor.displayName}`
@@ -1247,8 +1261,10 @@ export function createAdminRouter({
         return res.status(400).json({ error: 'Select at least one recipient user.' });
       }
 
-      // Save scheduled draft if future timestamp
+      // Save pending scheduled announcement (no automated background scheduler configured)
       if (scheduledAtEpochMs > Date.now() + 30_000) {
+        const deliveryNote =
+          'Pending manual dispatch — automated scheduled sending is not configured yet.';
         if (firestoreDb) {
           await firestoreDb.collection('admin_notifications').doc(announcementId).set({
             title,
@@ -1257,6 +1273,8 @@ export function createAdminRouter({
             targetGroupId,
             targetUserIds: rawSelectedIds,
             status: 'scheduled',
+            deliveryPending: true,
+            deliveryNote,
             scheduledAtEpochMs,
             sentCount: 0,
             failedCount: 0,
@@ -1274,12 +1292,14 @@ export function createAdminRouter({
           action: 'NOTIFICATION_SCHEDULED',
           targetType: 'notification',
           targetId: announcementId,
-          details: `Scheduled '${title}' for ${targetAudience}`
+          details: `Saved pending scheduled announcement '${title}' for ${targetAudience} (manual dispatch required)`
         });
         return res.json({
           ok: true,
           announcementId,
           status: 'scheduled',
+          deliveryPending: true,
+          deliveryNote,
           sentCount: 0,
           failedCount: 0,
           recipientCount: 0
@@ -1503,8 +1523,12 @@ export function createAdminRouter({
     }
   });
 
-  // POST /admin/roles — Super Admin ONLY: create privileged admin account
+  // POST /admin/roles — Super Admin ONLY: create privileged admin account with full rollback
   router.post('/roles', async (req, res) => {
+    let uid = '';
+    let fbUserCreated = false;
+    let mongoInserted = false;
+    let fsWritten = false;
     try {
       const adminActor = await requireAdminBearer(req, res, ['super_admin']);
       if (!adminActor) return;
@@ -1529,11 +1553,13 @@ export function createAdminRouter({
         return res.status(409).json({ error: 'An admin account with that username already exists.' });
       }
 
-      const uid = `adm_${crypto.randomUUID().replace(/-/g, '').slice(0, 18)}`;
+      uid = `adm_${crypto.randomUUID().replace(/-/g, '').slice(0, 18)}`;
       const passwordHash = await hashPassword(req.body.password);
       const now = new Date();
 
       await firebaseAuth.createUser({ uid, displayName: nameCheck.normalized });
+      fbUserCreated = true;
+
       await firebaseAuth.setCustomUserClaims(uid, {
         admin: true,
         adminRole: roleCheck.normalized,
@@ -1555,6 +1581,8 @@ export function createAdminRouter({
         updatedAt: now
       };
       await adminAccountsCol.insertOne(doc);
+      mongoInserted = true;
+
       await syncFirestoreAdminRecord({
         uid,
         username: userCheck.normalized,
@@ -1562,6 +1590,7 @@ export function createAdminRouter({
         role: roleCheck.normalized,
         active: true
       });
+      fsWritten = true;
 
       await writeActivityLog({
         adminUid: adminActor.uid,
@@ -1578,25 +1607,61 @@ export function createAdminRouter({
         admin: sanitizeAdminPublic(doc)
       });
     } catch (err) {
+      // Roll back in reverse order so no partial privileged accounts remain
+      const rollbackWarnings = [];
+      if (fsWritten && firestoreDb && uid) {
+        await firestoreDb.collection('admins').doc(uid).delete().catch(() => {
+          rollbackWarnings.push('firestore_admin_delete');
+        });
+      }
+      if (mongoInserted && uid) {
+        await adminAccountsCol.deleteOne({ uid }).catch(() => {
+          rollbackWarnings.push('mongo_admin_delete');
+        });
+      }
+      if (fbUserCreated && uid && typeof firebaseAuth.deleteUser === 'function') {
+        await firebaseAuth.deleteUser(uid).catch(() => {
+          rollbackWarnings.push('firebase_user_delete');
+        });
+      } else if (fbUserCreated && uid) {
+        await firebaseAuth.updateUser(uid, { disabled: true }).catch(() => {
+          rollbackWarnings.push('firebase_user_disable');
+        });
+        await firebaseAuth.setCustomUserClaims(uid, { admin: false, adminRole: null }).catch(() => {
+          rollbackWarnings.push('firebase_claims_clear');
+        });
+      }
       if (err?.code === 11000) {
         return res.status(409).json({ error: 'Admin username already exists.' });
       }
-      return res.status(500).json({ error: 'Unable to create admin account.' });
+      return res.status(err?.statusCode === 503 ? 503 : 500).json({
+        error: 'Unable to create admin account. Changes were rolled back.',
+        rolledBack: rollbackWarnings.length === 0,
+        rollbackWarnings
+      });
     }
   });
 
-  // PATCH /admin/roles/:uid — Super Admin ONLY: change role or active/suspended status
+  // PATCH /admin/roles/:uid — Super Admin ONLY: change role or active/suspended status with rollback
   router.patch('/roles/:uid', async (req, res) => {
+    let targetUid = '';
+    let targetDoc = null;
+    let priorClaims = null;
+    let priorDisabled = false;
+    let priorFsData = null;
+    let fbUpdated = false;
+    let fsUpdated = false;
+    let mongoUpdated = false;
     try {
       const adminActor = await requireAdminBearer(req, res, ['super_admin']);
       if (!adminActor) return;
 
-      const targetUid = String(req.params.uid || '').trim();
+      targetUid = String(req.params.uid || '').trim();
       if (!SAFE_ID_REGEX.test(targetUid)) {
         return res.status(400).json({ error: 'Invalid admin UID.' });
       }
 
-      const targetDoc = await adminAccountsCol.findOne({ uid: targetUid });
+      targetDoc = await adminAccountsCol.findOne({ uid: targetUid });
       if (!targetDoc) {
         return res.status(404).json({ error: 'Admin account not found.' });
       }
@@ -1621,28 +1686,34 @@ export function createAdminRouter({
         return res.status(400).json({ error: 'You cannot demote or suspend your own Super Admin session.' });
       }
 
-      await adminAccountsCol.updateOne(
-        { uid: targetUid },
-        { $set: { role: nextRole, status: nextStatus, updatedAt: new Date() } }
-      );
-
       const isActive = nextStatus === 'active';
-      const existingFbUser = await firebaseAuth.getUser(targetUid).catch(() => null);
-      const priorClaims =
+      const existingFbUser = await firebaseAuth.getUser(targetUid);
+      priorClaims =
         existingFbUser?.customClaims && typeof existingFbUser.customClaims === 'object'
           ? { ...existingFbUser.customClaims }
           : {};
+      priorDisabled = Boolean(existingFbUser?.disabled);
+
+      if (firestoreDb) {
+        const priorSnap = await firestoreDb.collection('admins').doc(targetUid).get();
+        if (priorSnap && priorSnap.exists) {
+          priorFsData = priorSnap.data() || null;
+        }
+      }
+
       const nextClaims = {
         ...priorClaims,
         admin: isActive,
         adminRole: isActive ? nextRole : null,
         username: targetDoc.username
       };
-      await firebaseAuth.updateUser(targetUid, { disabled: !isActive }).catch(() => {});
-      await firebaseAuth.setCustomUserClaims(targetUid, nextClaims).catch(() => {});
+
+      await firebaseAuth.updateUser(targetUid, { disabled: !isActive });
+      await firebaseAuth.setCustomUserClaims(targetUid, nextClaims);
       if (!isActive) {
-        await firebaseAuth.revokeRefreshTokens(targetUid).catch(() => {});
+        await firebaseAuth.revokeRefreshTokens(targetUid);
       }
+      fbUpdated = true;
 
       await syncFirestoreAdminRecord({
         uid: targetUid,
@@ -1651,6 +1722,13 @@ export function createAdminRouter({
         role: nextRole,
         active: isActive
       });
+      fsUpdated = true;
+
+      await adminAccountsCol.updateOne(
+        { uid: targetUid },
+        { $set: { role: nextRole, status: nextStatus, updatedAt: new Date() } }
+      );
+      mongoUpdated = true;
 
       await writeActivityLog({
         adminUid: adminActor.uid,
@@ -1667,18 +1745,54 @@ export function createAdminRouter({
         { projection: { passwordHash: 0 } }
       );
       return res.json({ ok: true, admin: sanitizeAdminPublic(updated) });
-    } catch {
-      return res.status(500).json({ error: 'Unable to update admin role.' });
+    } catch (err) {
+      const rollbackWarnings = [];
+      if (mongoUpdated && targetDoc) {
+        await adminAccountsCol
+          .updateOne(
+            { uid: targetUid },
+            { $set: { role: targetDoc.role, status: targetDoc.status || 'active', updatedAt: new Date() } }
+          )
+          .catch(() => rollbackWarnings.push('mongo_role_restore'));
+      }
+      if (fsUpdated && firestoreDb && targetUid) {
+        const ref = firestoreDb.collection('admins').doc(targetUid);
+        if (priorFsData) {
+          await ref.set(priorFsData).catch(() => rollbackWarnings.push('firestore_admin_restore'));
+        } else {
+          await ref.delete().catch(() => rollbackWarnings.push('firestore_admin_delete'));
+        }
+      }
+      if (fbUpdated && targetUid && priorClaims !== null) {
+        await firebaseAuth.updateUser(targetUid, { disabled: priorDisabled }).catch(() => {
+          rollbackWarnings.push('firebase_disabled_restore');
+        });
+        await firebaseAuth.setCustomUserClaims(targetUid, priorClaims).catch(() => {
+          rollbackWarnings.push('firebase_claims_restore');
+        });
+      }
+      return res.status(err?.statusCode === 503 ? 503 : 502).json({
+        error: 'Role synchronization failed across auth stores. Previous state restoration attempted.',
+        rolledBack: rollbackWarnings.length === 0,
+        rollbackWarnings
+      });
     }
   });
 
-  // DELETE /admin/roles/:uid — Super Admin ONLY: revoke admin privileges
+  // DELETE /admin/roles/:uid — Super Admin ONLY: revoke admin privileges with rollback
   router.delete('/roles/:uid', async (req, res) => {
+    let targetUid = '';
+    let targetDoc = null;
+    let priorClaims = null;
+    let priorFsData = null;
+    let fbUpdated = false;
+    let fsDeleted = false;
+    let mongoDeleted = false;
     try {
       const adminActor = await requireAdminBearer(req, res, ['super_admin']);
       if (!adminActor) return;
 
-      const targetUid = String(req.params.uid || '').trim();
+      targetUid = String(req.params.uid || '').trim();
       if (!SAFE_ID_REGEX.test(targetUid)) {
         return res.status(400).json({ error: 'Invalid admin UID.' });
       }
@@ -1686,14 +1800,35 @@ export function createAdminRouter({
         return res.status(400).json({ error: 'You cannot revoke your own Super Admin access.' });
       }
 
-      const targetDoc = await adminAccountsCol.findOne({ uid: targetUid });
-      await adminAccountsCol.deleteOne({ uid: targetUid });
-      await firebaseAuth.setCustomUserClaims(targetUid, { admin: false, adminRole: null }).catch(() => {});
-      await firebaseAuth.revokeRefreshTokens(targetUid).catch(() => {});
+      targetDoc = await adminAccountsCol.findOne({ uid: targetUid });
+      if (!targetDoc) {
+        return res.status(404).json({ error: 'Admin account not found.' });
+      }
+
+      const existingFbUser = await firebaseAuth.getUser(targetUid);
+      priorClaims =
+        existingFbUser?.customClaims && typeof existingFbUser.customClaims === 'object'
+          ? { ...existingFbUser.customClaims }
+          : {};
 
       if (firestoreDb) {
-        await firestoreDb.collection('admins').doc(targetUid).delete().catch(() => {});
+        const priorSnap = await firestoreDb.collection('admins').doc(targetUid).get();
+        if (priorSnap && priorSnap.exists) {
+          priorFsData = priorSnap.data() || null;
+        }
       }
+
+      await firebaseAuth.setCustomUserClaims(targetUid, { ...priorClaims, admin: false, adminRole: null });
+      await firebaseAuth.revokeRefreshTokens(targetUid);
+      fbUpdated = true;
+
+      if (firestoreDb) {
+        await firestoreDb.collection('admins').doc(targetUid).delete();
+        fsDeleted = true;
+      }
+
+      await adminAccountsCol.deleteOne({ uid: targetUid });
+      mongoDeleted = true;
 
       await writeActivityLog({
         adminUid: adminActor.uid,
@@ -1707,7 +1842,238 @@ export function createAdminRouter({
 
       return res.json({ ok: true, revokedUid: targetUid });
     } catch {
-      return res.status(500).json({ error: 'Unable to revoke admin privileges.' });
+      const rollbackWarnings = [];
+      if (mongoDeleted && targetDoc) {
+        await adminAccountsCol.insertOne(targetDoc).catch(() => rollbackWarnings.push('mongo_admin_restore'));
+      }
+      if (fsDeleted && firestoreDb && priorFsData && targetUid) {
+        await firestoreDb
+          .collection('admins')
+          .doc(targetUid)
+          .set(priorFsData)
+          .catch(() => rollbackWarnings.push('firestore_admin_restore'));
+      }
+      if (fbUpdated && targetUid && priorClaims !== null) {
+        await firebaseAuth.setCustomUserClaims(targetUid, priorClaims).catch(() => {
+          rollbackWarnings.push('firebase_claims_restore');
+        });
+      }
+      return res.status(502).json({
+        error: 'Unable to revoke admin privileges across auth stores. Previous state restoration attempted.',
+        rolledBack: rollbackWarnings.length === 0,
+        rollbackWarnings
+      });
+    }
+  });
+
+  // --- Super Admin ONLY: Admin Whitelist Management ---
+  function sanitizeWhitelistDoc(id, d = {}) {
+    return {
+      entryId: id,
+      email: String(d.email || '').trim().toLowerCase(),
+      uid: String(d.uid || '').trim(),
+      displayName: String(d.displayName || '').trim().slice(0, 60),
+      role: VALID_ADMIN_ROLES.has(d.role) ? d.role : 'moderator',
+      active: d.active === true,
+      notes: String(d.notes || '').trim().slice(0, 200),
+      addedByUid: String(d.addedByUid || '').trim(),
+      createdAtEpochMs: toEpochMs(d.createdAt),
+      updatedAtEpochMs: toEpochMs(d.updatedAt)
+    };
+  }
+
+  function isValidEmailFormat(value) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+  }
+
+  // GET /admin/whitelist — Super Admin ONLY
+  router.get('/whitelist', async (req, res) => {
+    try {
+      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
+      if (!adminActor) return;
+      if (!firestoreDb) {
+        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
+      }
+      const snap = await firestoreDb.collection('admin_whitelist').limit(200).get();
+      const entries = (snap.docs || [])
+        .map((doc) => sanitizeWhitelistDoc(doc.id, doc.data() || {}))
+        .sort((a, b) => (b.updatedAtEpochMs || b.createdAtEpochMs) - (a.updatedAtEpochMs || a.createdAtEpochMs));
+      return res.json({ ok: true, entries });
+    } catch {
+      return res.status(500).json({ error: 'Unable to load admin whitelist.' });
+    }
+  });
+
+  // POST /admin/whitelist — Super Admin ONLY
+  router.post('/whitelist', async (req, res) => {
+    try {
+      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
+      if (!adminActor) return;
+      if (!firestoreDb) {
+        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
+      }
+
+      const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 120);
+      const uid = String(req.body?.uid || '').trim().slice(0, 128);
+      const displayName = String(req.body?.displayName || '').trim().slice(0, 60);
+      const notes = String(req.body?.notes || '').trim().slice(0, 200);
+      const active = req.body?.active !== false;
+
+      if (!email && !uid) {
+        return res.status(400).json({ error: 'Provide either a valid email address or Firebase UID.' });
+      }
+      if (email && !isValidEmailFormat(email)) {
+        return res.status(400).json({ error: 'Invalid email address.' });
+      }
+      if (uid && !SAFE_ID_REGEX.test(uid)) {
+        return res.status(400).json({ error: 'Invalid Firebase UID.' });
+      }
+
+      const roleCheck = validateAdminRole(req.body?.role);
+      if (!roleCheck.valid) return res.status(400).json({ error: roleCheck.error });
+
+      const entryId = `wl_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const payload = {
+        email,
+        uid,
+        displayName,
+        role: roleCheck.normalized,
+        active,
+        notes,
+        addedByUid: adminActor.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+      await firestoreDb.collection('admin_whitelist').doc(entryId).set(payload);
+
+      await writeActivityLog({
+        adminUid: adminActor.uid,
+        adminName: adminActor.displayName,
+        adminRole: adminActor.role,
+        action: 'WHITELIST_ENTRY_ADDED',
+        targetType: 'admin_whitelist',
+        targetId: entryId,
+        details: `Whitelisted ${email || uid} as ${roleCheck.normalized} (active=${active})`
+      });
+
+      const nowMs = Date.now();
+      return res.status(201).json({
+        ok: true,
+        entry: {
+          entryId,
+          email,
+          uid,
+          displayName,
+          role: roleCheck.normalized,
+          active,
+          notes,
+          addedByUid: adminActor.uid,
+          createdAtEpochMs: nowMs,
+          updatedAtEpochMs: nowMs
+        }
+      });
+    } catch {
+      return res.status(500).json({ error: 'Unable to add whitelist entry.' });
+    }
+  });
+
+  // PATCH /admin/whitelist/:entryId — Super Admin ONLY
+  router.patch('/whitelist/:entryId', async (req, res) => {
+    try {
+      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
+      if (!adminActor) return;
+      if (!firestoreDb) {
+        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
+      }
+
+      const entryId = String(req.params.entryId || '').trim();
+      if (!SAFE_ID_REGEX.test(entryId)) {
+        return res.status(400).json({ error: 'Invalid whitelist entry ID.' });
+      }
+
+      const ref = firestoreDb.collection('admin_whitelist').doc(entryId);
+      const snap = await ref.get();
+      if (!snap || !snap.exists) {
+        return res.status(404).json({ error: 'Whitelist entry not found.' });
+      }
+      const existing = snap.data() || {};
+      const updates = { updatedAt: serverTimestamp() };
+
+      if (req.body?.role !== undefined) {
+        const roleCheck = validateAdminRole(req.body.role);
+        if (!roleCheck.valid) return res.status(400).json({ error: roleCheck.error });
+        updates.role = roleCheck.normalized;
+      }
+      if (req.body?.active !== undefined) {
+        updates.active = Boolean(req.body.active);
+      }
+      if (req.body?.displayName !== undefined) {
+        updates.displayName = String(req.body.displayName || '').trim().slice(0, 60);
+      }
+      if (req.body?.notes !== undefined) {
+        updates.notes = String(req.body.notes || '').trim().slice(0, 200);
+      }
+
+      await ref.update(updates);
+      await writeActivityLog({
+        adminUid: adminActor.uid,
+        adminName: adminActor.displayName,
+        adminRole: adminActor.role,
+        action: 'WHITELIST_ENTRY_UPDATED',
+        targetType: 'admin_whitelist',
+        targetId: entryId,
+        details: `Updated ${existing.email || existing.uid || entryId}: role=${updates.role || existing.role}, active=${updates.active !== undefined ? updates.active : existing.active}`
+      });
+
+      const merged = { ...existing, ...updates };
+      return res.json({
+        ok: true,
+        entry: {
+          ...sanitizeWhitelistDoc(entryId, merged),
+          createdAtEpochMs: toEpochMs(existing.createdAt),
+          updatedAtEpochMs: Date.now()
+        }
+      });
+    } catch {
+      return res.status(500).json({ error: 'Unable to update whitelist entry.' });
+    }
+  });
+
+  // DELETE /admin/whitelist/:entryId — Super Admin ONLY
+  router.delete('/whitelist/:entryId', async (req, res) => {
+    try {
+      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
+      if (!adminActor) return;
+      if (!firestoreDb) {
+        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
+      }
+
+      const entryId = String(req.params.entryId || '').trim();
+      if (!SAFE_ID_REGEX.test(entryId)) {
+        return res.status(400).json({ error: 'Invalid whitelist entry ID.' });
+      }
+
+      const ref = firestoreDb.collection('admin_whitelist').doc(entryId);
+      const snap = await ref.get();
+      if (!snap || !snap.exists) {
+        return res.status(404).json({ error: 'Whitelist entry not found.' });
+      }
+      const existing = snap.data() || {};
+      await ref.delete();
+
+      await writeActivityLog({
+        adminUid: adminActor.uid,
+        adminName: adminActor.displayName,
+        adminRole: adminActor.role,
+        action: 'WHITELIST_ENTRY_DELETED',
+        targetType: 'admin_whitelist',
+        targetId: entryId,
+        details: `Removed ${existing.email || existing.uid || entryId} from whitelist`
+      });
+
+      return res.json({ ok: true, deletedEntryId: entryId });
+    } catch {
+      return res.status(500).json({ error: 'Unable to delete whitelist entry.' });
     }
   });
 
@@ -1730,7 +2096,7 @@ export function createAdminRouter({
     return String(raw || '').trim().replace(/^@+/, '').slice(0, 40);
   }
 
-  // GET /admin/blocked-users — Real blocking oversight via Firebase Admin SDK (no rules weakening, zero fake data)
+  // GET /admin/blocked-users — Paginated blocking oversight via Firebase Admin SDK (no rules weakening, zero fake data)
   router.get('/blocked-users', async (req, res) => {
     try {
       const adminActor = await requireAdminBearer(req, res, [
@@ -1750,16 +2116,45 @@ export function createAdminRouter({
       const statusFilter = ['all', 'active', 'blocked', 'unblocked'].includes(rawStatus)
         ? rawStatus
         : 'all';
+      const page = Math.max(Math.floor(Number(req.query?.page || 1) || 1), 1);
+      const pageSize = Math.min(Math.max(Math.floor(Number(req.query?.pageSize || 50) || 50), 1), 100);
 
       const profileMap = new Map();
       const userIdSet = new Set();
 
-      const [pubSnap, usersSnap] = await Promise.all([
-        firestoreDb.collection('public_profiles').limit(500).get().catch(() => ({ docs: [] })),
-        firestoreDb.collection('users').limit(500).get().catch(() => ({ docs: [] }))
-      ]);
+      async function collectCollectionDocs(collectionName, maxDocs = 2500) {
+        const docs = [];
+        const batchSize = 250;
+        let lastDoc = null;
+        let truncated = false;
+        while (docs.length < maxDocs) {
+          let query = firestoreDb.collection(collectionName).limit(batchSize);
+          if (lastDoc && typeof query.startAfter === 'function') {
+            query = query.startAfter(lastDoc);
+          }
+          const snap = await query.get().catch(() => ({ docs: [] }));
+          const batchDocs = snap?.docs || [];
+          if (batchDocs.length === 0) break;
+          docs.push(...batchDocs);
+          if (batchDocs.length < batchSize) break;
+          const nextLast = batchDocs[batchDocs.length - 1];
+          if (!nextLast || nextLast === lastDoc || typeof query.startAfter !== 'function') {
+            truncated = true;
+            break;
+          }
+          lastDoc = nextLast;
+        }
+        if (docs.length >= maxDocs) truncated = true;
+        return { docs: docs.slice(0, maxDocs), truncated };
+      }
 
-      for (const doc of pubSnap?.docs || []) {
+      const [pubResult, usersResult] = await Promise.all([
+        collectCollectionDocs('public_profiles', 2500),
+        collectCollectionDocs('users', 2500)
+      ]);
+      const truncated = Boolean(pubResult.truncated || usersResult.truncated);
+
+      for (const doc of pubResult.docs) {
         const d = doc.data() || {};
         userIdSet.add(doc.id);
         profileMap.set(doc.id, {
@@ -1768,7 +2163,7 @@ export function createAdminRouter({
         });
       }
 
-      for (const doc of usersSnap?.docs || []) {
+      for (const doc of usersResult.docs) {
         const d = doc.data() || {};
         userIdSet.add(doc.id);
         const existing = profileMap.get(doc.id) || { displayName: '', username: '' };
@@ -1854,7 +2249,6 @@ export function createAdminRouter({
       activeBlocks.sort((a, b) => (b.blockedAtEpochMs || 0) - (a.blockedAtEpochMs || 0));
       historyEvents.sort((a, b) => (b.createdAtEpochMs || 0) - (a.createdAtEpochMs || 0));
 
-      // Compute per-user totals across all real active & historical blocking records
       const statsMap = new Map();
       function ensureStat(uid, fallbackName = '', fallbackHandle = '') {
         if (!statsMap.has(uid)) {
@@ -1943,11 +2337,28 @@ export function createAdminRouter({
         matchesQuery([s.uid, s.username, s.displayName])
       );
 
+      const offset = (page - 1) * pageSize;
+      const pagedActive = filteredActive.slice(offset, offset + pageSize);
+      const pagedHistory = filteredHistory.slice(offset, offset + pageSize);
+      const pagedStats = filteredStats.slice(offset, offset + pageSize);
+
       return res.json({
         ok: true,
-        activeBlocks: filteredActive,
-        historyEvents: filteredHistory,
-        userBlockStats: filteredStats,
+        activeBlocks: pagedActive,
+        historyEvents: pagedHistory,
+        userBlockStats: pagedStats,
+        pagination: {
+          page,
+          pageSize,
+          totalActiveBlocks: filteredActive.length,
+          totalHistoryEvents: filteredHistory.length,
+          totalStats: filteredStats.length,
+          hasMoreActive: offset + pageSize < filteredActive.length,
+          hasMoreHistory: offset + pageSize < filteredHistory.length,
+          hasMoreStats: offset + pageSize < filteredStats.length,
+          scannedUsers: userIds.length,
+          truncated
+        },
         summary: {
           totalActiveBlocks: activeBlocks.length,
           totalHistoryEvents: historyEvents.length,
@@ -2071,11 +2482,9 @@ export function createAdminRouter({
         messageCount,
         createdAtEpochMs: toEpochMs(chatData.createdAt),
         lastActivityEpochMs: toEpochMs(chatData.lastMessageAt) || toEpochMs(chatData.updatedAt) || toEpochMs(chatData.createdAt),
-        encryptionStatus: 'server_managed_encryption',
+        encryptionStatus: 'end_to_end_encrypted',
         contentNotice:
-          adminActor.role === 'super_admin'
-            ? 'Server-managed encryption (TLS in transit + AES-256-GCM at rest). Full message inspection is available to verified Super Admins with an audit reason.'
-            : 'Full message inspection is restricted to verified Super Admin accounts.'
+          'Private messages are end-to-end encrypted. Administrators can inspect metadata only and cannot decrypt private messages, media, or encryption keys.'
       });
     } catch {
       return res.status(500).json({ error: 'Unable to load conversation metadata.' });
@@ -2144,10 +2553,10 @@ export function createAdminRouter({
     return map;
   }
 
-  // GET /admin/chats — Super Admin searchable conversation index (strictly super_admin)
+  // GET /admin/chats — Paginated metadata-only conversation search (zero message content, zero decryption)
   router.get('/chats', async (req, res) => {
     try {
-      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
+      const adminActor = await requireAdminBearer(req, res, ['super_admin', 'admin', 'moderator', 'support_agent']);
       if (!adminActor) return;
       if (!firestoreDb) {
         return res.status(503).json({ error: 'Firestore Admin is not configured.' });
@@ -2155,59 +2564,115 @@ export function createAdminRouter({
 
       const rawSearch = String(req.query?.search || '').trim().toLowerCase();
       const typeFilter = String(req.query?.type || 'all').trim().toLowerCase();
-      const limitCount = Math.min(Math.max(Number(req.query?.limit || 40) || 40, 1), 100);
+      const limitCount = Math.min(Math.max(Math.floor(Number(req.query?.limit || 40) || 40), 1), 100);
+      const cursorRaw = String(req.query?.cursor || '').trim();
+      const SCAN_BATCH_SIZE = 100;
+      const MAX_SCAN_PER_REQUEST = 1000;
 
-      const chatSnaps = await firestoreDb
-        .collection('chats')
-        .orderBy('lastMessageAt', 'desc')
-        .limit(120)
-        .get()
-        .catch(async () => firestoreDb.collection('chats').limit(120).get());
-
-      const allUids = [];
-      const rawChats = [];
-      for (const doc of chatSnaps.docs || []) {
-        const d = doc.data() || {};
-        const memberUids = Array.isArray(d.memberUids)
-          ? d.memberUids.filter((u) => typeof u === 'string').slice(0, 200)
-          : [];
-        allUids.push(...memberUids);
-        rawChats.push({ id: doc.id, data: d, memberUids });
+      let cursorDoc = null;
+      if (cursorRaw) {
+        if (!SAFE_ID_REGEX.test(cursorRaw)) {
+          return res.status(400).json({ error: 'Invalid pagination cursor.' });
+        }
+        const snap = await firestoreDb.collection('chats').doc(cursorRaw).get().catch(() => null);
+        if (snap && snap.exists) {
+          cursorDoc = snap;
+        }
       }
 
-      const directory = await resolveParticipantDirectory(allUids);
-
       const matched = [];
-      for (const item of rawChats) {
-        const chatType = item.data.type === 'group' ? 'group' : 'direct';
-        if ((typeFilter === 'direct' || typeFilter === 'group') && chatType !== typeFilter) {
-          continue;
-        }
-        const memberNamesRaw =
-          item.data.memberNames && typeof item.data.memberNames === 'object'
-            ? item.data.memberNames
-            : {};
-        const participants = item.memberUids.map((uid) => {
-          const profile = directory.get(uid);
-          return {
-            uid,
-            username: profile?.username || '',
-            displayName: String(memberNamesRaw[uid] || profile?.displayName || uid.slice(0, 12)).slice(0, 60)
-          };
-        });
+      let scannedCount = 0;
+      let lastScannedDoc = cursorDoc;
+      let hasMore = false;
+      let useOrderBy = true;
 
-        if (rawSearch) {
-          const fields = [
-            item.id,
-            item.data.title || '',
-            ...participants.flatMap((p) => [p.uid, p.username, p.displayName])
-          ];
-          const hit = fields.some((f) => String(f || '').toLowerCase().includes(rawSearch));
-          if (!hit) continue;
+      while (matched.length < limitCount && scannedCount < MAX_SCAN_PER_REQUEST) {
+        let snap;
+        if (useOrderBy) {
+          let query = firestoreDb.collection('chats').orderBy('lastMessageAt', 'desc').limit(SCAN_BATCH_SIZE);
+          if (lastScannedDoc && typeof query.startAfter === 'function') {
+            query = query.startAfter(lastScannedDoc);
+          }
+          try {
+            snap = await query.get();
+          } catch {
+            useOrderBy = false;
+            continue;
+          }
+        } else {
+          let query = firestoreDb.collection('chats').limit(SCAN_BATCH_SIZE);
+          if (lastScannedDoc && typeof query.startAfter === 'function') {
+            query = query.startAfter(lastScannedDoc);
+          }
+          snap = await query.get();
         }
 
-        matched.push({ item, chatType, participants });
-        if (matched.length >= limitCount) break;
+        const docs = snap?.docs || [];
+        if (docs.length === 0) {
+          hasMore = false;
+          break;
+        }
+
+        const batchUids = [];
+        const batchItems = [];
+        for (const doc of docs) {
+          const d = doc.data() || {};
+          const memberUids = Array.isArray(d.memberUids)
+            ? d.memberUids.filter((u) => typeof u === 'string').slice(0, 200)
+            : [];
+          batchUids.push(...memberUids);
+          batchItems.push({ doc, id: doc.id, data: d, memberUids });
+        }
+
+        const directory = await resolveParticipantDirectory(batchUids);
+        let stoppedEarly = false;
+
+        for (let i = 0; i < batchItems.length; i += 1) {
+          const item = batchItems[i];
+          scannedCount += 1;
+          lastScannedDoc = item.doc;
+
+          const chatType = item.data.type === 'group' ? 'group' : 'direct';
+          if ((typeFilter === 'direct' || typeFilter === 'group') && chatType !== typeFilter) {
+            continue;
+          }
+          const memberNamesRaw =
+            item.data.memberNames && typeof item.data.memberNames === 'object'
+              ? item.data.memberNames
+              : {};
+          const participants = item.memberUids.map((uid) => {
+            const profile = directory.get(uid);
+            return {
+              uid,
+              username: profile?.username || '',
+              displayName: String(memberNamesRaw[uid] || profile?.displayName || uid.slice(0, 12)).slice(0, 60)
+            };
+          });
+
+          if (rawSearch) {
+            const fields = [
+              item.id,
+              item.data.title || '',
+              ...participants.flatMap((p) => [p.uid, p.username, p.displayName])
+            ];
+            const hit = fields.some((f) => String(f || '').toLowerCase().includes(rawSearch));
+            if (!hit) continue;
+          }
+
+          matched.push({ item, chatType, participants });
+          if (matched.length >= limitCount) {
+            hasMore = i < batchItems.length - 1 || docs.length === SCAN_BATCH_SIZE;
+            stoppedEarly = true;
+            break;
+          }
+        }
+
+        if (stoppedEarly) break;
+        if (docs.length < SCAN_BATCH_SIZE) {
+          hasMore = false;
+          break;
+        }
+        hasMore = true;
       }
 
       const chats = await Promise.all(
@@ -2241,7 +2706,7 @@ export function createAdminRouter({
               toEpochMs(item.data.updatedAt) ||
               toEpochMs(item.data.createdAt),
             createdAtEpochMs: toEpochMs(item.data.createdAt),
-            encryptionStatus: 'server_managed_encryption'
+            encryptionStatus: 'end_to_end_encrypted'
           };
         })
       );
@@ -2250,451 +2715,53 @@ export function createAdminRouter({
         ok: true,
         chats,
         totalMatched: chats.length,
-        serverManagedEncryptionConfigured: isCryptoConfigured(),
+        scannedCount,
+        hasMore,
+        nextCursor: hasMore && lastScannedDoc ? lastScannedDoc.id : null,
+        encryptionStatus: 'end_to_end_encrypted',
+        contentNotice:
+          'Private messages are end-to-end encrypted. Administrators can search metadata only.',
         generatedAtEpochMs: Date.now()
       });
     } catch {
-      return res.status(500).json({ error: 'Unable to load conversations for Super Admin inspection.' });
+      return res.status(500).json({ error: 'Unable to load conversation metadata.' });
     }
   });
 
-  // GET /admin/chats/:chatId/messages — Strictly SUPER_ADMIN readable message viewer with mandatory reason + immutable audit log
+  // GET /admin/chats/:chatId/messages — Disabled under strict zero-knowledge E2EE policy
   router.get('/chats/:chatId/messages', async (req, res) => {
-    try {
-      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
-      if (!adminActor) return;
-
-      const chatId = String(req.params.chatId || '').trim();
-      if (!SAFE_ID_REGEX.test(chatId)) {
-        return res.status(400).json({ error: 'Invalid chat ID.' });
-      }
-      const accessReason = String(req.query?.reason || '').trim().slice(0, 300);
-      if (accessReason.length < 3) {
-        return res.status(400).json({
-          error: 'An inspection reason (at least 3 characters) is required for audited Super Admin message access.'
-        });
-      }
-      if (!firestoreDb) {
-        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
-      }
-
-      const limitCount = Math.min(Math.max(Number(req.query?.limit || 30) || 30, 1), 50);
-      const cursorRaw = String(req.query?.cursor || '').trim();
-      const cursorEpochMs = cursorRaw ? Number(cursorRaw) : 0;
-      if (cursorRaw && (!Number.isFinite(cursorEpochMs) || cursorEpochMs <= 0)) {
-        return res.status(400).json({ error: 'Invalid pagination cursor.' });
-      }
-
-      const chatRef = firestoreDb.collection('chats').doc(chatId);
-      const chatSnap = await chatRef.get();
-      if (!chatSnap.exists) {
-        return res.status(404).json({ error: 'Conversation not found.' });
-      }
-      const chatData = chatSnap.data() || {};
-      const memberUids = Array.isArray(chatData.memberUids)
-        ? chatData.memberUids.filter((u) => typeof u === 'string').slice(0, 200)
-        : [];
-      const memberNamesRaw =
-        chatData.memberNames && typeof chatData.memberNames === 'object' ? chatData.memberNames : {};
-
-      const [directory, totalCountSnap] = await Promise.all([
-        resolveParticipantDirectory(memberUids),
-        chatRef.collection('messages').count().get().catch(() => null)
-      ]);
-      const totalMessageCount = totalCountSnap?.data()?.count ?? 0;
-
-      let query = chatRef.collection('messages').orderBy('createdAt', 'desc');
-      if (cursorEpochMs > 0) {
-        query = query.where('createdAt', '<', timestampFromDate(new Date(cursorEpochMs)));
-      }
-      const msgSnap = await query.limit(limitCount + 1).get();
-      const hasMore = msgSnap.docs.length > limitCount;
-      const pageDocs = hasMore ? msgSnap.docs.slice(0, limitCount) : msgSnap.docs;
-
-      const cryptoReady = isCryptoConfigured();
-      let keyConfig = null;
-      if (cryptoReady) {
-        try {
-          keyConfig = getKeyConfig();
-        } catch {
-          keyConfig = null;
-        }
-      }
-
-      const messages = pageDocs
-        .map((doc) => {
-          const d = doc.data() || {};
-          const mode = classifyMessageEncryptionMode(d);
-          const senderId = String(d.senderId || '');
-          const senderProfile = directory.get(senderId);
-          const senderName = String(
-            d.senderName || memberNamesRaw[senderId] || senderProfile?.displayName || senderId.slice(0, 12)
-          ).slice(0, 60);
-
-          let readableText = '';
-          let replyToPreview = String(d.replyToPreview || '');
-          let decryptionStatus = 'readable';
-          let hasInlineMedia = Boolean(d.mediaData);
-
-          if (d.deleted) {
-            readableText = '[Message deleted by sender]';
-            decryptionStatus = 'deleted';
-          } else if (mode === ENCRYPTION_MODE_SERVER_V1) {
-            if (!keyConfig) {
-              readableText = 'Server encryption key is not configured on backend.';
-              decryptionStatus = 'key_missing';
-            } else {
-              try {
-                const dec = decryptMessageEnvelope({
-                  chatId,
-                  messageId: doc.id,
-                  senderId,
-                  serverKeyId: d.serverKeyId || '',
-                  serverEncryptedPayload: d.serverEncryptedPayload || '',
-                  serverEncryptedMedia: d.serverEncryptedMedia || '',
-                  serverWrappedDek: d.serverWrappedDek || '',
-                  includeMedia: false,
-                  keyConfig
-                });
-                readableText = dec.text;
-                if (dec.replyToPreview) replyToPreview = dec.replyToPreview;
-                hasInlineMedia = dec.hasEncryptedMedia || Boolean(d.mediaUrl);
-                decryptionStatus = 'decrypted';
-              } catch {
-                readableText = 'Unable to decrypt message envelope (key mismatch or tampered data).';
-                decryptionStatus = 'decryption_error';
-              }
-            }
-          } else if (mode === ENCRYPTION_MODE_UNRECOVERABLE_LEGACY) {
-            readableText = 'Cannot decrypt: original encryption key is unavailable.';
-            decryptionStatus = 'unrecoverable_legacy_e2ee';
-            hasInlineMedia = false;
-          } else if (mode === ENCRYPTION_MODE_LEGACY_E2EE_V1) {
-            readableText = 'Legacy E2EE message awaiting consented migration.';
-            decryptionStatus = 'legacy_e2ee_pending_migration';
-            hasInlineMedia = Boolean(d.encryptedMediaData || d.mediaUrl);
-          } else {
-            readableText = String(d.text || '');
-            decryptionStatus = 'plaintext';
-          }
-
-          return {
-            messageId: doc.id,
-            senderId,
-            senderName,
-            senderUsername: senderProfile?.username || '',
-            type: String(d.type || 'text'),
-            text: readableText,
-            replyToSenderName: String(d.replyToSenderName || ''),
-            replyToPreview,
-            createdAtEpochMs: toEpochMs(d.createdAt),
-            deleted: Boolean(d.deleted),
-            encryptionMode: mode,
-            decryptionStatus,
-            migratedFromLegacy: Boolean(d.migratedFromLegacy),
-            hasMedia: Boolean(hasInlineMedia || d.mediaUrl),
-            mediaUrl: String(d.mediaUrl || ''),
-            mediaFileName: String(d.mediaFileName || ''),
-            mediaMimeType: String(d.mediaMimeType || ''),
-            mediaSizeBytes: Number(d.mediaSizeBytes || 0),
-            durationMs: Number(d.durationMs || 0)
-          };
-        })
-        .reverse();
-
-      const oldestInPage = pageDocs.length > 0 ? toEpochMs(pageDocs[pageDocs.length - 1].data()?.createdAt) : 0;
-      const nextCursor = hasMore && oldestInPage > 0 ? String(oldestInPage) : null;
-
-      await writeActivityLog({
-        adminUid: adminActor.uid,
-        adminName: adminActor.displayName,
-        adminRole: adminActor.role,
-        action: 'CHAT_MESSAGES_INSPECTED',
-        targetType: 'chat_messages',
-        targetId: chatId,
-        details: `reason="${accessReason}" returned=${messages.length} cursor=${cursorRaw || 'latest'}`
-      });
-
-      return res.json({
-        ok: true,
-        chatId,
-        type: chatData.type === 'group' ? 'group' : 'direct',
-        title:
-          chatData.type === 'group'
-            ? String(chatData.title || 'Untitled Group').slice(0, 80)
-            : 'Direct Conversation',
-        participants: memberUids.map((uid) => ({
-          uid,
-          username: directory.get(uid)?.username || '',
-          displayName: String(memberNamesRaw[uid] || directory.get(uid)?.displayName || uid.slice(0, 12)).slice(0, 60)
-        })),
-        totalMessageCount,
-        returnedCount: messages.length,
-        hasMore,
-        nextCursor,
-        encryptionPolicy: 'server_managed_encryption',
-        messages
-      });
-    } catch {
-      return res.status(500).json({ error: 'Unable to inspect conversation messages.' });
-    }
+    const adminActor = await requireAdminBearer(req, res, ['super_admin', 'admin', 'moderator', 'support_agent']);
+    if (!adminActor) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Disabled: private messages are end-to-end encrypted. Administrators cannot decrypt or read private message content.'
+    });
   });
 
-  // GET /admin/chats/:chatId/messages/:messageId/media — Strictly SUPER_ADMIN decrypted media access with mandatory reason + audit log
+  // GET /admin/chats/:chatId/messages/:messageId/media — Disabled under strict zero-knowledge E2EE policy
   router.get('/chats/:chatId/messages/:messageId/media', async (req, res) => {
-    try {
-      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
-      if (!adminActor) return;
-
-      const chatId = String(req.params.chatId || '').trim();
-      const messageId = String(req.params.messageId || '').trim();
-      if (!SAFE_ID_REGEX.test(chatId) || !SAFE_ID_REGEX.test(messageId)) {
-        return res.status(400).json({ error: 'Invalid chat ID or message ID.' });
-      }
-      const accessReason = String(req.query?.reason || '').trim().slice(0, 300);
-      if (accessReason.length < 3) {
-        return res.status(400).json({ error: 'An inspection reason (at least 3 characters) is required.' });
-      }
-      if (!firestoreDb) {
-        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
-      }
-
-      const msgSnap = await firestoreDb
-        .collection('chats')
-        .doc(chatId)
-        .collection('messages')
-        .doc(messageId)
-        .get();
-      if (!msgSnap.exists) {
-        return res.status(404).json({ error: 'Message not found.' });
-      }
-      const d = msgSnap.data() || {};
-      const mode = classifyMessageEncryptionMode(d);
-
-      let mediaData = '';
-      if (mode === ENCRYPTION_MODE_SERVER_V1 && d.serverEncryptedMedia) {
-        if (!isCryptoConfigured()) {
-          return res.status(503).json({ error: 'Server-managed encryption key is not configured.' });
-        }
-        const dec = decryptMessageEnvelope({
-          chatId,
-          messageId,
-          senderId: d.senderId || '',
-          serverKeyId: d.serverKeyId || '',
-          serverEncryptedPayload: '',
-          serverEncryptedMedia: d.serverEncryptedMedia || '',
-          serverWrappedDek: d.serverWrappedDek || '',
-          includeMedia: true,
-          keyConfig: getKeyConfig()
-        });
-        mediaData = dec.mediaData || '';
-      } else if (mode === 'plaintext') {
-        mediaData = String(d.mediaData || '');
-      } else {
-        return res.status(409).json({
-          error:
-            mode === ENCRYPTION_MODE_UNRECOVERABLE_LEGACY
-              ? 'Cannot decrypt media: original encryption key is unavailable.'
-              : 'Legacy E2EE media requires consented migration before server-side inspection.',
-          encryptionMode: mode
-        });
-      }
-
-      await writeActivityLog({
-        adminUid: adminActor.uid,
-        adminName: adminActor.displayName,
-        adminRole: adminActor.role,
-        action: 'CHAT_MEDIA_INSPECTED',
-        targetType: 'chat_media',
-        targetId: `${chatId}_${messageId}`.slice(0, 128),
-        details: `reason="${accessReason}" type=${String(d.type || 'media')}`
-      });
-
-      return res.json({
-        ok: true,
-        chatId,
-        messageId,
-        type: String(d.type || 'media'),
-        mediaData,
-        mediaUrl: String(d.mediaUrl || ''),
-        mediaFileName: String(d.mediaFileName || ''),
-        mediaMimeType: String(d.mediaMimeType || ''),
-        durationMs: Number(d.durationMs || 0)
-      });
-    } catch {
-      return res.status(500).json({ error: 'Unable to retrieve decrypted media for inspection.' });
-    }
+    const adminActor = await requireAdminBearer(req, res, ['super_admin', 'admin', 'moderator', 'support_agent']);
+    if (!adminActor) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Disabled: private media attachments are end-to-end encrypted. Administrators cannot decrypt or download private media.'
+    });
   });
 
-  // POST /admin/chats/:chatId/migrate — Consented migration of legacy X3DH messages to server_managed_v1 (never fabricates text)
+  // POST /admin/chats/:chatId/migrate — Disabled to prevent migrating user conversations away from client-side E2EE
   router.post('/chats/:chatId/migrate', async (req, res) => {
-    try {
-      const adminActor = await requireAdminBearer(req, res, ['super_admin']);
-      if (!adminActor) return;
-
-      const chatId = String(req.params.chatId || '').trim();
-      if (!SAFE_ID_REGEX.test(chatId)) {
-        return res.status(400).json({ error: 'Invalid chat ID.' });
-      }
-      const dryRun = Boolean(req.body?.dryRun);
-      const reason = String(req.body?.reason || '').trim().slice(0, 300);
-      if (!dryRun && reason.length < 3) {
-        return res.status(400).json({ error: 'Provide a migration reason (at least 3 characters).' });
-      }
-      if (!firestoreDb) {
-        return res.status(503).json({ error: 'Firestore Admin is not configured.' });
-      }
-      if (!dryRun && !isCryptoConfigured()) {
-        return res.status(503).json({ error: 'MESSAGE_ENCRYPTION_MASTER_KEY must be configured before migrating messages.' });
-      }
-
-      const chatRef = firestoreDb.collection('chats').doc(chatId);
-      const chatSnap = await chatRef.get();
-      if (!chatSnap.exists) {
-        return res.status(404).json({ error: 'Conversation not found.' });
-      }
-      const chatData = chatSnap.data() || {};
-      const memberUids = Array.isArray(chatData.memberUids)
-        ? chatData.memberUids.filter((u) => typeof u === 'string' && SAFE_ID_REGEX.test(u))
-        : [];
-
-      const consentMap = await loadParticipantConsentMap(memberUids);
-      const declinedUids = memberUids.filter((uid) => consentMap.get(uid) === 'declined');
-      const allAccepted = memberUids.length > 0 && memberUids.every((uid) => consentMap.get(uid) === 'accepted');
-
-      if (!dryRun && !allAccepted) {
-        return res.status(409).json({
-          error:
-            declinedUids.length > 0
-              ? 'Migration blocked: one or more participants declined legacy message migration.'
-              : 'Migration blocked: all conversation participants must accept migration consent first.',
-          consentSummary: Object.fromEntries(consentMap.entries())
-        });
-      }
-
-      // Load legitimate owner key backups via Firebase Admin SDK
-      const keyMaterialsByUid = new Map();
-      if (memberUids.length > 0) {
-        const backupRefs = memberUids.map((uid) =>
-          firestoreDb.collection('users').doc(uid).collection('security').doc('e2ee_key_backup')
-        );
-        const backupSnaps = await firestoreDb.getAll(...backupRefs).catch(() => []);
-        backupSnaps.forEach((snap, idx) => {
-          if (!snap?.exists) return;
-          const rawMaterials = Array.isArray(snap.data()?.materials) ? snap.data().materials : [];
-          const decoded = rawMaterials
-            .map((entry) => decodeLegacyKeyBackupMaterial(entry))
-            .filter(Boolean);
-          if (decoded.length > 0) {
-            keyMaterialsByUid.set(memberUids[idx], decoded);
-          }
-        });
-      }
-
-      const keyConfig = dryRun ? null : getKeyConfig();
-      const msgSnaps = await chatRef.collection('messages').limit(500).get();
-
-      let totalScanned = 0;
-      let alreadyServerManagedCount = 0;
-      let plaintextCount = 0;
-      let recoverableCount = 0;
-      let migratedCount = 0;
-      let unrecoverableCount = 0;
-
-      for (const doc of msgSnaps.docs || []) {
-        totalScanned += 1;
-        const d = doc.data() || {};
-        const mode = classifyMessageEncryptionMode(d);
-
-        if (mode === ENCRYPTION_MODE_SERVER_V1) {
-          alreadyServerManagedCount += 1;
-          continue;
-        }
-        if (mode === 'plaintext') {
-          plaintextCount += 1;
-          continue;
-        }
-        if (mode === ENCRYPTION_MODE_UNRECOVERABLE_LEGACY) {
-          unrecoverableCount += 1;
-          continue;
-        }
-
-        const attempt = decryptLegacyE2eeMessage({
-          chatId,
-          messageId: doc.id,
-          senderId: String(d.senderId || ''),
-          encryptedPayload: String(d.encryptedPayload || ''),
-          encryptedMediaData: String(d.encryptedMediaData || ''),
-          wrappedKeys: d.wrappedKeys && typeof d.wrappedKeys === 'object' ? d.wrappedKeys : {},
-          keyMaterialsByUid
-        });
-
-        if (!attempt.recovered) {
-          unrecoverableCount += 1;
-          if (!dryRun) {
-            await doc.ref.update({
-              encryptionMode: ENCRYPTION_MODE_UNRECOVERABLE_LEGACY,
-              updatedAt: serverTimestamp()
-            });
-          }
-          continue;
-        }
-
-        recoverableCount += 1;
-        if (!dryRun) {
-          const envelope = encryptMessageEnvelope({
-            chatId,
-            messageId: doc.id,
-            senderId: String(d.senderId || ''),
-            text: attempt.text,
-            replyToPreview: attempt.replyToPreview,
-            mediaData: attempt.mediaData,
-            keyConfig
-          });
-          // Preserve legacy encrypted fields safely for verification/rollback
-          await doc.ref.update({
-            encryptionMode: envelope.encryptionMode,
-            serverKeyId: envelope.serverKeyId,
-            serverEncryptedPayload: envelope.serverEncryptedPayload,
-            serverEncryptedMedia: envelope.serverEncryptedMedia,
-            serverWrappedDek: envelope.serverWrappedDek,
-            migratedFromLegacy: true,
-            migratedAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
-          migratedCount += 1;
-        }
-      }
-
-      if (!dryRun) {
-        await writeActivityLog({
-          adminUid: adminActor.uid,
-          adminName: adminActor.displayName,
-          adminRole: adminActor.role,
-          action: 'LEGACY_MESSAGES_MIGRATED',
-          targetType: 'chat_migration',
-          targetId: chatId,
-          details: `reason="${reason}" scanned=${totalScanned} migrated=${migratedCount} unrecoverable=${unrecoverableCount}`
-        });
-      }
-
-      return res.json({
-        ok: true,
-        chatId,
-        dryRun,
-        allParticipantsConsented: allAccepted,
-        consentSummary: Object.fromEntries(consentMap.entries()),
-        keyBackupOwnersFound: keyMaterialsByUid.size,
-        totalScanned,
-        alreadyServerManagedCount,
-        plaintextCount,
-        recoverableCount,
-        migratedCount,
-        unrecoverableCount
-      });
-    } catch {
-      return res.status(500).json({ error: 'Unable to migrate legacy messages.' });
-    }
+    const adminActor = await requireAdminBearer(req, res, ['super_admin', 'admin', 'moderator', 'support_agent']);
+    if (!adminActor) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Disabled: administrators cannot migrate private user conversations to server-managed encryption.'
+    });
   });
 
   return router;

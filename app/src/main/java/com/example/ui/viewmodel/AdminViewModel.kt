@@ -15,11 +15,13 @@ import com.example.data.model.AdminBlockedUsersUiState
 import com.example.data.model.AdminChatListItem
 import com.example.data.model.AdminChatMessagesPage
 import com.example.data.model.AdminChatSummary
+import com.example.data.model.AdminChatsPage
 import com.example.data.model.AdminInspectedMedia
 import com.example.data.model.AdminMigrationReport
 import com.example.data.model.AdminRole
 import com.example.data.model.AdminSection
 import com.example.data.model.AdminUserBlockStat
+import com.example.data.model.AdminWhitelistEntry
 import com.example.data.model.CallSession
 import com.example.data.model.ChatRoom
 import com.example.data.model.PublicProfile
@@ -61,6 +63,18 @@ class AdminViewModel(
     val blockStatsMap: StateFlow<Map<String, AdminUserBlockStat>> = _blockStatsMap.asStateFlow()
 
     private val _backendAdmins = MutableStateFlow<List<AdminAccountRecord>>(emptyList())
+
+    private val _whitelistEntries = MutableStateFlow<List<AdminWhitelistEntry>>(emptyList())
+    val whitelistEntries: StateFlow<List<AdminWhitelistEntry>> = _whitelistEntries.asStateFlow()
+
+    private val _whitelistLoading = MutableStateFlow(false)
+    val whitelistLoading: StateFlow<Boolean> = _whitelistLoading.asStateFlow()
+
+    private val _paginatedChats = MutableStateFlow<AdminChatsPage>(AdminChatsPage())
+    val paginatedChats: StateFlow<AdminChatsPage> = _paginatedChats.asStateFlow()
+
+    private val _paginatedChatsLoading = MutableStateFlow(false)
+    val paginatedChatsLoading: StateFlow<Boolean> = _paginatedChatsLoading.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
@@ -159,8 +173,12 @@ class AdminViewModel(
         _currentSection.value = section
         when (section) {
             AdminSection.DASHBOARD, AdminSection.ANALYTICS -> refreshServerOverview()
-            AdminSection.ADMIN_ROLES -> refreshAdminRoles()
+            AdminSection.ADMIN_ROLES -> {
+                refreshAdminRoles()
+                refreshAdminWhitelist()
+            }
             AdminSection.BLOCKED_USERS, AdminSection.USERS_MANAGEMENT -> refreshBlockedUsers()
+            AdminSection.MESSAGES_AND_CHATS -> searchAdminChats(search = "", reset = true)
             else -> Unit
         }
     }
@@ -180,13 +198,121 @@ class AdminViewModel(
         }
     }
 
-    fun refreshBlockedUsers(search: String = "", status: String = "all") {
+    fun refreshAdminWhitelist() {
+        if (!isBackendConfigured) return
+        val actor = myAdminRecord.value ?: return
+        if (!actor.roleEnum.canManageRoles) return
+        viewModelScope.launch {
+            _whitelistLoading.value = true
+            adminRepository.fetchAdminWhitelist().onSuccess { list ->
+                _whitelistEntries.value = list
+            }.onFailure { err ->
+                _snackbarEvents.emit(err.message ?: "Unable to load admin whitelist.")
+            }
+            _whitelistLoading.value = false
+        }
+    }
+
+    fun addWhitelistEntry(
+        email: String,
+        uid: String,
+        displayName: String,
+        role: AdminRole,
+        active: Boolean,
+        notes: String,
+        onComplete: (Result<AdminWhitelistEntry>) -> Unit
+    ) {
+        val actor = requireVerifiedActor() ?: run {
+            onComplete(Result.failure(IllegalAccessException("Verified administrator access is required.")))
+            return
+        }
+        if (!actor.roleEnum.canManageRoles) {
+            val err = IllegalAccessException("Only Super Admin can manage the admin whitelist.")
+            _snackbarEvents.tryEmit(err.message ?: "Permission denied.")
+            onComplete(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            _isActionLoading.value = true
+            val res = adminRepository.createWhitelistEntry(email, uid, displayName, role, active, notes)
+            _isActionLoading.value = false
+            res.fold(
+                onSuccess = {
+                    _snackbarEvents.emit("Added ${it.identifier} to admin whitelist.")
+                    refreshAdminWhitelist()
+                },
+                onFailure = { err ->
+                    _snackbarEvents.emit(err.message ?: "Failed to add whitelist entry.")
+                }
+            )
+            onComplete(res)
+        }
+    }
+
+    fun updateWhitelistEntry(
+        entryId: String,
+        role: AdminRole? = null,
+        active: Boolean? = null,
+        notes: String? = null
+    ) {
+        val actor = requireVerifiedActor() ?: return
+        if (!actor.roleEnum.canManageRoles) {
+            _snackbarEvents.tryEmit("Only Super Admin can modify the admin whitelist.")
+            return
+        }
+        viewModelScope.launch {
+            _isActionLoading.value = true
+            adminRepository.updateWhitelistEntry(entryId = entryId, role = role, active = active, notes = notes).fold(
+                onSuccess = {
+                    _snackbarEvents.emit("Whitelist entry updated.")
+                    refreshAdminWhitelist()
+                },
+                onFailure = { err ->
+                    _snackbarEvents.emit(err.message ?: "Failed to update whitelist entry.")
+                }
+            )
+            _isActionLoading.value = false
+        }
+    }
+
+    fun deleteWhitelistEntry(entryId: String) {
+        val actor = requireVerifiedActor() ?: return
+        if (!actor.roleEnum.canManageRoles) {
+            _snackbarEvents.tryEmit("Only Super Admin can remove whitelist entries.")
+            return
+        }
+        viewModelScope.launch {
+            _isActionLoading.value = true
+            adminRepository.deleteWhitelistEntry(entryId).fold(
+                onSuccess = {
+                    _snackbarEvents.emit("Whitelist entry removed.")
+                    refreshAdminWhitelist()
+                },
+                onFailure = { err ->
+                    _snackbarEvents.emit(err.message ?: "Failed to remove whitelist entry.")
+                }
+            )
+            _isActionLoading.value = false
+        }
+    }
+
+    fun refreshBlockedUsers(
+        search: String = "",
+        status: String = "all",
+        page: Int = 1,
+        pageSize: Int = 50
+    ) {
         viewModelScope.launch {
             _blockedUsersState.value = AdminBlockedUsersUiState.Loading
-            adminRepository.fetchBlockedUsersSnapshot(search = search, status = status).fold(
+            adminRepository.fetchBlockedUsersSnapshot(
+                search = search,
+                status = status,
+                page = page,
+                pageSize = pageSize
+            ).fold(
                 onSuccess = { snapshot: AdminBlockedUsersSnapshot ->
                     _blockedUsersState.value = AdminBlockedUsersUiState.Success(snapshot)
-                    if (search.isBlank() && status == "all") {
+                    if (search.isBlank() && status == "all" && page == 1) {
                         _blockStatsMap.value = snapshot.userBlockStats.associateBy { it.uid }
                     }
                 },
@@ -196,6 +322,40 @@ class AdminViewModel(
                     )
                 }
             )
+        }
+    }
+
+    fun searchAdminChats(
+        search: String = "",
+        typeFilter: String = "all",
+        reset: Boolean = true
+    ) {
+        if (!isBackendConfigured) return
+        val cursor = if (reset) null else _paginatedChats.value.nextCursor
+        if (!reset && (cursor.isNullOrBlank() || _paginatedChatsLoading.value)) return
+        viewModelScope.launch {
+            _paginatedChatsLoading.value = true
+            adminRepository.fetchAdminChatsPage(
+                search = search,
+                typeFilter = typeFilter,
+                limit = 40,
+                cursor = cursor
+            ).onSuccess { page ->
+                if (reset) {
+                    _paginatedChats.value = page
+                } else {
+                    val existingIds = _paginatedChats.value.chats.mapTo(hashSetOf()) { it.chatId }
+                    val merged = _paginatedChats.value.chats + page.chats.filterNot { existingIds.contains(it.chatId) }
+                    _paginatedChats.value = page.copy(
+                        chats = merged,
+                        totalMatched = merged.size,
+                        scannedCount = _paginatedChats.value.scannedCount + page.scannedCount
+                    )
+                }
+            }.onFailure { err ->
+                _snackbarEvents.emit(err.message ?: "Unable to search conversations.")
+            }
+            _paginatedChatsLoading.value = false
         }
     }
 
@@ -468,85 +628,55 @@ class AdminViewModel(
         adminRepository.logAdminSignOut(actor)
     }
 
-    fun loadSuperAdminChats(
+    fun loadAdminChats(
         search: String = "",
         typeFilter: String = "all",
-        onResult: (Result<List<AdminChatListItem>>) -> Unit
-    ) {
-        val actor = requireVerifiedActor() ?: run {
-            onResult(Result.failure(IllegalAccessException("Verified Super Admin access required.")))
-            return
-        }
-        if (actor.roleEnum != AdminRole.SUPER_ADMIN) {
-            onResult(Result.failure(IllegalAccessException("Full message inspection is restricted to Super Admin.")))
-            return
-        }
-        viewModelScope.launch {
-            onResult(adminRepository.fetchSuperAdminChats(search = search, typeFilter = typeFilter))
-        }
-    }
-
-    fun inspectSuperAdminChatMessages(
-        chatId: String,
-        reason: String,
         cursor: String? = null,
-        onResult: (Result<AdminChatMessagesPage>) -> Unit
+        onResult: (Result<AdminChatsPage>) -> Unit
     ) {
-        val actor = requireVerifiedActor() ?: run {
-            onResult(Result.failure(IllegalAccessException("Verified Super Admin access required.")))
-            return
-        }
-        if (actor.roleEnum != AdminRole.SUPER_ADMIN) {
-            onResult(Result.failure(IllegalAccessException("Full message inspection is restricted to Super Admin.")))
+        requireVerifiedActor() ?: run {
+            onResult(Result.failure(IllegalAccessException("Verified administrator access required.")))
             return
         }
         viewModelScope.launch {
             onResult(
-                adminRepository.fetchSuperAdminChatMessages(
-                    chatId = chatId,
-                    reason = reason,
+                adminRepository.fetchAdminChatsPage(
+                    search = search,
+                    typeFilter = typeFilter,
                     cursor = cursor
                 )
             )
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
+    fun inspectSuperAdminChatMessages(
+        chatId: String,
+        reason: String,
+        cursor: String? = null,
+        onResult: (Result<AdminChatMessagesPage>) -> Unit
+    ) {
+        onResult(Result.failure(UnsupportedOperationException("Private messages are end-to-end encrypted and cannot be decrypted by administrators.")))
+    }
+
+    @Suppress("UNUSED_PARAMETER")
     fun inspectSuperAdminMessageMedia(
         chatId: String,
         messageId: String,
         reason: String,
         onResult: (Result<AdminInspectedMedia>) -> Unit
     ) {
-        val actor = requireVerifiedActor() ?: run {
-            onResult(Result.failure(IllegalAccessException("Verified Super Admin access required.")))
-            return
-        }
-        if (actor.roleEnum != AdminRole.SUPER_ADMIN) {
-            onResult(Result.failure(IllegalAccessException("Media inspection is restricted to Super Admin.")))
-            return
-        }
-        viewModelScope.launch {
-            onResult(adminRepository.fetchSuperAdminMessageMedia(chatId, messageId, reason))
-        }
+        onResult(Result.failure(UnsupportedOperationException("Private media is end-to-end encrypted and cannot be decrypted by administrators.")))
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun runLegacyChatMigration(
         chatId: String,
         dryRun: Boolean,
         reason: String,
         onResult: (Result<AdminMigrationReport>) -> Unit
     ) {
-        val actor = requireVerifiedActor() ?: run {
-            onResult(Result.failure(IllegalAccessException("Verified Super Admin access required.")))
-            return
-        }
-        if (actor.roleEnum != AdminRole.SUPER_ADMIN) {
-            onResult(Result.failure(IllegalAccessException("Legacy migration is restricted to Super Admin.")))
-            return
-        }
-        viewModelScope.launch {
-            onResult(adminRepository.migrateLegacyChat(chatId, dryRun, reason))
-        }
+        onResult(Result.failure(UnsupportedOperationException("Administrators cannot migrate private user conversations.")))
     }
 
     companion object {

@@ -57,6 +57,7 @@ import com.example.data.model.AdminAccountRecord
 import com.example.data.model.AdminActivityLog
 import com.example.data.model.AdminAppSettings
 import com.example.data.model.AdminRole
+import com.example.data.model.AdminWhitelistEntry
 import com.example.data.model.DisappearingTimerOption
 import com.example.data.model.SecurityEventRecord
 import com.example.data.model.UserModerationRecord
@@ -102,7 +103,7 @@ fun AdminSecurityPrivacySection(
                             color = AdminTokens.TextPrimary
                         )
                         Text(
-                            text = "Private messages use X3DH + AES-GCM on-device keys. Firestore rules block admin access to /chats/{chatId}/messages and /calls/{callId}/candidates.",
+                            text = "Private messages use client-side X3DH + AES-GCM encryption with isolated on-device keys. Firestore rules block admin access to /chats/{chatId}/messages, /calls/{callId}/candidates, and /users/{uid}/security/e2ee_key_backup, and backend admin decryption and migration routes are disabled.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AdminTokens.TextSecondary
                         )
@@ -431,11 +432,27 @@ fun AdminRolesSection(
     currentAdminRole: AdminRole,
     isBackendConfigured: Boolean,
     adminAccounts: List<AdminAccountRecord>,
+    whitelistEntries: List<AdminWhitelistEntry> = emptyList(),
+    whitelistLoading: Boolean = false,
+    onRefreshWhitelist: () -> Unit = {},
+    onAddWhitelistEntry: (
+        email: String,
+        uid: String,
+        displayName: String,
+        role: AdminRole,
+        active: Boolean,
+        notes: String,
+        onComplete: (Result<AdminWhitelistEntry>) -> Unit
+    ) -> Unit = { _, _, _, _, _, _, cb -> cb(Result.failure(IllegalStateException("Unavailable"))) },
+    onUpdateWhitelistEntry: (entryId: String, role: AdminRole?, active: Boolean?, notes: String?) -> Unit = { _, _, _, _ -> },
+    onDeleteWhitelistEntry: (entryId: String) -> Unit = {},
     onCreateAdminAccount: (String, String, AdminRole, String, (Result<AdminAccountRecord>) -> Unit) -> Unit,
     onUpdateRoleOrStatus: (String, AdminRole?, String?) -> Unit,
     onRevokeAdmin: (String) -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var showAddWhitelistDialog by remember { mutableStateOf(false) }
+    var deleteWhitelistTarget by remember { mutableStateOf<AdminWhitelistEntry?>(null) }
     var editRoleTarget by remember { mutableStateOf<AdminAccountRecord?>(null) }
     var revokeTarget by remember { mutableStateOf<AdminAccountRecord?>(null) }
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
@@ -602,6 +619,148 @@ fun AdminRolesSection(
                 }
             }
         }
+
+        if (currentAdminRole.canManageRoles) {
+            item {
+                Spacer(modifier = Modifier.height(6.dp))
+                AdminPanelCard(accentBorder = AdminTokens.AccentIndigo.copy(alpha = 0.45f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Admin Whitelist (${whitelistEntries.size})",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = AdminTokens.TextPrimary
+                            )
+                            Text(
+                                text = "Super Admin-only allowlist stored in Firestore. Managed via authenticated backend authorization (no Cloud Functions required).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AdminTokens.TextSecondary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = onRefreshWhitelist,
+                                enabled = isBackendConfigured && !whitelistLoading,
+                                modifier = Modifier.testTag("admin_whitelist_refresh_button")
+                            ) {
+                                Text(if (whitelistLoading) "..." else "Refresh")
+                            }
+                            Button(
+                                onClick = { showAddWhitelistDialog = true },
+                                enabled = isBackendConfigured,
+                                modifier = Modifier.testTag("admin_whitelist_add_button")
+                            ) {
+                                Text("Add Entry")
+                            }
+                        }
+                    }
+
+                    if (!isBackendConfigured) {
+                        Text(
+                            text = "Connect AUTH_BACKEND_BASE_URL to manage whitelist entries securely.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.Amber
+                        )
+                    } else if (whitelistEntries.isEmpty() && !whitelistLoading) {
+                        Text(
+                            text = "No whitelist entries configured yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.TextMuted
+                        )
+                    } else {
+                        whitelistEntries.forEach { entry ->
+                            HorizontalDivider(color = AdminTokens.BorderSubtle)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.displayName.ifBlank { entry.identifier },
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = AdminTokens.TextPrimary
+                                        )
+                                        Text(
+                                            text = buildList {
+                                                if (entry.email.isNotBlank()) add(entry.email)
+                                                if (entry.uid.isNotBlank()) add("UID: ${entry.uid.take(16)}")
+                                            }.joinToString(" • "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = AdminTokens.TextMuted
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        AdminStatusPill(label = entry.roleEnum.label, color = AdminTokens.AccentIndigo)
+                                        AdminStatusPill(
+                                            label = if (entry.active) "Active" else "Paused",
+                                            color = if (entry.active) AdminTokens.Emerald else AdminTokens.Amber
+                                        )
+                                    }
+                                }
+                                if (entry.notes.isNotBlank()) {
+                                    Text(
+                                        text = entry.notes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AdminTokens.TextSecondary
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onUpdateWhitelistEntry(entry.entryId, null, !entry.active, null)
+                                        }
+                                    ) {
+                                        Text(if (entry.active) "Pause" else "Activate")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { deleteWhitelistTarget = entry },
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AdminTokens.Rose)
+                                    ) {
+                                        Text("Remove")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddWhitelistDialog) {
+        AddWhitelistEntryDialog(
+            onDismiss = { showAddWhitelistDialog = false },
+            onAdd = onAddWhitelistEntry
+        )
+    }
+
+    deleteWhitelistTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteWhitelistTarget = null },
+            title = { Text("Remove Whitelist Entry?") },
+            text = {
+                Text("Removes ${target.identifier} (${target.roleEnum.label}) from the admin whitelist.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteWhitelistEntry(target.entryId)
+                        deleteWhitelistTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AdminTokens.Rose)
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteWhitelistTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showCreateDialog) {
@@ -749,6 +908,115 @@ private fun CreateAdminDialog(
         },
         dismissButton = {
             TextButton(enabled = !loading, onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddWhitelistEntryDialog(
+    onDismiss: () -> Unit,
+    onAdd: (
+        email: String,
+        uid: String,
+        displayName: String,
+        role: AdminRole,
+        active: Boolean,
+        notes: String,
+        onComplete: (Result<AdminWhitelistEntry>) -> Unit
+    ) -> Unit
+) {
+    var email by remember { mutableStateOf("") }
+    var uid by remember { mutableStateOf("") }
+    var displayName by remember { mutableStateOf("") }
+    var notes by remember { mutableStateOf("") }
+    var selectedRole by remember { mutableStateOf(AdminRole.MODERATOR) }
+    var active by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Add Whitelist Entry") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it; errorMsg = null },
+                    label = { Text("Email (optional if UID set)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("whitelist_email_input")
+                )
+                OutlinedTextField(
+                    value = uid,
+                    onValueChange = { uid = it; errorMsg = null },
+                    label = { Text("Firebase UID (optional if email set)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("whitelist_uid_input")
+                )
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = { Text("Display Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text("Notes (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Role", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AdminRole.entries.forEach { role ->
+                        FilterChip(
+                            selected = selectedRole == role,
+                            onClick = { selectedRole = role },
+                            label = { Text(role.label) }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Active", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = active, onCheckedChange = { active = it })
+                }
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(errorMsg!!, style = MaterialTheme.typography.bodySmall, color = AdminTokens.Rose)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val cleanEmail = email.trim().lowercase(Locale.US)
+                    val cleanUid = uid.trim()
+                    if (cleanEmail.isBlank() && cleanUid.isBlank()) {
+                        errorMsg = "Provide either an email address or Firebase UID."
+                        return@Button
+                    }
+                    saving = true
+                    onAdd(cleanEmail, cleanUid, displayName.trim(), selectedRole, active, notes.trim()) { res ->
+                        saving = false
+                        res.fold(
+                            onSuccess = { onDismiss() },
+                            onFailure = { errorMsg = it.message ?: "Unable to add whitelist entry." }
+                        )
+                    }
+                },
+                modifier = Modifier.testTag("whitelist_save_button")
+            ) {
+                Text(if (saving) "Saving..." else "Add Entry")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

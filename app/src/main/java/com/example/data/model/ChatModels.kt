@@ -259,6 +259,7 @@ data class ChatMessage(
     val readTimestamps: Map<String, Timestamp> = emptyMap(),
     val reactions: Map<String, String> = emptyMap(),
     val deleted: Boolean = false,
+    val deletedForUids: List<String> = emptyList(),
     @get:PropertyName("isEncrypted")
     @field:PropertyName("isEncrypted")
     val isEncrypted: Boolean = false,
@@ -335,6 +336,10 @@ data class ChatMessage(
 
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         expiresAtEpochMs > 0L && nowMillis >= expiresAtEpochMs
+
+    /** True when the message was hidden using "Delete for Me" by [uid]. */
+    fun isDeletedFor(uid: String): Boolean =
+        uid.isNotBlank() && deletedForUids.contains(uid)
 
     @get:Exclude
     val isViewOncePhoto: Boolean

@@ -478,7 +478,7 @@ fun AdminNotificationsSection(
         item {
             AdminSectionHeader(
                 title = "Notifications",
-                subtitle = "Broadcast system announcements via FCM or schedule targeted alerts"
+                subtitle = "Dispatch system announcements immediately or save pending scheduled drafts"
             )
         }
 
@@ -602,6 +602,11 @@ fun AdminNotificationsSection(
                     }
 
                     if (scheduleLater) {
+                        Text(
+                            text = "Note: Scheduled announcements are saved as PENDING until manually dispatched or a backend scheduler is configured. Cloud Functions are not required.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.Amber
+                        )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(1L to "+1 Hour", 6L to "+6 Hours", 24L to "+24 Hours").forEach { (hrs, label) ->
                                 FilterChip(
@@ -639,7 +644,7 @@ fun AdminNotificationsSection(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (scheduleLater) "Schedule Announcement" else "Dispatch Announcement Now")
+                        Text(if (scheduleLater) "Save as Pending Scheduled" else "Dispatch Announcement Now")
                     }
                 }
             }
@@ -661,14 +666,16 @@ fun AdminNotificationsSection(
             }
         } else {
             items(announcements, key = { it.id }) { ann ->
-                val statusColor = when (ann.status) {
-                    "sent" -> AdminTokens.Emerald
-                    "scheduled" -> AdminTokens.AccentCyan
-                    "failed" -> AdminTokens.Rose
-                    else -> AdminTokens.Amber
+                val isPendingScheduled = ann.status == "scheduled" || ann.deliveryPending
+                val statusColor = when {
+                    ann.status == "sent" -> AdminTokens.Emerald
+                    isPendingScheduled -> AdminTokens.Amber
+                    ann.status == "failed" -> AdminTokens.Rose
+                    else -> AdminTokens.AccentCyan
                 }
-                val ts = if (ann.scheduledAtEpochMs > 0L && ann.status == "scheduled") {
-                    "Scheduled: ${dateFmt.format(Date(ann.scheduledAtEpochMs))}"
+                val statusLabel = if (isPendingScheduled) "PENDING SEND" else ann.status.uppercase(Locale.US)
+                val ts = if (ann.scheduledAtEpochMs > 0L && isPendingScheduled) {
+                    "Target: ${dateFmt.format(Date(ann.scheduledAtEpochMs))} • Pending manual dispatch"
                 } else {
                     ann.createdAt?.toDate()?.let { dateFmt.format(it) } ?: "Pending"
                 }
@@ -685,13 +692,22 @@ fun AdminNotificationsSection(
                             color = AdminTokens.TextPrimary,
                             modifier = Modifier.weight(1f)
                         )
-                        AdminStatusPill(label = ann.status.uppercase(Locale.US), color = statusColor)
+                        AdminStatusPill(label = statusLabel, color = statusColor)
                     }
                     Text(
                         text = ann.body,
                         style = MaterialTheme.typography.bodySmall,
                         color = AdminTokens.TextSecondary
                     )
+                    if (isPendingScheduled) {
+                        Text(
+                            text = ann.deliveryNote.ifBlank {
+                                "Pending manual dispatch — automated scheduled sending is not configured yet."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AdminTokens.Amber
+                        )
+                    }
                     Text(
                         text = "Audience: ${ann.targetAudience} • Sent: ${ann.sentCount} • Failed: ${ann.failedCount} • By ${ann.createdByName.ifBlank { "Admin" }} • $ts",
                         style = MaterialTheme.typography.labelSmall,

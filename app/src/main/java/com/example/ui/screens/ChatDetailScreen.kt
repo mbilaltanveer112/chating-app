@@ -166,6 +166,9 @@ import com.example.ui.components.ChatCategoryBadge
 import com.example.ui.components.ChatDatePill
 import com.example.ui.components.ChatPickerBottomSheet
 import com.example.ui.components.ChatRecoveryCodeDialog
+import com.example.ui.components.ClearChatConfirmDialog
+import com.example.ui.components.DeleteChatConfirmDialog
+import com.example.ui.components.DeleteMessageOptionsDialog
 import com.example.ui.components.ChatTextSizePreset
 import com.example.ui.components.ChatThemeBottomSheet
 import com.example.ui.components.ChatThemedBackground
@@ -323,6 +326,7 @@ fun ChatDetailScreen(
     onConfirmForward: (ChatRoom) -> Unit,
     onToggleReaction: (String, ChatMessage, String) -> Unit,
     onDeleteMessage: (String, String) -> Unit,
+    onDeleteMessageForMe: (String, String) -> Unit = { _, _ -> },
     onTogglePin: (ChatRoom) -> Unit,
     onToggleArchive: (ChatRoom) -> Unit,
     onToggleLockChat: (ChatRoom) -> Unit = {},
@@ -471,6 +475,9 @@ fun ChatDetailScreen(
     var showSafetyNumberDialog by remember { mutableStateOf(false) }
     var showDisappearingDialog by remember { mutableStateOf(false) }
     var showBlockConfirmDialog by remember { mutableStateOf(false) }
+    var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var pendingDeleteMessages by remember(chatId) { mutableStateOf<List<ChatMessage>>(emptyList()) }
     var reportTarget by remember { mutableStateOf<Triple<String, String, ReportCategory>?>(null) }
     var reportMessageContext by remember { mutableStateOf<ChatMessage?>(null) }
 
@@ -499,7 +506,18 @@ fun ChatDetailScreen(
         chatExtrasStore.saveDraft(currentUserId, chatId, inputText)
     }
 
-    val currentMessages = (messagesState as? UiState.Success)?.data.orEmpty()
+    val activeChatKey = chat?.id ?: chatId
+    val clearedAtMs = chatExtras.clearedAtFor(activeChatKey)
+    val rawMessages = (messagesState as? UiState.Success)?.data.orEmpty()
+    val currentMessages = remember(rawMessages, clearedAtMs, currentUserId) {
+        rawMessages.filter { msg ->
+            !msg.isDeletedFor(currentUserId) && (
+                clearedAtMs == null || msg.createdAt?.toDate()?.time.let { msgMs ->
+                    msgMs == null || msgMs > clearedAtMs
+                }
+            )
+        }
+    }
     val leadingHeaderItemCount = (if (isLoadingOlder) 1 else 0) +
         (if (chat != null && (e2eeEnabled || chat.disappearingDurationSeconds > 0L || chat.isArchivedBy(currentUserId))) 1 else 0)
     val searchMatchIndices = remember(currentMessages, inChatSearchQuery) {
@@ -685,7 +703,7 @@ fun ChatDetailScreen(
     var presenceClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // Auto-scroll when new messages arrive and snapshot initial unread incoming messages for the divider pill
-    val messages = (messagesState as? UiState.Success)?.data.orEmpty()
+    val messages = currentMessages
     val latestOutgoingMessageId = remember(messages, currentUserId) {
         messages.lastOrNull { it.senderId == currentUserId && !it.deleted }?.id
     }
@@ -1142,7 +1160,7 @@ fun ChatDetailScreen(
                     }
                     val canCopyBatch = selectedMessages.any { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() && it.displayText.isNotBlank() }
                     val canForwardBatch = selectedMessages.any { !it.deleted && !it.viewOnce && it.decryptionError.isBlank() }
-                    val canDeleteBatch = chat != null && selectedMessages.all { it.senderId == currentUserId && !it.deleted }
+                    val canDeleteBatch = chat != null && selectedMessages.isNotEmpty()
                     MessageSelectionTopBar(
                         selectedCount = selectedMessages.size,
                         allStarred = allStarred,
@@ -1204,355 +1222,62 @@ fun ChatDetailScreen(
                             selectedMessageIds = emptySet()
                         },
                         onDeleteSelected = {
-                            val activeRoom = chat
-                            if (activeRoom != null) {
-                                val count = selectedMessages.size
-                                selectedMessages.forEach { target ->
-                                    onDeleteMessage(activeRoom.id, target.id)
-                                }
-                                onNotify("Deleted $count message${if (count == 1) "" else "s"}")
+                            if (chat != null && selectedMessages.isNotEmpty()) {
+                                pendingDeleteMessages = selectedMessages
                             }
-                            selectedMessageIds = emptySet()
                         }
                     )
                 } else {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = headerBg,
-                        navigationIconContentColor = headerContent,
-                        titleContentColor = headerContent,
-                        actionIconContentColor = headerContent
-                    ),
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("chat_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back to chats",
-                                tint = headerContent
-                            )
-                        }
+                ChatDetailTopBar(
+                    context = context,
+                    chat = chat,
+                    roomTitle = roomTitle,
+                    currentUserId = currentUserId,
+                    otherUid = otherUid,
+                    otherProfile = otherProfile,
+                    currentMessages = currentMessages,
+                    chatTheme = chatTheme,
+                    effectiveAccent = effectiveAccent,
+                    headerBg = headerBg,
+                    headerContent = headerContent,
+                    headerSecondary = headerSecondary,
+                    peerVisibleOnline = peerVisibleOnline,
+                    isPeerBlocked = isPeerBlocked,
+                    isBlockedEitherWay = isBlockedEitherWay,
+                    isChatLocked = isChatLocked,
+                    isRecording = isRecording,
+                    isRecordingPaused = isRecordingPaused,
+                    isPreviewReady = previewVoiceFile != null,
+                    pendingVoiceViewOnce = pendingVoiceViewOnce,
+                    othersTyping = othersTyping,
+                    typingSummary = typingSummary,
+                    statusSubtitle = statusSubtitle,
+                    showCallMenu = showCallMenu,
+                    onShowCallMenuChange = { showCallMenu = it },
+                    showHeaderMenu = showHeaderMenu,
+                    onShowHeaderMenuChange = { showHeaderMenu = it },
+                    onBack = onBack,
+                    onOpenChatInfo = { showChatInfo = true },
+                    onStartVoiceCall = onStartVoiceCall,
+                    onStartVideoCall = onStartVideoCall,
+                    onOpenSearch = { showInChatSearch = true },
+                    onOpenSharedMedia = { showSharedMediaSheet = true },
+                    onOpenDisappearing = { showDisappearingDialog = true },
+                    onToggleLockChat = onToggleLockChat,
+                    onOpenSafetyNumber = { showSafetyNumberDialog = true },
+                    onOpenThemeSheet = { showThemeSheet = true },
+                    onOpenWallpaperSheet = { showWallpaperSheet = true },
+                    onTogglePin = onTogglePin,
+                    onToggleArchive = onToggleArchive,
+                    onUnblockUser = onUnblockUser,
+                    onRequestBlockConfirm = { showBlockConfirmDialog = true },
+                    onRequestReportUser = { targetUid, targetName ->
+                        reportMessageContext = null
+                        reportTarget = Triple(targetUid, targetName, ReportCategory.HARASSMENT)
                     },
-                    title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(enabled = chat != null) { showChatInfo = true }
-                                .padding(end = 6.dp)
-                                .testTag("chat_header_info_button")
-                        ) {
-                            UserAvatar(
-                                name = roomTitle,
-                                avatarData = otherProfile?.avatarData.orEmpty(),
-                                photoUrl = otherProfile?.photoUrl.orEmpty(),
-                                isOnline = peerVisibleOnline,
-                                isGroup = chat?.isGroup ?: false,
-                                size = 38.dp
-                            )
-                            Column(modifier = Modifier.weight(1f, fill = false)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = roomTitle,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontSize = 17.sp,
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = headerContent,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (chatTheme.tag != ChatCategoryTag.NONE) {
-                                        ChatCategoryBadge(
-                                            tag = chatTheme.tag,
-                                            accentColor = effectiveAccent
-                                        )
-                                    }
-                                }
-                                val headerStatusMode = resolveChatHeaderStatusMode(
-                                    isRecording = isRecording,
-                                    isRecordingPaused = isRecordingPaused,
-                                    isPreviewReady = previewVoiceFile != null,
-                                    othersTyping = othersTyping
-                                )
-                                com.example.ui.components.ChatDetailHeaderStatus(
-                                    mode = headerStatusMode,
-                                    pendingVoiceViewOnce = pendingVoiceViewOnce,
-                                    isGroup = chat?.isGroup == true,
-                                    typingSummary = typingSummary,
-                                    statusSubtitle = statusSubtitle,
-                                    peerVisibleOnline = peerVisibleOnline,
-                                    isPeerBlocked = isPeerBlocked,
-                                    isBlockedEitherWay = isBlockedEitherWay,
-                                    effectiveAccent = effectiveAccent,
-                                    headerSecondary = headerSecondary
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        if (chat != null) {
-                            val callTargetProfile = remember(chat, otherUid, otherProfile, roomTitle, currentUserId, isPeerBlocked) {
-                                if (!chat.isGroup && otherUid != null && otherUid != currentUserId && !isPeerBlocked) {
-                                    otherProfile ?: PublicProfile(userId = otherUid, displayName = roomTitle)
-                                } else {
-                                    null
-                                }
-                            }
-                            if (callTargetProfile != null) {
-                                Box {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center,
-                                        modifier = Modifier
-                                            .height(48.dp)
-                                            .clip(RoundedCornerShape(24.dp))
-                                            .clickable { showCallMenu = true }
-                                            .padding(horizontal = 8.dp)
-                                            .testTag("chat_call_menu_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Call,
-                                            contentDescription = "Start call",
-                                            tint = headerContent,
-                                            modifier = Modifier.size(23.dp)
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Rounded.ArrowDropDown,
-                                            contentDescription = null,
-                                            tint = headerContent,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = showCallMenu,
-                                        onDismissRequest = { showCallMenu = false }
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("Voice call") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Outlined.Call,
-                                                    contentDescription = "Start voice call"
-                                                )
-                                            },
-                                            onClick = {
-                                                showCallMenu = false
-                                                onStartVoiceCall(chat, callTargetProfile)
-                                            },
-                                            modifier = Modifier.testTag("voice_call_button")
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Video call") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Rounded.Videocam,
-                                                    contentDescription = "Start video call"
-                                                )
-                                            },
-                                            onClick = {
-                                                showCallMenu = false
-                                                onStartVideoCall(chat, callTargetProfile)
-                                            },
-                                            modifier = Modifier.testTag("video_call_button")
-                                        )
-                                    }
-                                }
-                            }
-                            Box {
-                                IconButton(
-                                    onClick = { showHeaderMenu = true },
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .testTag("chat_more_options_button")
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.MoreVert,
-                                        contentDescription = "Chat options",
-                                        tint = headerContent
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showHeaderMenu,
-                                    onDismissRequest = { showHeaderMenu = false }
-                                ) {
-                                    val pinned = chat.isPinnedBy(currentUserId)
-                                    val archived = chat.isArchivedBy(currentUserId)
-                                    DropdownMenuItem(
-                                        text = { Text("Search in chat") },
-                                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showInChatSearch = true
-                                        },
-                                        modifier = Modifier.testTag("chat_search_menu_item")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Media, docs & links") },
-                                        leadingIcon = { Icon(Icons.Rounded.PermMedia, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showSharedMediaSheet = true
-                                        },
-                                        modifier = Modifier.testTag("chat_media_gallery_menu_item")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Disappearing messages (${chat.disappearingOption.shortLabel})") },
-                                        leadingIcon = { Icon(Icons.Rounded.Timer, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showDisappearingDialog = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(if (isChatLocked) "Unlock chat" else "Lock chat") },
-                                        leadingIcon = {
-                                            Icon(
-                                                if (isChatLocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
-                                                contentDescription = null
-                                            )
-                                        },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            onToggleLockChat(chat)
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Encryption & Safety Number") },
-                                        leadingIcon = { Icon(Icons.Rounded.EnhancedEncryption, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showSafetyNumberDialog = true
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Customize theme") },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Palette,
-                                                contentDescription = null,
-                                                tint = effectiveAccent
-                                            )
-                                        },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showThemeSheet = true
-                                        },
-                                        modifier = Modifier.testTag("chat_theme_button")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Chat wallpaper") },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Wallpaper,
-                                                contentDescription = null,
-                                                tint = effectiveAccent
-                                            )
-                                        },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            showWallpaperSheet = true
-                                        },
-                                        modifier = Modifier.testTag("chat_wallpaper_button")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(if (pinned) "Unpin" else "Pin chat") },
-                                        leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            onTogglePin(chat)
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Export chat transcript") },
-                                        leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            ChatExportHelper.shareTranscript(
-                                                context = context,
-                                                roomTitle = roomTitle,
-                                                messages = currentMessages,
-                                                currentUserId = currentUserId,
-                                                onResult = onNotify
-                                            )
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(if (archived) "Unarchive" else "Archive") },
-                                        leadingIcon = { Icon(Icons.Rounded.Archive, contentDescription = null) },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            onToggleArchive(chat)
-                                        }
-                                    )
-                                    if (!chat.isGroup && otherUid != null && otherUid != currentUserId) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = if (isPeerBlocked) "Unblock user" else "Block user",
-                                                    color = if (isPeerBlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Rounded.Block,
-                                                    contentDescription = null,
-                                                    tint = if (isPeerBlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                                )
-                                            },
-                                            onClick = {
-                                                showHeaderMenu = false
-                                                if (isPeerBlocked) {
-                                                    onUnblockUser(otherUid, roomTitle)
-                                                } else {
-                                                    showBlockConfirmDialog = true
-                                                }
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Report user") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Rounded.Report,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.error
-                                                )
-                                            },
-                                            onClick = {
-                                                showHeaderMenu = false
-                                                reportMessageContext = null
-                                                reportTarget = Triple(otherUid, roomTitle, ReportCategory.HARASSMENT)
-                                            }
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("Delete chat") },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Delete,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
-                                        },
-                                        onClick = {
-                                            showHeaderMenu = false
-                                            onDeleteChat(chat)
-                                            onBack()
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    onRequestClearChat = { showClearConfirmDialog = true },
+                    onRequestDeleteChat = { showDeleteConfirmDialog = true },
+                    onNotify = onNotify
                 )
                 }
                 HorizontalDivider(
@@ -1699,10 +1424,10 @@ fun ChatDetailScreen(
                         }
                     }
                 }
-                val hasLockedMessages = remember(messagesState) {
-                    (messagesState as? UiState.Success)?.data?.any {
+                val hasLockedMessages = remember(currentMessages) {
+                    currentMessages.any {
                         !it.deleted && it.decryptionError.contains("another device", ignoreCase = true)
-                    } == true
+                    }
                 }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = hasLockedMessages || recoveryBackupState.isLockedOnThisDevice
@@ -1773,7 +1498,7 @@ fun ChatDetailScreen(
                             )
                         }
                         is UiState.Success -> {
-                            if (messagesState.data.isEmpty() && !othersTyping) {
+                            if (currentMessages.isEmpty() && !othersTyping) {
                                 if (!isSyncing) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
@@ -1790,12 +1515,16 @@ fun ChatDetailScreen(
                                             verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             Text(
-                                                text = "No messages yet",
+                                                text = if (clearedAtMs != null) "Chat cleared" else "No messages yet",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 color = if (useClassicLightChat) ChatInkDark else MaterialTheme.colorScheme.onSurface
                                             )
                                             Text(
-                                                text = "Send a message, voice note, or photo to start chatting.",
+                                                text = if (clearedAtMs != null) {
+                                                    "Older messages are hidden on this device. Send a message to continue."
+                                                } else {
+                                                    "Send a message, voice note, or photo to start chatting."
+                                                },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = if (useClassicLightChat) ChatMutedSecondary else MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -1941,11 +1670,11 @@ fun ChatDetailScreen(
                                     }
 
                                     itemsIndexed(
-                                        items = messagesState.data,
+                                        items = currentMessages,
                                         key = { _, it -> it.id },
                                         contentType = { _, it -> it.messageType.wireValue }
                                     ) { index, msg ->
-                                        val prevMsg = if (index > 0) messagesState.data[index - 1] else null
+                                        val prevMsg = if (index > 0) currentMessages[index - 1] else null
                                         val msgDate = msg.createdAt?.toDate()
                                         val prevDate = prevMsg?.createdAt?.toDate()
                                         val currentDateKey = msgDate?.let { chatDateKey(it) }
@@ -2181,6 +1910,8 @@ fun ChatDetailScreen(
                                                                         } else {
                                                                             selectedMessageIds + msg.id
                                                                         }
+                                                                    } else if (msg.deleted) {
+                                                                        pendingDeleteMessages = listOf(msg)
                                                                     } else {
                                                                         msgMenuExpanded = true
                                                                     }
@@ -3005,7 +2736,7 @@ fun ChatDetailScreen(
                                                             onRemind = if (msg.viewOnce) null else ({ reminderTargetMessage = msg }),
                                                             onSelect = { selectedMessageIds = selectedMessageIds + msg.id },
                                                             onMessageInfo = { inspectReadInfoMessageId = msg.id },
-                                                            onDelete = { onDeleteMessage(chat.id, msg.id) },
+                                                            onDelete = { pendingDeleteMessages = listOf(msg) },
                                                             onReport = {
                                                                 reportMessageContext = msg
                                                                 reportTarget = Triple(
@@ -3665,6 +3396,59 @@ fun ChatDetailScreen(
         onSubmitReport = onSubmitReport,
         onNotify = onNotify
     )
+
+    if (showClearConfirmDialog && chat != null) {
+        ClearChatConfirmDialog(
+            roomTitle = roomTitle,
+            onConfirm = {
+                showClearConfirmDialog = false
+                scope.launch {
+                    chatExtrasStore.clearChatLocally(currentUserId, chat.id)
+                    onNotify("Chat cleared on this device")
+                }
+            },
+            onDismiss = { showClearConfirmDialog = false }
+        )
+    }
+
+    if (showDeleteConfirmDialog && chat != null) {
+        DeleteChatConfirmDialog(
+            roomTitle = roomTitle,
+            isGroup = chat.isGroup,
+            onConfirm = {
+                showDeleteConfirmDialog = false
+                onDeleteChat(chat)
+                onBack()
+            },
+            onDismiss = { showDeleteConfirmDialog = false }
+        )
+    }
+
+    if (pendingDeleteMessages.isNotEmpty() && chat != null) {
+        val targets = pendingDeleteMessages
+        val canDeleteForEveryone = targets.all { it.senderId == currentUserId && !it.deleted }
+        DeleteMessageOptionsDialog(
+            messageCount = targets.size,
+            canDeleteForEveryone = canDeleteForEveryone,
+            onDeleteForEveryone = {
+                val activeRoom = chat
+                targets.forEach { target ->
+                    onDeleteMessage(activeRoom.id, target.id)
+                }
+                pendingDeleteMessages = emptyList()
+                selectedMessageIds = emptySet()
+            },
+            onDeleteForMe = {
+                val activeRoom = chat
+                targets.forEach { target ->
+                    onDeleteMessageForMe(activeRoom.id, target.id)
+                }
+                pendingDeleteMessages = emptyList()
+                selectedMessageIds = emptySet()
+            },
+            onDismiss = { pendingDeleteMessages = emptyList() }
+        )
+    }
 }
 
 

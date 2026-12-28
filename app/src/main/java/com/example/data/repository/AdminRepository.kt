@@ -7,9 +7,11 @@ import com.example.data.auth.AdminAuthApi
 import com.example.data.auth.AdminBootstrapStatusDto
 import com.example.data.auth.AdminBroadcastRequestDto
 import com.example.data.auth.AdminCreateRoleRequestDto
+import com.example.data.auth.AdminCreateWhitelistRequestDto
 import com.example.data.auth.AdminLoginRequestDto
 import com.example.data.auth.AdminReviewBlockRequestDto
 import com.example.data.auth.AdminUpdateRoleRequestDto
+import com.example.data.auth.AdminUpdateWhitelistRequestDto
 import com.example.data.auth.AdminUserStatusRequestDto
 import com.example.data.auth.ApiErrorDto
 import com.example.data.auth.MongoAuthRepository
@@ -19,19 +21,19 @@ import com.example.data.model.AdminAnnouncement
 import com.example.data.model.AdminAppSettings
 import com.example.data.model.AdminBlockHistoryEntry
 import com.example.data.model.AdminBlockedUserEntry
+import com.example.data.model.AdminBlockedUsersPagination
 import com.example.data.model.AdminBlockedUsersSnapshot
 import com.example.data.model.AdminBlockedUsersSummary
-import com.example.data.auth.AdminMigrateChatRequestDto
 import com.example.data.model.AdminChatListItem
 import com.example.data.model.AdminChatMessagesPage
 import com.example.data.model.AdminChatParticipantMeta
 import com.example.data.model.AdminChatSummary
+import com.example.data.model.AdminChatsPage
 import com.example.data.model.AdminClaimsParser
 import com.example.data.model.AdminInspectedMedia
-import com.example.data.model.AdminInspectedMessage
 import com.example.data.model.AdminMigrationReport
 import com.example.data.model.AdminRole
-import com.example.data.model.SERVER_MANAGED_ADMIN_NOTICE
+import com.example.data.model.AdminWhitelistEntry
 import com.example.data.model.AdminUserBlockStat
 import com.example.data.model.CallSession
 import com.example.data.model.ChatRoom
@@ -282,31 +284,15 @@ class AdminRepository(
 
         emitAll(
             combine(docFlow, observeAuthClaims(userId)) { docRecord, claims ->
-                val effectiveRole = AdminClaimsParser.resolveEffectiveAdminRole(
+                if (docRecord == null) return@combine null
+                AdminClaimsParser.resolveEffectiveAdminRole(
                     claims = claims,
-                    adminDocExists = docRecord != null,
-                    adminDocActive = docRecord?.active,
-                    adminDocStatus = docRecord?.status,
-                    adminDocRole = docRecord?.role
+                    adminDocExists = true,
+                    adminDocActive = docRecord.active,
+                    adminDocStatus = docRecord.status,
+                    adminDocRole = docRecord.role
                 ) ?: return@combine null
-
-                if (docRecord != null) {
-                    docRecord
-                } else {
-                    val user = auth.currentUser
-                    val claimUsername = (claims["username"] as? String).orEmpty()
-                    AdminAccountRecord(
-                        id = userId,
-                        uid = userId,
-                        username = claimUsername,
-                        displayName = user?.displayName?.takeIf { it.isNotBlank() }
-                            ?: claimUsername.ifBlank { user?.email.orEmpty().ifBlank { "PulseChat Admin" } },
-                        email = user?.email.orEmpty(),
-                        role = effectiveRole.wireValue,
-                        status = "active",
-                        active = true
-                    )
-                }
+                docRecord
             }
         )
     }
@@ -738,12 +724,16 @@ class AdminRepository(
                 )
             )
             if (res.status == "scheduled") {
-                "Announcement scheduled."
+                res.deliveryNote.ifBlank {
+                    "Saved as pending scheduled announcement (automated scheduler not configured; manual dispatch required)."
+                }
             } else {
                 "Dispatched to ${res.sentCount} device(s) across ${res.recipientCount} recipient(s)."
             }
         } else {
             val isScheduled = scheduledAtEpochMs > System.currentTimeMillis() + 30_000L
+            val deliveryNote =
+                "Pending manual dispatch — automated scheduled sending is not configured yet."
             db.collection("admin_notifications").document(announcementId).set(
                 mapOf(
                     "title" to title.trim().take(100),
@@ -752,6 +742,8 @@ class AdminRepository(
                     "targetGroupId" to targetGroupId,
                     "targetUserIds" to targetUserIds.take(100),
                     "status" to if (isScheduled) "scheduled" else "draft",
+                    "deliveryPending" to isScheduled,
+                    "deliveryNote" to if (isScheduled) deliveryNote else "",
                     "scheduledAtEpochMs" to scheduledAtEpochMs.coerceAtLeast(0L),
                     "sentCount" to 0,
                     "failedCount" to 0,
@@ -767,10 +759,10 @@ class AdminRepository(
                 action = if (isScheduled) "NOTIFICATION_SCHEDULED" else "NOTIFICATION_DRAFT_SAVED",
                 targetType = "notification",
                 targetId = announcementId,
-                details = "$title (Saved locally; connect AUTH_BACKEND_BASE_URL for live FCM dispatch)"
+                details = "$title (Saved locally; manual dispatch required)"
             )
             if (isScheduled) {
-                "Scheduled announcement saved in Firestore."
+                deliveryNote
             } else {
                 "Announcement saved as draft (connect Node.js FCM backend for multicast push delivery)."
             }
@@ -904,11 +896,142 @@ class AdminRepository(
         throw Exception(mapBackendError(err, "Unable to revoke admin access."))
     }
 
+    // --- Super Admin ONLY: Admin Whitelist Management ---
+
+    suspend fun fetchAdminWhitelist(): Result<List<AdminWhitelistEntry>> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val res = api.listAdminWhitelist(bearer)
+            Result.success(
+                res.entries.map { dto ->
+                    AdminWhitelistEntry(
+                        entryId = dto.entryId,
+                        email = dto.email,
+                        uid = dto.uid,
+                        displayName = dto.displayName,
+                        role = dto.role,
+                        active = dto.active,
+                        notes = dto.notes,
+                        addedByUid = dto.addedByUid,
+                        createdAtEpochMs = dto.createdAtEpochMs,
+                        updatedAtEpochMs = dto.updatedAtEpochMs
+                    )
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to load admin whitelist.")))
+        }
+    }
+
+    suspend fun createWhitelistEntry(
+        email: String,
+        uid: String,
+        displayName: String,
+        role: AdminRole,
+        active: Boolean,
+        notes: String
+    ): Result<AdminWhitelistEntry> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val res = api.createWhitelistEntry(
+                bearerToken = bearer,
+                body = AdminCreateWhitelistRequestDto(
+                    email = email.trim().lowercase(Locale.US),
+                    uid = uid.trim(),
+                    displayName = displayName.trim(),
+                    role = role.wireValue,
+                    active = active,
+                    notes = notes.trim()
+                )
+            )
+            val dto = res.entry ?: return Result.failure(IllegalStateException("Missing created whitelist entry."))
+            Result.success(
+                AdminWhitelistEntry(
+                    entryId = dto.entryId,
+                    email = dto.email,
+                    uid = dto.uid,
+                    displayName = dto.displayName,
+                    role = dto.role,
+                    active = dto.active,
+                    notes = dto.notes,
+                    addedByUid = dto.addedByUid,
+                    createdAtEpochMs = dto.createdAtEpochMs,
+                    updatedAtEpochMs = dto.updatedAtEpochMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to add whitelist entry.")))
+        }
+    }
+
+    suspend fun updateWhitelistEntry(
+        entryId: String,
+        role: AdminRole? = null,
+        active: Boolean? = null,
+        displayName: String? = null,
+        notes: String? = null
+    ): Result<AdminWhitelistEntry> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            val res = api.updateWhitelistEntry(
+                bearerToken = bearer,
+                entryId = entryId,
+                body = AdminUpdateWhitelistRequestDto(
+                    role = role?.wireValue,
+                    active = active,
+                    displayName = displayName?.trim(),
+                    notes = notes?.trim()
+                )
+            )
+            val dto = res.entry ?: return Result.failure(IllegalStateException("Missing updated whitelist entry."))
+            Result.success(
+                AdminWhitelistEntry(
+                    entryId = dto.entryId,
+                    email = dto.email,
+                    uid = dto.uid,
+                    displayName = dto.displayName,
+                    role = dto.role,
+                    active = dto.active,
+                    notes = dto.notes,
+                    addedByUid = dto.addedByUid,
+                    createdAtEpochMs = dto.createdAtEpochMs,
+                    updatedAtEpochMs = dto.updatedAtEpochMs
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to update whitelist entry.")))
+        }
+    }
+
+    suspend fun deleteWhitelistEntry(entryId: String): Result<Unit> {
+        val api = apiLazy.getOrElse { return Result.failure(it) }
+        return try {
+            val bearer = requireBearer()
+            api.deleteWhitelistEntry(bearer, entryId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(mapBackendError(e, "Unable to remove whitelist entry.")))
+        }
+    }
+
     // --- Blocked Users Oversight & Safe Chat Metadata Summary ---
 
     suspend fun fetchBlockedUsersSnapshot(
         search: String = "",
-        status: String = "all"
+        status: String = "all",
+        page: Int = 1,
+        pageSize: Int = 50
     ): Result<AdminBlockedUsersSnapshot> {
         val api = apiLazy.getOrElse { return Result.failure(it) }
         return try {
@@ -916,7 +1039,9 @@ class AdminRepository(
             val dto = api.getBlockedUsers(
                 bearerToken = bearer,
                 search = search.trim(),
-                status = status.trim().lowercase(Locale.US).ifBlank { "all" }
+                status = status.trim().lowercase(Locale.US).ifBlank { "all" },
+                page = page.coerceAtLeast(1),
+                pageSize = pageSize.coerceIn(1, 100)
             )
             Result.success(
                 AdminBlockedUsersSnapshot(
@@ -961,6 +1086,18 @@ class AdminRepository(
                             totalUnblocksIssued = s.totalUnblocksIssued
                         )
                     },
+                    pagination = AdminBlockedUsersPagination(
+                        page = dto.pagination.page,
+                        pageSize = dto.pagination.pageSize,
+                        totalActiveBlocks = dto.pagination.totalActiveBlocks,
+                        totalHistoryEvents = dto.pagination.totalHistoryEvents,
+                        totalStats = dto.pagination.totalStats,
+                        hasMoreActive = dto.pagination.hasMoreActive,
+                        hasMoreHistory = dto.pagination.hasMoreHistory,
+                        hasMoreStats = dto.pagination.hasMoreStats,
+                        scannedUsers = dto.pagination.scannedUsers,
+                        truncated = dto.pagination.truncated
+                    ),
                     summary = AdminBlockedUsersSummary(
                         totalActiveBlocks = dto.summary.totalActiveBlocks,
                         totalHistoryEvents = dto.summary.totalHistoryEvents,
@@ -1046,167 +1183,84 @@ class AdminRepository(
         messageCount = null,
         createdAtEpochMs = chatRoom.createdAt?.toDate()?.time ?: 0L,
         lastActivityEpochMs = chatRoom.lastActivityEpochMs(),
-        encryptionStatus = "server_managed_encryption",
-        contentNotice = SERVER_MANAGED_ADMIN_NOTICE
+        encryptionStatus = "end_to_end_encrypted",
+        contentNotice = E2EE_ADMIN_CONTENT_NOTICE
     )
 
-    suspend fun fetchSuperAdminChats(
+    suspend fun fetchAdminChatsPage(
         search: String = "",
         typeFilter: String = "all",
-        limit: Int = 50
-    ): Result<List<AdminChatListItem>> {
+        limit: Int = 40,
+        cursor: String? = null
+    ): Result<AdminChatsPage> {
         val service = apiLazy.getOrElse { return Result.failure(it) }
         return try {
             val bearer = requireBearer()
-            val dto = service.listSuperAdminChats(bearer, search.trim(), typeFilter.trim(), limit)
+            val dto = service.listSuperAdminChats(
+                bearerToken = bearer,
+                search = search.trim(),
+                type = typeFilter.trim(),
+                limit = limit,
+                cursor = cursor?.takeIf { it.isNotBlank() }
+            )
             Result.success(
-                dto.chats.map { c ->
-                    AdminChatListItem(
-                        chatId = c.chatId,
-                        type = c.type,
-                        title = c.title,
-                        participantCount = c.participantCount,
-                        participants = c.participants.map {
-                            AdminChatParticipantMeta(uid = it.uid, username = it.username, displayName = it.displayName)
-                        },
-                        messageCount = c.messageCount,
-                        lastMessageType = c.lastMessageType,
-                        lastActivityEpochMs = c.lastActivityEpochMs,
-                        createdAtEpochMs = c.createdAtEpochMs,
-                        encryptionStatus = c.encryptionStatus
-                    )
-                }
+                AdminChatsPage(
+                    chats = dto.chats.map { c ->
+                        AdminChatListItem(
+                            chatId = c.chatId,
+                            type = c.type,
+                            title = c.title,
+                            participantCount = c.participantCount,
+                            participants = c.participants.map {
+                                AdminChatParticipantMeta(uid = it.uid, username = it.username, displayName = it.displayName)
+                            },
+                            messageCount = c.messageCount,
+                            lastMessageType = c.lastMessageType,
+                            lastActivityEpochMs = c.lastActivityEpochMs,
+                            createdAtEpochMs = c.createdAtEpochMs,
+                            encryptionStatus = c.encryptionStatus.ifBlank { "end_to_end_encrypted" }
+                        )
+                    },
+                    totalMatched = dto.totalMatched,
+                    scannedCount = dto.scannedCount,
+                    hasMore = dto.hasMore,
+                    nextCursor = dto.nextCursor
+                )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(IllegalStateException(mapBackendError(e, "Unable to load Super Admin conversations.")))
+            Result.failure(IllegalStateException(mapBackendError(e, "Unable to search conversation metadata.")))
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     suspend fun fetchSuperAdminChatMessages(
         chatId: String,
         reason: String,
         cursor: String? = null,
         limit: Int = 30
-    ): Result<AdminChatMessagesPage> {
-        val service = apiLazy.getOrElse { return Result.failure(it) }
-        return try {
-            val bearer = requireBearer()
-            val dto = service.getSuperAdminChatMessages(
-                bearerToken = bearer,
-                chatId = chatId,
-                reason = reason.trim(),
-                cursor = cursor?.takeIf { it.isNotBlank() },
-                limit = limit
-            )
-            Result.success(
-                AdminChatMessagesPage(
-                    chatId = dto.chatId,
-                    type = dto.type,
-                    title = dto.title,
-                    participants = dto.participants.map {
-                        AdminChatParticipantMeta(uid = it.uid, username = it.username, displayName = it.displayName)
-                    },
-                    totalMessageCount = dto.totalMessageCount,
-                    returnedCount = dto.returnedCount,
-                    hasMore = dto.hasMore,
-                    nextCursor = dto.nextCursor,
-                    encryptionPolicy = dto.encryptionPolicy,
-                    messages = dto.messages.map { m ->
-                        AdminInspectedMessage(
-                            messageId = m.messageId,
-                            senderId = m.senderId,
-                            senderName = m.senderName,
-                            senderUsername = m.senderUsername,
-                            type = m.type,
-                            text = m.text,
-                            replyToSenderName = m.replyToSenderName,
-                            replyToPreview = m.replyToPreview,
-                            createdAtEpochMs = m.createdAtEpochMs,
-                            deleted = m.deleted,
-                            encryptionMode = m.encryptionMode,
-                            decryptionStatus = m.decryptionStatus,
-                            migratedFromLegacy = m.migratedFromLegacy,
-                            hasMedia = m.hasMedia,
-                            mediaUrl = m.mediaUrl,
-                            mediaFileName = m.mediaFileName,
-                            mediaMimeType = m.mediaMimeType,
-                            mediaSizeBytes = m.mediaSizeBytes,
-                            durationMs = m.durationMs
-                        )
-                    }
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(IllegalStateException(mapBackendError(e, "Unable to inspect conversation messages.")))
-        }
-    }
+    ): Result<AdminChatMessagesPage> = Result.failure(
+        UnsupportedOperationException(E2EE_ADMIN_CONTENT_NOTICE)
+    )
 
+    @Suppress("UNUSED_PARAMETER")
     suspend fun fetchSuperAdminMessageMedia(
         chatId: String,
         messageId: String,
         reason: String
-    ): Result<AdminInspectedMedia> {
-        val service = apiLazy.getOrElse { return Result.failure(it) }
-        return try {
-            val bearer = requireBearer()
-            val dto = service.getSuperAdminMessageMedia(bearer, chatId, messageId, reason.trim())
-            Result.success(
-                AdminInspectedMedia(
-                    chatId = dto.chatId,
-                    messageId = dto.messageId,
-                    type = dto.type,
-                    mediaData = dto.mediaData,
-                    mediaUrl = dto.mediaUrl,
-                    mediaFileName = dto.mediaFileName,
-                    mediaMimeType = dto.mediaMimeType,
-                    durationMs = dto.durationMs
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(IllegalStateException(mapBackendError(e, "Unable to load decrypted media.")))
-        }
-    }
+    ): Result<AdminInspectedMedia> = Result.failure(
+        UnsupportedOperationException("Private media attachments are end-to-end encrypted and cannot be decrypted by administrators.")
+    )
 
+    @Suppress("UNUSED_PARAMETER")
     suspend fun migrateLegacyChat(
         chatId: String,
         dryRun: Boolean,
         reason: String = ""
-    ): Result<AdminMigrationReport> {
-        val service = apiLazy.getOrElse { return Result.failure(it) }
-        return try {
-            val bearer = requireBearer()
-            val dto = service.migrateLegacyChat(
-                bearerToken = bearer,
-                chatId = chatId,
-                body = AdminMigrateChatRequestDto(dryRun = dryRun, reason = reason.trim())
-            )
-            Result.success(
-                AdminMigrationReport(
-                    chatId = dto.chatId,
-                    dryRun = dto.dryRun,
-                    allParticipantsConsented = dto.allParticipantsConsented,
-                    consentSummary = dto.consentSummary,
-                    keyBackupOwnersFound = dto.keyBackupOwnersFound,
-                    totalScanned = dto.totalScanned,
-                    alreadyServerManagedCount = dto.alreadyServerManagedCount,
-                    plaintextCount = dto.plaintextCount,
-                    recoverableCount = dto.recoverableCount,
-                    migratedCount = dto.migratedCount,
-                    unrecoverableCount = dto.unrecoverableCount
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(IllegalStateException(mapBackendError(e, "Unable to migrate legacy messages.")))
-        }
-    }
+    ): Result<AdminMigrationReport> = Result.failure(
+        UnsupportedOperationException("Administrators cannot migrate private user conversations to server-managed encryption.")
+    )
 
     suspend fun logAdminSignOut(actor: AdminAccountRecord) {
         runCatching {

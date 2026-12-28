@@ -62,6 +62,10 @@ fun AdminPanelRoot(
     val blockedUsersState by adminViewModel.blockedUsersState.collectAsStateWithLifecycle()
     val blockStatsMap by adminViewModel.blockStatsMap.collectAsStateWithLifecycle()
     val adminRoles by adminViewModel.adminRoles.collectAsStateWithLifecycle()
+    val whitelistEntries by adminViewModel.whitelistEntries.collectAsStateWithLifecycle()
+    val whitelistLoading by adminViewModel.whitelistLoading.collectAsStateWithLifecycle()
+    val paginatedChats by adminViewModel.paginatedChats.collectAsStateWithLifecycle()
+    val paginatedChatsLoading by adminViewModel.paginatedChatsLoading.collectAsStateWithLifecycle()
     val analytics by adminViewModel.analytics.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -165,26 +169,25 @@ fun AdminPanelRoot(
                         AdminSection.BLOCKED_USERS -> AdminBlockedUsersSection(
                             currentAdminRole = currentRole,
                             blockedUsersState = blockedUsersState,
-                            onRefresh = adminViewModel::refreshBlockedUsers,
+                            onRefresh = { search, status, page ->
+                                adminViewModel.refreshBlockedUsers(search = search, status = status, page = page)
+                            },
                             onSubmitReview = adminViewModel::reviewBlockActivity
                         )
-                        AdminSection.MESSAGES_AND_CHATS -> if (currentRole == AdminRole.SUPER_ADMIN) {
-                            AdminSuperAdminMessageViewerSection(
-                                onLoadChats = adminViewModel::loadSuperAdminChats,
-                                onInspectMessages = adminViewModel::inspectSuperAdminChatMessages,
-                                onInspectMedia = adminViewModel::inspectSuperAdminMessageMedia,
-                                onMigrateChat = adminViewModel::runLegacyChatMigration
-                            )
-                        } else {
-                            AdminMessagesChatsSection(
-                                chats = chats,
-                                reports = reports,
-                                onInspectChatSummary = adminViewModel::loadChatSummary,
-                                onOpenReportInModeration = {
-                                    adminViewModel.selectSection(AdminSection.REPORTS_AND_MODERATION)
-                                }
-                            )
-                        }
+                        AdminSection.MESSAGES_AND_CHATS -> AdminMessagesChatsSection(
+                            chats = chats,
+                            reports = reports,
+                            paginatedChats = paginatedChats,
+                            paginatedChatsLoading = paginatedChatsLoading,
+                            isBackendConfigured = adminViewModel.isBackendConfigured,
+                            onSearchServerChats = { search, reset ->
+                                adminViewModel.searchAdminChats(search = search, reset = reset)
+                            },
+                            onInspectChatSummary = adminViewModel::loadChatSummary,
+                            onOpenReportInModeration = {
+                                adminViewModel.selectSection(AdminSection.REPORTS_AND_MODERATION)
+                            }
+                        )
                         AdminSection.CALLS_MANAGEMENT -> AdminCallsSection(
                             calls = calls
                         )
@@ -230,6 +233,12 @@ fun AdminPanelRoot(
                             currentAdminRole = currentRole,
                             isBackendConfigured = adminViewModel.isBackendConfigured,
                             adminAccounts = adminRoles,
+                            whitelistEntries = whitelistEntries,
+                            whitelistLoading = whitelistLoading,
+                            onRefreshWhitelist = adminViewModel::refreshAdminWhitelist,
+                            onAddWhitelistEntry = adminViewModel::addWhitelistEntry,
+                            onUpdateWhitelistEntry = adminViewModel::updateWhitelistEntry,
+                            onDeleteWhitelistEntry = adminViewModel::deleteWhitelistEntry,
                             onCreateAdminAccount = adminViewModel::createAdminAccount,
                             onUpdateRoleOrStatus = adminViewModel::updateAdminRoleOrStatus,
                             onRevokeAdmin = adminViewModel::revokeAdminRole

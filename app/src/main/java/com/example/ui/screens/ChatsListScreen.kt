@@ -65,6 +65,8 @@ import com.example.security.PrivacyVisibilityResolver
 import com.example.ui.components.ArchiveInactiveChatsBottomSheet
 import com.example.ui.components.ChatThemeBottomSheet
 import com.example.ui.components.ChatsListSkeleton
+import com.example.ui.components.ClearChatConfirmDialog
+import com.example.ui.components.DeleteChatConfirmDialog
 import com.example.ui.components.JoinGroupByCodeDialog
 import com.example.ui.components.PulseQrTarget
 import com.example.ui.components.QrScannerSheet
@@ -87,6 +89,7 @@ fun ChatsListScreen(
     lockedChatIds: Set<String> = emptySet(),
     mutedChatIds: Set<String> = emptySet(),
     draftByChat: Map<String, String> = emptyMap(),
+    clearedAtByChat: Map<String, Long> = emptyMap(),
     blockedUserIds: Set<String> = emptySet(),
     extraUsersMap: Map<String, PublicProfile> = emptyMap(),
     blockedEitherWayUserIds: Set<String> = blockedUserIds,
@@ -102,6 +105,7 @@ fun ChatsListScreen(
     onToggleMuteChat: (ChatRoom) -> Unit = {},
     onOpenLockedChatsVault: () -> Unit = {},
     onOpenGlobalStarred: () -> Unit = {},
+    onClearChat: (ChatRoom) -> Unit = {},
     onDeleteChat: (ChatRoom) -> Unit,
     onUpdateChatTheme: (ChatRoom, ChatThemePreference?) -> Unit = { _, _ -> },
     onApplyGlobalChatTheme: (ChatThemePreference?) -> Unit = {},
@@ -117,6 +121,8 @@ fun ChatsListScreen(
     var showJoinGroupDialog by remember { mutableStateOf(false) }
     var showQrScannerSheet by remember { mutableStateOf(false) }
     var themeSheetRoom by remember { mutableStateOf<ChatRoom?>(null) }
+    var pendingDeleteRoom by remember { mutableStateOf<ChatRoom?>(null) }
+    var pendingClearRoom by remember { mutableStateOf<ChatRoom?>(null) }
     val activeFilter = if (showArchived) ChatListFilter.ARCHIVED else selectedTabFilter
 
     val allContacts = remember(usersState) {
@@ -485,15 +491,29 @@ fun ChatsListScreen(
                         )
                     }
 
-                    val messageMatches = remember(messagesByChat, chatsState.data, currentUserId, searchQuery, lockedChatIds) {
+                    val messageMatches = remember(messagesByChat, clearedAtByChat, chatsState.data, currentUserId, searchQuery, lockedChatIds) {
                         if (!isSearching) emptyList()
-                        else ChatSearchMatcher.searchMessagesAcrossChats(
-                            messagesByChat = messagesByChat,
-                            chats = chatsState.data,
-                            currentUserId = currentUserId,
-                            query = searchQuery,
-                            lockedChatIds = lockedChatIds
-                        )
+                        else {
+                            val visibleMessagesByChat = if (clearedAtByChat.isEmpty()) {
+                                messagesByChat
+                            } else {
+                                messagesByChat.mapValues { (cid, msgs) ->
+                                    val clearedMs = clearedAtByChat[cid] ?: 0L
+                                    if (clearedMs <= 0L) msgs
+                                    else msgs.filter { m ->
+                                        val msgMs = m.createdAt?.toDate()?.time
+                                        msgMs == null || msgMs > clearedMs
+                                    }
+                                }
+                            }
+                            ChatSearchMatcher.searchMessagesAcrossChats(
+                                messagesByChat = visibleMessagesByChat,
+                                chats = chatsState.data,
+                                currentUserId = currentUserId,
+                                query = searchQuery,
+                                lockedChatIds = lockedChatIds
+                            )
+                        }
                     }
 
                     val showLockedBanner = !isSearching && activeFilter == ChatListFilter.INBOX && lockedCount > 0
@@ -638,6 +658,7 @@ fun ChatsListScreen(
                                             isLocked = lockedChatIds.contains(room.id),
                                             isMuted = mutedChatIds.contains(room.id),
                                             draftText = draftByChat[room.id].orEmpty(),
+                                            clearedAtMs = clearedAtByChat[room.id] ?: 0L,
                                             isDarkTheme = isDarkTheme,
                                             themeSpec = chatThemes[room.id],
                                             typingClockMs = typingClockMs,
@@ -649,7 +670,8 @@ fun ChatsListScreen(
                                             onToggleLock = onToggleLockChat,
                                             onToggleMute = onToggleMuteChat,
                                             onCustomizeTheme = { themeSheetRoom = it },
-                                            onDeleteChat = onDeleteChat
+                                            onClearChat = { pendingClearRoom = it },
+                                            onDeleteChat = { pendingDeleteRoom = it }
                                         )
                                     }
                                 }
@@ -669,6 +691,7 @@ fun ChatsListScreen(
                                             isLocked = lockedChatIds.contains(room.id),
                                             isMuted = mutedChatIds.contains(room.id),
                                             draftText = draftByChat[room.id].orEmpty(),
+                                            clearedAtMs = clearedAtByChat[room.id] ?: 0L,
                                             isDarkTheme = isDarkTheme,
                                             themeSpec = chatThemes[room.id],
                                             typingClockMs = typingClockMs,
@@ -680,7 +703,8 @@ fun ChatsListScreen(
                                             onToggleLock = onToggleLockChat,
                                             onToggleMute = onToggleMuteChat,
                                             onCustomizeTheme = { themeSheetRoom = it },
-                                            onDeleteChat = onDeleteChat
+                                            onClearChat = { pendingClearRoom = it },
+                                            onDeleteChat = { pendingDeleteRoom = it }
                                         )
                                     }
                                 }
@@ -778,6 +802,7 @@ fun ChatsListScreen(
                                         isLocked = lockedChatIds.contains(room.id),
                                         isMuted = mutedChatIds.contains(room.id),
                                         draftText = draftByChat[room.id].orEmpty(),
+                                        clearedAtMs = clearedAtByChat[room.id] ?: 0L,
                                         isDarkTheme = isDarkTheme,
                                         themeSpec = chatThemes[room.id],
                                         typingClockMs = typingClockMs,
@@ -789,7 +814,8 @@ fun ChatsListScreen(
                                         onToggleLock = onToggleLockChat,
                                         onToggleMute = onToggleMuteChat,
                                         onCustomizeTheme = { themeSheetRoom = it },
-                                        onDeleteChat = onDeleteChat
+                                        onClearChat = { pendingClearRoom = it },
+                                        onDeleteChat = { pendingDeleteRoom = it }
                                     )
                                 }
                             }
@@ -843,6 +869,31 @@ fun ChatsListScreen(
                 onScanQrTarget(target)
             },
             onDismiss = { showQrScannerSheet = false }
+        )
+    }
+
+    val deleteTarget = pendingDeleteRoom
+    if (deleteTarget != null) {
+        DeleteChatConfirmDialog(
+            roomTitle = deleteTarget.displayTitleFor(currentUserId),
+            isGroup = deleteTarget.isGroup,
+            onConfirm = {
+                pendingDeleteRoom = null
+                onDeleteChat(deleteTarget)
+            },
+            onDismiss = { pendingDeleteRoom = null }
+        )
+    }
+
+    val clearTarget = pendingClearRoom
+    if (clearTarget != null) {
+        ClearChatConfirmDialog(
+            roomTitle = clearTarget.displayTitleFor(currentUserId),
+            onConfirm = {
+                pendingClearRoom = null
+                onClearChat(clearTarget)
+            },
+            onDismiss = { pendingClearRoom = null }
         )
     }
 }

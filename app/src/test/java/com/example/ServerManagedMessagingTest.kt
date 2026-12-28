@@ -104,9 +104,10 @@ class ServerManagedMessagingTest {
         assertEquals("pending", defaults.migrationConsentStatus)
         assertEquals("server_managed_v1", defaults.encryptionPolicyVersion)
 
-        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("Super Admin"))
-        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("audit logged"))
-        assertTrue(E2EE_ADMIN_CONTENT_NOTICE.contains("Super Admin"))
+        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("zero-knowledge"))
+        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("cannot decrypt"))
+        assertTrue(E2EE_ADMIN_CONTENT_NOTICE.contains("end-to-end encrypted"))
+        assertTrue(E2EE_ADMIN_CONTENT_NOTICE.contains("cannot decrypt"))
         assertTrue(ServerMessageRepository.HONEST_DISCLOSURE.contains("not end-to-end encryption"))
     }
 }

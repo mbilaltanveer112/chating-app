@@ -34,14 +34,16 @@ class AdminBlockedUsersAndE2eeTest {
     }
 
     @Test
-    fun serverManagedAdminNoticeMatchesHonestPolicy() {
+    fun e2eeAdminNoticeEnforcesZeroKnowledgePolicy() {
         assertEquals(
-            "Full message inspection is restricted to verified Super Admin accounts.",
+            "Private messages are end-to-end encrypted. Administrators can inspect metadata only and cannot decrypt private message content.",
             E2EE_ADMIN_CONTENT_NOTICE
         )
         val summary = AdminChatSummary(chatId = "chat_123", messageCount = 14L)
-        assertEquals(SERVER_MANAGED_ADMIN_NOTICE, summary.contentNotice)
-        assertEquals("server_managed_encryption", summary.encryptionStatus)
+        assertEquals(E2EE_ADMIN_CONTENT_NOTICE, summary.contentNotice)
+        assertEquals("end_to_end_encrypted", summary.encryptionStatus)
+        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("zero-knowledge end-to-end encryption"))
+        assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("cannot decrypt private messages"))
     }
 
     @Test

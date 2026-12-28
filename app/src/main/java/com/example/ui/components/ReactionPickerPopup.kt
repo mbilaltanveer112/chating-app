@@ -426,24 +426,21 @@ fun MessageReactionActionPopup(
                                     onMessageInfo()
                                 }
                             )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 2.dp),
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-                            )
-                            PopupActionRow(
-                                label = "Delete",
-                                icon = Icons.Rounded.Delete,
-                                isDestructive = true,
-                                onClick = {
-                                    onDismiss()
-                                    onDelete()
-                                }
-                            )
-                        } else {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(vertical = 2.dp),
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-                            )
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 2.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                        )
+                        PopupActionRow(
+                            label = "Delete",
+                            icon = Icons.Rounded.Delete,
+                            isDestructive = true,
+                            onClick = {
+                                onDismiss()
+                                onDelete()
+                            }
+                        )
+                        if (!isFromMe) {
                             PopupActionRow(
                                 label = "Report message",
                                 icon = Icons.Rounded.Report,

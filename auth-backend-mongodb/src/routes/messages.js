@@ -318,6 +318,10 @@ export function createMessagesRouter({
         const data = snap.data() || {};
         const memberUids = Array.isArray(data.memberUids) ? data.memberUids : ctx.memberUids;
         if (!memberUids.includes(user.uid)) continue;
+        if (data.deleted === true) {
+          items[snap.id] = { ok: false, deleted: true };
+          continue;
+        }
 
         const mode = classifyMessageEncryptionMode(data);
         if (mode !== ENCRYPTION_MODE_SERVER_V1) {

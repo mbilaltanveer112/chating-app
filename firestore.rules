@@ -53,13 +53,14 @@ service cloud.firestore {
     }
 
     function isAdminRecordActive() {
+      let adminData = get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
       return hasAdminDoc() &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true &&
-        (!('status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status != 'suspended') &&
-        ('role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-         isValidAdminRoleName(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role) &&
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == request.auth.token.adminRole);
+        adminData.active == true &&
+        (!('status' in adminData) || adminData.status == 'active') &&
+        (!('uid' in adminData) || adminData.uid == request.auth.uid) &&
+        ('role' in adminData &&
+         isValidAdminRoleName(adminData.role) &&
+         adminData.role == request.auth.token.adminRole);
     }
 
     function resolvedAdminRole() {
@@ -296,11 +297,21 @@ service cloud.firestore {
     }
 
     function isValidAdminDoc(userId, data) {
-      return isValidAdminRoleName(data.role) &&
+      return data.keys().hasOnly([
+               'uid', 'username', 'displayName', 'email', 'role', 'status',
+               'active', 'whitelistManaged', 'lastLoginAtEpochMs', 'createdAtEpochMs',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidAdminRoleName(data.role) &&
              (!('uid' in data) || data.uid == userId) &&
              (!('username' in data) || (data.username is string && data.username.size() <= 50)) &&
              (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 50)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             (!('status' in data) || data.status in ['active', 'suspended']) &&
              (!('active' in data) || data.active is bool) &&
+             (!('whitelistManaged' in data) || data.whitelistManaged is bool) &&
+             (!('lastLoginAtEpochMs' in data) || (data.lastLoginAtEpochMs is int && data.lastLoginAtEpochMs >= 0)) &&
+             (!('createdAtEpochMs' in data) || (data.createdAtEpochMs is int && data.createdAtEpochMs >= 0)) &&
              (!('createdAt' in data) || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
@@ -456,6 +467,7 @@ service cloud.firestore {
              (!('readTimestamps' in data) || (data.readTimestamps is map && data.readTimestamps.size() <= 20)) &&
              (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 20)) &&
              (!('deleted' in data) || data.deleted is bool) &&
+             (!('deletedForUids' in data) || isBoundedStringList(data.deletedForUids, 0, 20)) &&
              (!('isEncrypted' in data) || data.isEncrypted is bool) &&
              (!('encryptionVersion' in data) || (data.encryptionVersion is int && data.encryptionVersion >= 0 && data.encryptionVersion <= 10)) &&
              (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 16000)) &&
@@ -541,50 +553,97 @@ service cloud.firestore {
              );
     }
 
-    function isReceiptMessageUpdate(inc, changed) {
-      return changed.hasOnly([
+    function isReceiptMessageUpdate(inc, ex, changed) {
+      return changed.hasAny([
+        'deliveredByUids', 'deliveredTimestamps',
+        'readByUids', 'readTimestamps', 'reactions'
+      ]) &&
+      changed.hasOnly([
         'deliveredByUids', 'deliveredTimestamps',
         'readByUids', 'readTimestamps', 'reactions', 'updatedAt'
       ]) &&
-      (!('deliveredByUids' in inc) || isBoundedStringList(inc.deliveredByUids, 0, 20)) &&
-      (!('deliveredTimestamps' in inc) || (inc.deliveredTimestamps is map && inc.deliveredTimestamps.size() <= 20)) &&
-      (!('readByUids' in inc) || isBoundedStringList(inc.readByUids, 0, 20)) &&
-      (!('readTimestamps' in inc) || (inc.readTimestamps is map && inc.readTimestamps.size() <= 20)) &&
-      (!('reactions' in inc) || (inc.reactions is map && inc.reactions.size() <= 20)) &&
-      (!('updatedAt' in inc) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+      (!('deliveredByUids' in changed) || isBoundedStringList(inc.deliveredByUids, 0, 20)) &&
+      (!('deliveredTimestamps' in changed) || (inc.deliveredTimestamps is map && inc.deliveredTimestamps.size() <= 20)) &&
+      (!('readByUids' in changed) || isBoundedStringList(inc.readByUids, 0, 20)) &&
+      (!('readTimestamps' in changed) || (inc.readTimestamps is map && inc.readTimestamps.size() <= 20)) &&
+      (!('reactions' in changed) || (inc.reactions is map && inc.reactions.size() <= 20)) &&
+      (!('updatedAt' in changed) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
     }
 
     function isPollVoteUpdate(inc, ex, changed) {
-      let exVotes = ex.get('pollVotes', {});
-      let incVotes = inc.get('pollVotes', {});
       return ex.type == 'poll' &&
+             'pollVotes' in changed &&
              changed.hasOnly(['pollVotes', 'updatedAt']) &&
-             incVotes is map &&
-             incVotes.size() <= 20 &&
-             incVotes.diff(exVotes).affectedKeys().hasOnly([request.auth.uid]) &&
-             incVotes.get(request.auth.uid, '') is string &&
-             incVotes.get(request.auth.uid, '').size() <= 40 &&
-             (!('updatedAt' in inc) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+             inc.pollVotes is map &&
+             inc.pollVotes.size() <= 20 &&
+             inc.pollVotes.diff(ex.get('pollVotes', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+             inc.pollVotes.get(request.auth.uid, '') is string &&
+             inc.pollVotes.get(request.auth.uid, '').size() <= 40 &&
+             (!('updatedAt' in changed) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+    }
+
+    function isSelfDeleteMessageForMeUpdate(inc, ex, changed) {
+      let uid = request.auth.uid;
+      return 'deletedForUids' in changed &&
+             changed.hasOnly(['deletedForUids', 'updatedAt']) &&
+             isBoundedStringList(inc.deletedForUids, 1, 20) &&
+             uid in inc.deletedForUids &&
+             inc.deletedForUids.removeAll([uid]).hasAll(ex.get('deletedForUids', []).removeAll([uid])) &&
+             ex.get('deletedForUids', []).removeAll([uid]).hasAll(inc.deletedForUids.removeAll([uid])) &&
+             (!('updatedAt' in changed) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+    }
+
+    function isSenderDeleteForEveryoneUpdate(inc, ex, changed) {
+      return request.auth.uid == ex.senderId &&
+             'deleted' in changed &&
+             ex.get('deleted', false) == false &&
+             inc.deleted == true &&
+             inc.text == 'This message was deleted' &&
+             changed.hasOnly([
+               'text', 'deleted', 'mediaData', 'mediaUrl', 'mediaStoragePath',
+               'mediaFileName', 'mediaMimeType', 'mediaSizeBytes',
+               'encryptedPayload', 'encryptedMediaData', 'wrappedKeys',
+               'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
+               'updatedAt'
+             ]) &&
+             (!('mediaData' in changed) || inc.mediaData == '') &&
+             (!('mediaUrl' in changed) || inc.mediaUrl == '') &&
+             (!('mediaStoragePath' in changed) || inc.mediaStoragePath == '') &&
+             (!('mediaFileName' in changed) || inc.mediaFileName == '') &&
+             (!('mediaMimeType' in changed) || inc.mediaMimeType == '') &&
+             (!('mediaSizeBytes' in changed) || inc.mediaSizeBytes == 0) &&
+             (!('encryptedPayload' in changed) || inc.encryptedPayload == '') &&
+             (!('encryptedMediaData' in changed) || inc.encryptedMediaData == '') &&
+             (!('wrappedKeys' in changed) || (inc.wrappedKeys is map && inc.wrappedKeys.size() == 0)) &&
+             (!('serverEncryptedPayload' in changed) || inc.serverEncryptedPayload == '') &&
+             (!('serverEncryptedMedia' in changed) || inc.serverEncryptedMedia == '') &&
+             (!('serverWrappedDek' in changed) || inc.serverWrappedDek == '') &&
+             (!('updatedAt' in changed) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
+    }
+
+    function isSenderEditMessageUpdate(inc, ex, changed) {
+      return request.auth.uid == ex.senderId &&
+             !('deleted' in changed) &&
+             ex.get('deleted', false) == false &&
+             changed.hasAny(['text', 'encryptedPayload', 'encryptedMediaData', 'wrappedKeys']) &&
+             changed.hasOnly([
+               'text', 'encryptedPayload', 'encryptedMediaData', 'wrappedKeys', 'updatedAt'
+             ]) &&
+             (!('text' in changed) || (inc.text is string && inc.text.size() <= 4000)) &&
+             (!('encryptedPayload' in changed) || (inc.encryptedPayload is string && inc.encryptedPayload.size() <= 16000)) &&
+             (!('encryptedMediaData' in changed) || (inc.encryptedMediaData is string && inc.encryptedMediaData.size() <= 650000)) &&
+             (!('wrappedKeys' in changed) || (inc.wrappedKeys is map && inc.wrappedKeys.size() <= 20)) &&
+             (!('updatedAt' in changed) || (inc.updatedAt is timestamp && inc.updatedAt <= request.time));
     }
 
     function canUpdateMessage(inc, ex) {
       let changed = inc.diff(ex).affectedKeys();
-      return request.auth.uid in ex.memberUids &&
-             inc.chatId == ex.chatId &&
-             inc.senderId == ex.senderId &&
-             inc.createdAt == ex.createdAt &&
-             inc.get('viewOnce', false) == ex.get('viewOnce', false) &&
-             (
-               isReceiptMessageUpdate(inc, changed) ||
-               isPollVoteUpdate(inc, ex, changed) ||
-               (request.auth.uid == ex.senderId &&
-                changed.hasOnly([
-                  'text', 'deleted', 'mediaData', 'mediaUrl', 'mediaStoragePath', 'encryptedPayload',
-                  'encryptedMediaData', 'wrappedKeys', 'updatedAt'
-                ]) &&
-                isValidMessage(inc)) ||
-               isViewOnceConsumptionUpdate(inc, ex, changed)
-             );
+      return isSelfDeleteMessageForMeUpdate(inc, ex, changed) ||
+             isSenderDeleteForEveryoneUpdate(inc, ex, changed) ||
+             isSenderEditMessageUpdate(inc, ex, changed) ||
+             isReceiptMessageUpdate(inc, ex, changed) ||
+             isPollVoteUpdate(inc, ex, changed) ||
+             (ex.get('viewOnce', false) == true && isViewOnceConsumptionUpdate(inc, ex, changed));
     }
 
     function isValidCallType(t) {
@@ -931,7 +990,11 @@ service cloud.firestore {
                        isValidId(userId) &&
                        isSuperAdmin() &&
                        isValidAdminDoc(userId, incoming()) &&
-                       (request.auth.uid != userId || (incoming().role == 'super_admin' && (!('active' in incoming()) || incoming().active == true)));
+                       (request.auth.uid != userId || (
+                         incoming().role == 'super_admin' &&
+                         (!('active' in incoming()) || incoming().active == true) &&
+                         (!('status' in incoming()) || incoming().status == 'active')
+                       ));
 
       allow delete: if isSignedIn() &&
                        isValidId(userId) &&
@@ -1010,7 +1073,8 @@ service cloud.firestore {
                        ]) &&
                        (
                          resolvedAdminRole() in ['super_admin', 'admin', 'moderator'] ||
-                         incoming().status in ['pending', 'under_review']
+                         (existing().status in ['pending', 'under_review'] &&
+                          incoming().status in ['pending', 'under_review'])
                        ) &&
                        isValidReport(incoming());
 
@@ -1146,7 +1210,7 @@ service cloud.firestore {
                            'durationMs', 'waveform', 'replyToMessageId', 'replyToSenderName',
                            'replyToPreview', 'forwardedFrom', 'deliveredByUids', 'deliveredTimestamps',
                            'readByUids', 'readTimestamps', 'reactions',
-                           'deleted', 'isEncrypted', 'encryptionVersion', 'encryptedPayload',
+                           'deleted', 'deletedForUids', 'isEncrypted', 'encryptionVersion', 'encryptedPayload',
                            'encryptedMediaData', 'wrappedKeys', 'encryptionMode', 'serverKeyId',
                            'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
                            'migratedFromLegacy', 'migratedAt', 'expiresAtEpochMs',
@@ -1163,6 +1227,11 @@ service cloud.firestore {
         allow update: if isSignedIn() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
+                         request.auth.uid in resource.data.memberUids &&
+                         request.resource.data.chatId == resource.data.chatId &&
+                         request.resource.data.senderId == resource.data.senderId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         request.resource.data.get('viewOnce', false) == resource.data.get('viewOnce', false) &&
                          canUpdateMessage(request.resource.data, resource.data);
 
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) &&
@@ -1394,6 +1463,9 @@ service cloud.firestore {
                        isValidId(userId) &&
                        userId != request.auth.uid &&
                        isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
+                       (isSuperAdmin() ||
+                        !exists(/databases/$(database)/documents/admins/$(userId)) ||
+                        get(/databases/$(database)/documents/admins/$(userId)).data.role != 'super_admin') &&
                        incoming().updatedByUid == request.auth.uid &&
                        isValidUserModeration(userId, incoming());
 
@@ -1401,6 +1473,9 @@ service cloud.firestore {
                        isValidId(userId) &&
                        userId != request.auth.uid &&
                        isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
+                       (isSuperAdmin() ||
+                        !exists(/databases/$(database)/documents/admins/$(userId)) ||
+                        get(/databases/$(database)/documents/admins/$(userId)).data.role != 'super_admin') &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedByUid == request.auth.uid &&
@@ -1447,6 +1522,7 @@ service cloud.firestore {
                        isValidId(logId) &&
                        isAdmin() &&
                        incoming().adminUid == request.auth.uid &&
+                       incoming().adminRole == resolvedAdminRole() &&
                        isValidAdminActivityLog(incoming());
 
       allow update, delete: if false;
@@ -1459,6 +1535,7 @@ service cloud.firestore {
                        isValidId(logId) &&
                        isAdmin() &&
                        incoming().adminUid == request.auth.uid &&
+                       (!('adminRole' in incoming()) || incoming().adminRole == resolvedAdminRole()) &&
                        incoming().keys().hasAll(['adminUid', 'actionType', 'timestamp', 'targetDocumentId']) &&
                        incoming().keys().hasOnly([
                          'adminUid', 'actionType', 'timestamp', 'targetDocumentId',

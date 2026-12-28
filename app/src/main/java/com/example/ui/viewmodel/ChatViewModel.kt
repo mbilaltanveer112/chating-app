@@ -302,7 +302,9 @@ class ChatViewModel(
                         }
                     }
 
-                    val liveRemote = mergedRaw.filterNot { it.isExpired(now) }
+                    val liveRemote = mergedRaw.filterNot {
+                        it.isExpired(now) || it.isDeletedFor(currentUserId)
+                    }
                     val pendingServerMsgs = if (serverMessageRepository?.isConfigured() == true) {
                         liveRemote.filter {
                             !it.deleted &&
@@ -375,7 +377,8 @@ class ChatViewModel(
                         _isSyncing.value = true
                         val currentDeletedAt = activeChat.value?.deletedAtFor(currentUserId)
                         val visibleCached = cachedForChat?.filter {
-                            currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0
+                            !it.isDeletedFor(currentUserId) &&
+                                (currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0)
                         }
                         if (!visibleCached.isNullOrEmpty()) {
                             emit(UiState.Success(visibleCached))
@@ -389,7 +392,8 @@ class ChatViewModel(
                         Log.w(TAG, "Error observing messages for $id", root)
                         val currentDeletedAt = activeChat.value?.deletedAtFor(currentUserId)
                         val fallback = (latestCachedByChat[id] ?: cachedForChat)?.filter {
-                            currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0
+                            !it.isDeletedFor(currentUserId) &&
+                                (currentDeletedAt == null || it.createdAt == null || it.createdAt.compareTo(currentDeletedAt) > 0)
                         }
                         if (!fallback.isNullOrEmpty()) {
                             emit(UiState.Success(fallback))
@@ -403,7 +407,9 @@ class ChatViewModel(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = initialChatId?.takeIf { it.isNotBlank() }?.let { id ->
-                sharedCachedMessages("$currentUserId|$id")?.let { UiState.Success(it) }
+                sharedCachedMessages("$currentUserId|$id")?.let { cached ->
+                    UiState.Success(cached.filterNot { it.isDeletedFor(currentUserId) })
+                }
             } ?: UiState.Loading
         )
 
@@ -575,10 +581,9 @@ class ChatViewModel(
                     exhaustedChats.add(id)
                     _hasMoreMessages.value = false
                 }
-                val visibleOlder = if (deletedAt == null) {
-                    olderBatch
-                } else {
-                    olderBatch.filter { it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0 }
+                val visibleOlder = olderBatch.filter { msg ->
+                    !msg.isDeletedFor(currentUserId) &&
+                        (deletedAt == null || msg.createdAt == null || msg.createdAt.compareTo(deletedAt) > 0)
                 }
                 if (visibleOlder.isNotEmpty()) {
                     _olderMessages.update { map ->
@@ -1536,20 +1541,101 @@ class ChatViewModel(
     }
 
     fun deleteMessage(chatId: String, messageId: String) {
-        val storagePath = (messagesState.value as? UiState.Success)?.data
+        if (chatId.isBlank() || messageId.isBlank()) return
+        val targetMsg = (messagesState.value as? UiState.Success)?.data
             ?.firstOrNull { it.id == messageId }
-            ?.mediaStoragePath
-            .orEmpty()
+        if (targetMsg != null && targetMsg.senderId != currentUserId) {
+            emitError("Only the sender can delete this message for everyone.")
+            return
+        }
+        if (targetMsg != null && targetMsg.deleted) {
+            emitError("This message was already deleted.")
+            return
+        }
+        val storagePath = targetMsg?.mediaStoragePath.orEmpty()
         viewModelScope.launch {
             dataSource.deleteMessage(chatId, messageId)
                 .onSuccess {
+                    messageSecurityBridge.evictMessage(messageId)
+                    updateCachedMessageAsDeletedForEveryone(chatId, messageId)
                     if (storagePath.isNotBlank()) {
                         mediaStorage.deleteMediaByPath(storagePath)
                     }
+                    emitSnackbar("Message deleted for everyone")
                 }
                 .onFailure { e ->
-                    emitError(e.localizedMessage ?: "Failed to delete message")
+                    emitError(e.localizedMessage ?: "Failed to delete message for everyone")
                 }
+        }
+    }
+
+    /**
+     * Hides a message only for the current user via a persistent per-user Firestore record.
+     * Shared content, media, E2EE fields, and other participants' views remain untouched.
+     */
+    fun deleteMessageForMe(chatId: String, messageId: String) {
+        if (chatId.isBlank() || messageId.isBlank()) return
+        viewModelScope.launch {
+            dataSource.deleteMessageForMe(chatId, messageId)
+                .onSuccess {
+                    messageSecurityBridge.evictMessage(messageId)
+                    pruneMessageFromLocalCaches(chatId, messageId)
+                    emitSnackbar("Message deleted for you")
+                }
+                .onFailure { e ->
+                    emitError(e.localizedMessage ?: "Failed to delete message for you")
+                }
+        }
+    }
+
+    private fun pruneMessageFromLocalCaches(chatId: String, messageId: String) {
+        _olderMessages.update { map ->
+            val existing = map[chatId] ?: return@update map
+            val remaining = existing.filterNot { it.id == messageId }
+            if (remaining.size == existing.size) map
+            else if (remaining.isEmpty()) map - chatId
+            else map + (chatId to remaining)
+        }
+        removePendingMessage(chatId, messageId)
+        val filtered = latestCachedByChat[chatId]?.filterNot { it.id == messageId }
+        if (filtered != null) {
+            latestCachedByChat[chatId] = filtered
+            putSharedCachedMessages("$currentUserId|$chatId", filtered)
+        }
+    }
+
+    private fun updateCachedMessageAsDeletedForEveryone(chatId: String, messageId: String) {
+        val markDeleted: (ChatMessage) -> ChatMessage = { msg ->
+            if (msg.id == messageId) {
+                msg.copy(
+                    text = "This message was deleted",
+                    deleted = true,
+                    mediaData = "",
+                    mediaUrl = "",
+                    mediaStoragePath = "",
+                    mediaFileName = "",
+                    mediaMimeType = "",
+                    mediaSizeBytes = 0L,
+                    encryptedPayload = "",
+                    encryptedMediaData = "",
+                    wrappedKeys = emptyMap(),
+                    serverEncryptedPayload = "",
+                    serverEncryptedMedia = "",
+                    serverWrappedDek = "",
+                    decryptionError = ""
+                )
+            } else msg
+        }
+        _olderMessages.update { map ->
+            val existing = map[chatId] ?: return@update map
+            if (existing.none { it.id == messageId }) map
+            else map + (chatId to existing.map(markDeleted))
+        }
+        val cached = latestCachedByChat[chatId]
+        if (cached != null && cached.any { it.id == messageId }) {
+            val updated = cached.map(markDeleted)
+            latestCachedByChat[chatId] = updated
+            putSharedCachedMessages("$currentUserId|$chatId", updated)
         }
     }
 

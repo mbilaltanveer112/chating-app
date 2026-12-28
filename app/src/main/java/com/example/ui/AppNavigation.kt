@@ -544,6 +544,22 @@ private fun AuthenticatedPulseChatApp(
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.deleteUndoEvents.collect { prompt ->
+            val result = snackbarHostState.showSnackbar(
+                message = prompt.message,
+                actionLabel = "Undo",
+                withDismissAction = true,
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                viewModel.undoDeleteChat(prompt.chatId)
+            } else {
+                viewModel.commitPendingDelete(prompt.chatId)
+            }
+        }
+    }
+
     val darkTheme = privateUser?.darkModeEnabled ?: true
     val chatThemesMap = privateUser?.chatThemes.orEmpty()
     val allChats = (chatsState as? UiState.Success)?.data.orEmpty()
@@ -801,6 +817,7 @@ private fun AuthenticatedPulseChatApp(
                                 onConfirmForward = chatViewModel::forwardMessageTo,
                                 onToggleReaction = chatViewModel::toggleReaction,
                                 onDeleteMessage = chatViewModel::deleteMessage,
+                                onDeleteMessageForMe = chatViewModel::deleteMessageForMe,
                                 onTogglePin = viewModel::togglePinChat,
                                 onToggleArchive = viewModel::toggleArchiveChat,
                                 onToggleLockChat = { room -> viewModel.toggleChatLocked(room.id) },
@@ -816,7 +833,7 @@ private fun AuthenticatedPulseChatApp(
                                 onDeleteChat = { room ->
                                     chatViewModel.evictChatCache(room.id)
                                     chatViewModel.clearChat()
-                                    viewModel.deleteChat(room.id)
+                                    viewModel.deleteChat(room.id, room.displayTitleFor(currentUserId))
                                 },
                                 onUpdateChatTheme = { theme -> viewModel.updateChatTheme(targetChatId, theme) },
                                 allDiscoverableUsers = (usersState as? UiState.Success)?.data.orEmpty(),
@@ -1062,58 +1079,6 @@ private fun AuthenticatedPulseChatApp(
                                                     Modifier.fillMaxSize()
                                                 }
                                             ) {
-                                                if (privacySettings.migrationConsentStatus == "pending") {
-                                                    androidx.compose.material3.Surface(
-                                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                                                            .testTag("encryption_consent_banner")
-                                                    ) {
-                                                        androidx.compose.foundation.layout.Column(
-                                                            modifier = Modifier.padding(12.dp),
-                                                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = "Encryption Policy Update",
-                                                                style = MaterialTheme.typography.labelLarge,
-                                                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                                                            )
-                                                            Text(
-                                                                text = "PulseChat protects messages in transit and on our servers. Authorized moderators can review reported content for safety. Choose whether to update your older chats:",
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                                                            )
-                                                            androidx.compose.foundation.layout.Row(
-                                                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
-                                                            ) {
-                                                                androidx.compose.material3.OutlinedButton(
-                                                                    onClick = {
-                                                                        viewModel.recordPrivacyConsent(
-                                                                            disclosureAccepted = true,
-                                                                            migrationConsentStatus = "declined"
-                                                                        )
-                                                                    },
-                                                                    modifier = Modifier.testTag("banner_decline_migration")
-                                                                ) {
-                                                                    Text("Keep Untouched")
-                                                                }
-                                                                androidx.compose.material3.Button(
-                                                                    onClick = {
-                                                                        viewModel.recordPrivacyConsent(
-                                                                            disclosureAccepted = true,
-                                                                            migrationConsentStatus = "accepted"
-                                                                        )
-                                                                    },
-                                                                    modifier = Modifier.testTag("banner_accept_migration")
-                                                                ) {
-                                                                    Text("Accept & Migrate")
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
                                                 val showOneTimeRecoveryPrompt =
                                                     allChats.isNotEmpty() &&
                                                         !recoveryBackupState.isBackupProtected &&
@@ -1236,7 +1201,16 @@ private fun AuthenticatedPulseChatApp(
                                                 onOpenGlobalStarred = {
                                                     showGlobalStarredScreen = true
                                                 },
-                                                onDeleteChat = { room -> viewModel.deleteChat(room.id) },
+                                                clearedAtByChat = chatExtras.clearedAtMillisByChat,
+                                                onClearChat = { room ->
+                                                    scope.launch {
+                                                        chatExtrasStore.clearChatLocally(currentUserId, room.id)
+                                                        snackbarHostState.showSnackbar("Chat cleared on this device")
+                                                    }
+                                                },
+                                                onDeleteChat = { room ->
+                                                    viewModel.deleteChat(room.id, room.displayTitleFor(currentUserId))
+                                                },
                                                 onJoinGroupByCode = { code ->
                                                     viewModel.joinGroupByInviteCode(code) { chatId ->
                                                         viewModel.openChat(chatId)

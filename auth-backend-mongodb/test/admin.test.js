@@ -84,18 +84,21 @@ function createFakeFirestore() {
       return colApi(`${path}/${sub}`);
     }
   });
-  const colApi = (colPath) => ({
+  const colApi = (colPath, opts = {}) => ({
     doc(id) {
       return docApi(`${colPath}/${id}`);
     },
     where() {
-      return this;
+      return colApi(colPath, opts);
     },
-    orderBy() {
-      return this;
+    orderBy(field, dir = 'asc') {
+      return colApi(colPath, { ...opts, orderByField: field, orderByDir: dir });
     },
-    limit() {
-      return this;
+    startAfter(snap) {
+      return colApi(colPath, { ...opts, startAfterId: snap?.id || null });
+    },
+    limit(n) {
+      return colApi(colPath, { ...opts, limitN: n });
     },
     async add(val) {
       const id = `auto_${store.size + 1}`;
@@ -104,13 +107,32 @@ function createFakeFirestore() {
     },
     async get() {
       const prefix = `${colPath}/`;
-      const docs = [];
+      let docs = [];
       for (const [k, v] of store.entries()) {
         if (k.startsWith(prefix) && !k.slice(prefix.length).includes('/')) {
-          docs.push({ id: k.slice(prefix.length), data: () => v });
+          docs.push({ id: k.slice(prefix.length), exists: true, data: () => v });
         }
       }
-      return { docs };
+      if (opts.orderByField) {
+        const f = opts.orderByField;
+        const mult = opts.orderByDir === 'desc' ? -1 : 1;
+        docs.sort((a, b) => {
+          const av = a.data()?.[f];
+          const bv = b.data()?.[f];
+          const an = av instanceof Date ? av.getTime() : Number(av || 0);
+          const bn = bv instanceof Date ? bv.getTime() : Number(bv || 0);
+          if (an !== bn) return (an - bn) * mult;
+          return a.id.localeCompare(b.id) * mult;
+        });
+      }
+      if (opts.startAfterId) {
+        const idx = docs.findIndex((d) => d.id === opts.startAfterId);
+        docs = idx >= 0 ? docs.slice(idx + 1) : [];
+      }
+      if (typeof opts.limitN === 'number') {
+        docs = docs.slice(0, opts.limitN);
+      }
+      return { docs, empty: docs.length === 0, size: docs.length };
     },
     count() {
       return {
@@ -560,7 +582,7 @@ test('blocked-users oversight aggregates real blocks/history without mutating us
     assert.equal(reviewBody.modifiedUserBlocks, false);
     assert.equal(firestoreDb._store.has('users/u1/blocked_users/u2'), true);
 
-    // Chat summary returns safe metadata + honest server-managed notice, zero ciphertext or message text
+    // Chat summary returns safe metadata + zero-knowledge E2EE notice, zero ciphertext or message text
     const chatRes = await fetch(`${baseUrl}/chats/chat_dm_1/summary`, {
       headers: { Authorization: 'Bearer tok_super' }
     });
@@ -568,10 +590,10 @@ test('blocked-users oversight aggregates real blocks/history without mutating us
     const chatJson = await chatRes.text();
     const chatBody = JSON.parse(chatJson);
     assert.equal(chatBody.messageCount, 1);
-    assert.equal(chatBody.encryptionStatus, 'server_managed_encryption');
+    assert.equal(chatBody.encryptionStatus, 'end_to_end_encrypted');
     assert.equal(
       chatBody.contentNotice,
-      'Server-managed encryption (TLS in transit + AES-256-GCM at rest). Full message inspection is available to verified Super Admins with an audit reason.'
+      'Private messages are end-to-end encrypted. Administrators can inspect metadata only and cannot decrypt private messages, media, or encryption keys.'
     );
     assert.equal(chatJson.includes('BASE64_SECRET_PAYLOAD'), false);
     assert.equal(chatJson.includes('PRIVATE_PLAINTEXT'), false);
@@ -669,76 +691,63 @@ test('Super Admin message viewer enforces strict RBAC, mandatory reason, immutab
 
   const { baseUrl, close } = await startAdminServer(router);
   try {
-    // Unauthenticated denied
+    // Unauthenticated denied (401)
     assert.equal((await fetch(`${baseUrl}/chats`)).status, 401);
     assert.equal((await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=audit`)).status, 401);
 
-    // Non-super-admin roles strictly denied (403)
-    for (const token of ['tok_user', 'tok_support', 'tok_mod', 'tok_admin']) {
+    // Normal user strictly denied (403) on metadata and disabled decryption endpoints
+    const userHeaders = { Authorization: 'Bearer tok_user', 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${baseUrl}/chats`, { headers: userHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=audit`, { headers: userHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/chats/chat_sa_1/messages/m_srv_1/media?reason=audit`, { headers: userHeaders })).status, 403);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/chats/chat_sa_1/migrate`, {
+          method: 'POST',
+          headers: userHeaders,
+          body: JSON.stringify({ dryRun: true })
+        })
+      ).status,
+      403
+    );
+
+    // All active admin roles may search metadata-only /chats, but NEVER decrypt messages/media or migrate chats
+    for (const token of ['tok_support', 'tok_mod', 'tok_admin', 'tok_super']) {
       const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-      assert.equal((await fetch(`${baseUrl}/chats`, { headers })).status, 403);
-      assert.equal((await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=audit`, { headers })).status, 403);
-      assert.equal((await fetch(`${baseUrl}/chats/chat_sa_1/messages/m_srv_1/media?reason=audit`, { headers })).status, 403);
-      assert.equal(
-        (
-          await fetch(`${baseUrl}/chats/chat_sa_1/migrate`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ dryRun: true })
-          })
-        ).status,
-        403
-      );
+      const listRes = await fetch(`${baseUrl}/chats`, { headers });
+      assert.equal(listRes.status, 200, `Expected 200 metadata list for ${token}`);
+      const listRaw = await listRes.text();
+      const listBody = JSON.parse(listRaw);
+      assert.equal(listBody.encryptionStatus, 'end_to_end_encrypted');
+      assert.equal(listRaw.includes(envelope.serverEncryptedPayload), false);
+      assert.equal(listRaw.includes('UNRECOVERABLE_OLD_CIPHERTEXT'), false);
+      assert.equal(listRaw.includes('Hello from encrypted storage'), false);
+
+      const msgRes = await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=Abuse%20investigation`, { headers });
+      assert.equal(msgRes.status, 403, `Expected 403 for message decrypt with ${token}`);
+      const msgBody = await msgRes.json();
+      assert.equal(msgBody.e2eeEnforced, true);
+
+      const mediaRes = await fetch(`${baseUrl}/chats/chat_sa_1/messages/m_srv_1/media?reason=Abuse%20investigation`, { headers });
+      assert.equal(mediaRes.status, 403, `Expected 403 for media decrypt with ${token}`);
+      const mediaBody = await mediaRes.json();
+      assert.equal(mediaBody.e2eeEnforced, true);
+
+      const migRes = await fetch(`${baseUrl}/chats/chat_sa_1/migrate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dryRun: true, reason: 'Attempted migration' })
+      });
+      assert.equal(migRes.status, 403, `Expected 403 for migrate with ${token}`);
+      const migBody = await migRes.json();
+      assert.equal(migBody.e2eeEnforced, true);
     }
 
-    // Super Admin without reason or too-short reason gets 400
-    assert.equal(
-      (await fetch(`${baseUrl}/chats/chat_sa_1/messages`, { headers: { Authorization: 'Bearer tok_super' } })).status,
-      400
-    );
-    assert.equal(
-      (await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=hi`, { headers: { Authorization: 'Bearer tok_super' } })).status,
-      400
-    );
-
-    // Super Admin with valid reason reads decrypted human-readable text without raw ciphertext leak
-    const msgRes = await fetch(`${baseUrl}/chats/chat_sa_1/messages?reason=Abuse%20investigation`, {
-      headers: { Authorization: 'Bearer tok_super' }
-    });
-    assert.equal(msgRes.status, 200);
-    const rawText = await msgRes.text();
-    const msgBody = JSON.parse(rawText);
-    assert.equal(rawText.includes(envelope.serverEncryptedPayload), false);
-    assert.equal(rawText.includes('UNRECOVERABLE_OLD_CIPHERTEXT'), false);
-    const decrypted = msgBody.messages.find((m) => m.messageId === 'm_srv_1');
-    assert.equal(decrypted.text, 'Hello from encrypted storage');
-    assert.equal(decrypted.decryptionStatus, 'decrypted');
-
-    // Immutable audit log recorded
+    // Confirm no admin inspection audit log was generated because decryption is disabled
     const auditEntries = [...firestoreDb._store.entries()]
       .filter(([k]) => k.startsWith('admin_logs/'))
       .map(([, v]) => v);
-    assert.ok(auditEntries.some((e) => e.actionType === 'CHAT_MESSAGES_INSPECTED'));
-
-    // Dry run migration succeeds even before all participants consent
-    const dryRes = await fetch(`${baseUrl}/chats/chat_sa_1/migrate`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer tok_super', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dryRun: true })
-    });
-    assert.equal(dryRes.status, 200);
-    const dryBody = await dryRes.json();
-    assert.equal(dryBody.allParticipantsConsented, false);
-    assert.equal(dryBody.alreadyServerManagedCount, 1);
-    assert.equal(dryBody.unrecoverableCount, 1);
-
-    // Live migration blocked when any participant declined consent
-    const liveBlocked = await fetch(`${baseUrl}/chats/chat_sa_1/migrate`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer tok_super', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dryRun: false, reason: 'Support ticket #42' })
-    });
-    assert.equal(liveBlocked.status, 409);
+    assert.equal(auditEntries.some((e) => e.actionType === 'CHAT_MESSAGES_INSPECTED'), false);
   } finally {
     await close();
   }
@@ -1064,6 +1073,285 @@ test('POST /admin/login ignores non-empty ADMIN_BOOTSTRAP_* credentials, preserv
   }
 });
 
+test('flagged users, admin whitelist RBAC, role-sync rollback, paginated chats/blocked-users, and pending scheduled announcements work securely', async () => {
+  const adminCol = createMemoryAdminCollection([
+    { uid: 'adm_super', username: 'master', displayName: 'Master SA', role: 'super_admin', status: 'active' },
+    { uid: 'adm_mod', username: 'mod_one', displayName: 'Mod One', role: 'moderator', status: 'active' },
+    { uid: 'adm_patch_target', username: 'patch_target', displayName: 'Patch Target', role: 'moderator', status: 'active' }
+  ]);
+  const tokensCol = createMemoryAdminCollection();
+  const baseFirestore = createFakeFirestore();
 
+  baseFirestore._store.set('admins/adm_super', { uid: 'adm_super', role: 'super_admin', active: true, status: 'active', displayName: 'Master SA' });
+  baseFirestore._store.set('admins/adm_mod', { uid: 'adm_mod', role: 'moderator', active: true, status: 'active', displayName: 'Mod One' });
+  baseFirestore._store.set('admins/adm_patch_target', { uid: 'adm_patch_target', role: 'moderator', active: true, status: 'active', displayName: 'Patch Target' });
 
+  // Seed 4 users with blocks/history for blocked-users pagination
+  for (let i = 1; i <= 4; i++) {
+    baseFirestore._store.set(`public_profiles/u${i}`, { userId: `u${i}`, displayName: `User ${i}`, handle: `user${i}` });
+    baseFirestore._store.set(`users/u${i}/blocked_users/target_${i}`, {
+      blockerUid: `u${i}`,
+      blockedUid: `target_${i}`,
+      blockedDisplayName: `Target ${i}`,
+      reason: 'Spam',
+      createdAt: new Date(1_700_000_000_000 + i * 1000)
+    });
+  }
 
+  // Seed 145 chats to verify pagination past the old 120-doc limit
+  for (let i = 1; i <= 145; i++) {
+    const id = `chat_${String(i).padStart(3, '0')}`;
+    baseFirestore._store.set(`chats/${id}`, {
+      type: i % 2 === 0 ? 'group' : 'direct',
+      title: i === 145 ? 'Deepest Legacy Group' : `Room ${i}`,
+      memberUids: ['u1', 'u2'],
+      createdAt: new Date(1_700_000_000_000 + i * 1000),
+      lastMessageAt: new Date(1_700_000_000_000 + (146 - i) * 1000)
+    });
+  }
+
+  let failNextAdminSet = false;
+  let failNextAdminUpdate = false;
+  let failNextAdminDelete = false;
+  const wrappedFirestore = {
+    ...baseFirestore,
+    collection(name) {
+      const col = baseFirestore.collection(name);
+      if (name !== 'admins') return col;
+      return {
+        ...col,
+        doc(id) {
+          const ref = col.doc(id);
+          return {
+            ...ref,
+            async set(val, opts) {
+              if (failNextAdminSet) {
+                failNextAdminSet = false;
+                throw new Error('Simulated Firestore set failure');
+              }
+              return ref.set(val, opts);
+            },
+            async update(val) {
+              if (failNextAdminUpdate) {
+                failNextAdminUpdate = false;
+                throw new Error('Simulated Firestore update failure');
+              }
+              return ref.update(val);
+            },
+            async delete() {
+              if (failNextAdminDelete) {
+                failNextAdminDelete = false;
+                throw new Error('Simulated Firestore delete failure');
+              }
+              return ref.delete();
+            }
+          };
+        }
+      };
+    }
+  };
+
+  const fbUsers = new Map([
+    ['u1', { uid: 'u1', disabled: false, customClaims: {} }],
+    ['adm_super', { uid: 'adm_super', disabled: false, customClaims: { admin: true, adminRole: 'super_admin' } }],
+    ['adm_mod', { uid: 'adm_mod', disabled: false, customClaims: { admin: true, adminRole: 'moderator' } }],
+    ['adm_patch_target', { uid: 'adm_patch_target', disabled: false, customClaims: { admin: true, adminRole: 'moderator', locale: 'en' } }]
+  ]);
+  const revokedUsers = [];
+  const deletedUsers = [];
+
+  const firebaseAuth = {
+    async verifyIdToken(token) {
+      if (token === 'tok_super') return { uid: 'adm_super', admin: true, adminRole: 'super_admin' };
+      if (token === 'tok_mod') return { uid: 'adm_mod', admin: true, adminRole: 'moderator' };
+      if (token === 'tok_user') return { uid: 'u1' };
+      throw new Error('bad token');
+    },
+    async getUser(uid) {
+      const u = fbUsers.get(uid);
+      if (!u) throw new Error('auth/user-not-found');
+      return { ...u, customClaims: { ...u.customClaims } };
+    },
+    async createUser({ uid, displayName }) {
+      const u = { uid, displayName, disabled: false, customClaims: {} };
+      fbUsers.set(uid, u);
+      return u;
+    },
+    async updateUser(uid, updates) {
+      const u = fbUsers.get(uid);
+      if (u) Object.assign(u, updates);
+    },
+    async setCustomUserClaims(uid, claims) {
+      const u = fbUsers.get(uid);
+      if (u) u.customClaims = { ...claims };
+    },
+    async revokeRefreshTokens(uid) {
+      revokedUsers.push(uid);
+    },
+    async deleteUser(uid) {
+      deletedUsers.push(uid);
+      fbUsers.delete(uid);
+    }
+  };
+
+  const router = createAdminRouter({
+    adminAccountsCol: adminCol,
+    fcmTokensCol: tokensCol,
+    firebaseAuth,
+    firebaseMessaging: null,
+    firestoreDb: wrappedFirestore,
+    hashPassword: async (pw) => `hash:${pw}`,
+    verifyPassword: async (hash, pw) => hash === `hash:${pw}`,
+    getBootstrapEnv: () => ({ username: '', password: '', displayName: '' }),
+    serverTimestamp: () => new Date(),
+    timestampFromDate: (d) => d
+  });
+
+  const { baseUrl, close } = await startAdminServer(router);
+  try {
+    const superHeaders = { Authorization: 'Bearer tok_super', 'Content-Type': 'application/json' };
+    const modHeaders = { Authorization: 'Bearer tok_mod', 'Content-Type': 'application/json' };
+    const userHeaders = { Authorization: 'Bearer tok_user', 'Content-Type': 'application/json' };
+
+    // 1. Flagged user leaves Auth enabled, skips token revocation, sets moderation status = 'flagged', and logs warning
+    const flagRes = await fetch(`${baseUrl}/users/u1/status`, {
+      method: 'POST',
+      headers: modHeaders,
+      body: JSON.stringify({ status: 'flagged', reason: 'Unusual spam burst' })
+    });
+    assert.equal(flagRes.status, 200);
+    assert.equal(fbUsers.get('u1').disabled, false);
+    assert.equal(revokedUsers.includes('u1'), false);
+    assert.equal(baseFirestore._store.get('user_moderation/u1').status, 'flagged');
+    const secEvents = [...baseFirestore._store.entries()]
+      .filter(([k]) => k.startsWith('security_events/'))
+      .map(([, v]) => v);
+    assert.ok(secEvents.some((e) => e.targetUid === 'u1' && e.severity === 'warning'));
+
+    // Non-super_admin cannot modify a super_admin's status
+    const crossFlagRes = await fetch(`${baseUrl}/users/adm_super/status`, {
+      method: 'POST',
+      headers: modHeaders,
+      body: JSON.stringify({ status: 'flagged', reason: 'Unauthorized attempt' })
+    });
+    assert.equal(crossFlagRes.status, 403);
+
+    // 2. Admin Whitelist CRUD restricted strictly to Super Admin
+    assert.equal((await fetch(`${baseUrl}/whitelist`, { headers: userHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/whitelist`, { headers: modHeaders })).status, 403);
+
+    const addWlRes = await fetch(`${baseUrl}/whitelist`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ email: 'ops@example.com', role: 'admin', displayName: 'Ops Lead', active: true })
+    });
+    assert.equal(addWlRes.status, 201);
+    const addWlBody = await addWlRes.json();
+    const wlId = addWlBody.entry.entryId;
+    assert.equal(addWlBody.entry.email, 'ops@example.com');
+
+    const listWlBody = await fetch(`${baseUrl}/whitelist`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(listWlBody.entries.length, 1);
+
+    const patchWlRes = await fetch(`${baseUrl}/whitelist/${wlId}`, {
+      method: 'PATCH',
+      headers: superHeaders,
+      body: JSON.stringify({ active: false, role: 'moderator' })
+    });
+    assert.equal(patchWlRes.status, 200);
+    assert.equal((await patchWlRes.json()).entry.active, false);
+
+    const delWlRes = await fetch(`${baseUrl}/whitelist/${wlId}`, {
+      method: 'DELETE',
+      headers: superHeaders
+    });
+    assert.equal(delWlRes.status, 200);
+    assert.equal((await fetch(`${baseUrl}/whitelist`, { headers: superHeaders }).then((r) => r.json())).entries.length, 0);
+
+    // 3. Role-sync rollback on POST /admin/roles when Firestore set fails
+    failNextAdminSet = true;
+    const createFailRes = await fetch(`${baseUrl}/roles`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({
+        username: 'rollback_user',
+        displayName: 'Rollback User',
+        role: 'moderator',
+        password: 'Strong#Password2026'
+      })
+    });
+    assert.equal(createFailRes.status, 500);
+    const createFailBody = await createFailRes.json();
+    assert.equal(createFailBody.rolledBack, true);
+    assert.equal(await adminCol.findOne({ username: 'rollback_user' }), null);
+    assert.equal(deletedUsers.length, 1);
+
+    // 4. Role-sync rollback on PATCH /admin/roles/:uid when Firestore update fails
+    failNextAdminUpdate = true;
+    const patchFailRes = await fetch(`${baseUrl}/roles/adm_patch_target`, {
+      method: 'PATCH',
+      headers: superHeaders,
+      body: JSON.stringify({ role: 'admin', status: 'suspended' })
+    });
+    assert.equal(patchFailRes.status, 502);
+    const patchFailBody = await patchFailRes.json();
+    assert.equal(patchFailBody.rolledBack, true);
+    assert.equal(fbUsers.get('adm_patch_target').customClaims.adminRole, 'moderator');
+    assert.equal(fbUsers.get('adm_patch_target').disabled, false);
+    assert.equal((await adminCol.findOne({ uid: 'adm_patch_target' })).role, 'moderator');
+
+    // 5. Role-sync rollback on DELETE /admin/roles/:uid when Firestore delete fails
+    failNextAdminDelete = true;
+    const delFailRes = await fetch(`${baseUrl}/roles/adm_patch_target`, {
+      method: 'DELETE',
+      headers: superHeaders
+    });
+    assert.equal(delFailRes.status, 502);
+    const delFailBody = await delFailRes.json();
+    assert.equal(delFailBody.rolledBack, true);
+    assert.equal(fbUsers.get('adm_patch_target').customClaims.admin, true);
+    assert.equal(fbUsers.get('adm_patch_target').customClaims.adminRole, 'moderator');
+    assert.ok(await adminCol.findOne({ uid: 'adm_patch_target' }));
+
+    // 6. Paginated blocked-users returns page slices + honest pagination metadata
+    const blkPage1 = await fetch(`${baseUrl}/blocked-users?page=1&pageSize=2`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(blkPage1.activeBlocks.length, 2);
+    assert.equal(blkPage1.pagination.totalActiveBlocks, 4);
+    assert.equal(blkPage1.pagination.hasMoreActive, true);
+    const blkPage2 = await fetch(`${baseUrl}/blocked-users?page=2&pageSize=2`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(blkPage2.activeBlocks.length, 2);
+    assert.equal(blkPage2.pagination.hasMoreActive, false);
+
+    // 7. Paginated admin chat search reaches beyond 120 docs using cursor
+    const chatPage1 = await fetch(`${baseUrl}/chats?limit=100`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(chatPage1.chats.length, 100);
+    assert.equal(chatPage1.hasMore, true);
+    assert.ok(chatPage1.nextCursor);
+    const chatPage2 = await fetch(
+      `${baseUrl}/chats?limit=100&cursor=${encodeURIComponent(chatPage1.nextCursor)}&search=deepest`,
+      { headers: superHeaders }
+    ).then((r) => r.json());
+    assert.equal(chatPage2.chats.length, 1);
+    assert.equal(chatPage2.chats[0].chatId, 'chat_145');
+
+    // 8. Future scheduled announcement honestly reports deliveryPending = true
+    const futureMs = Date.now() + 60 * 60 * 1000;
+    const schedRes = await fetch(`${baseUrl}/notifications/broadcast`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({
+        title: 'Scheduled Update',
+        body: 'Maintenance tomorrow',
+        targetAudience: 'all',
+        scheduledAtEpochMs: futureMs
+      })
+    });
+    assert.equal(schedRes.status, 200);
+    const schedBody = await schedRes.json();
+    assert.equal(schedBody.status, 'scheduled');
+    assert.equal(schedBody.deliveryPending, true);
+    assert.ok(schedBody.deliveryNote.toLowerCase().includes('pending'));
+  } finally {
+    await close();
+  }
+});

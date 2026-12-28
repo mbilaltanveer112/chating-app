@@ -84,6 +84,9 @@ interface ChatMessageDataSource {
 
     suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit>
 
+    suspend fun deleteMessageForMe(chatId: String, messageId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Delete for me unavailable"))
+
     suspend fun editMessage(
         chatId: String,
         messageId: String,

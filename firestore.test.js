@@ -2076,6 +2076,116 @@ test("Per-user chat deletion: group member deletion leaves group and other membe
   );
 });
 
+test("Message deletion: Delete for Me is self-scoped and preserves message for others", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const chatId = "dm_msg_delete_me_1";
+  const msgId = "msg_shared_1";
+  const ts = new Date(Date.now() - 4000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).set({
+      type: "direct",
+      title: "Alice & Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      createdBy: ALICE_UID,
+      lastMessageText: "Important note",
+      lastMessageType: "text",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageAt: ts,
+      pinnedBy: [],
+      archivedBy: [],
+      typingUids: [],
+      typingTimestamps: {},
+      deliveredByUids: [ALICE_UID],
+      readByUids: [ALICE_UID],
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).collection("messages").doc(msgId).set({
+      chatId: chatId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      text: "Important note",
+      createdAt: ts,
+    })
+  );
+
+  const bobMsgRef = bobDb.collection("chats").doc(chatId).collection("messages").doc(msgId);
+  const aliceMsgRef = aliceDb.collection("chats").doc(chatId).collection("messages").doc(msgId);
+
+  // Bob can Delete for Me (adds only his own UID)
+  await assertSucceeds(
+    bobMsgRef.update({
+      deletedForUids: [BOB_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Original message stays intact for Alice
+  const aliceRead = await assertSucceeds(aliceMsgRef.get());
+  if (aliceRead.data().text !== "Important note" || aliceRead.data().deleted === true) {
+    throw new Error("Delete for Me must not modify shared message text or deleted flag");
+  }
+
+  // Bob cannot add Alice's UID or remove Alice once added
+  await assertFails(
+    bobMsgRef.update({
+      deletedForUids: [BOB_UID, ALICE_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob cannot modify shared message text alongside deletedForUids
+  await assertFails(
+    bobMsgRef.update({
+      deletedForUids: [BOB_UID],
+      text: "Tampered",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Bob cannot Delete for Everyone on Alice's message
+  await assertFails(
+    bobMsgRef.update({
+      text: "This message was deleted",
+      deleted: true,
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Non-member Charlie cannot update deletedForUids
+  await assertFails(
+    charlieDb.collection("chats").doc(chatId).collection("messages").doc(msgId).update({
+      deletedForUids: [BOB_UID, CHARLIE_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice can also add herself without removing Bob
+  await assertSucceeds(
+    aliceMsgRef.update({
+      deletedForUids: [BOB_UID, ALICE_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Alice cannot remove Bob from deletedForUids
+  await assertFails(
+    aliceMsgRef.update({
+      deletedForUids: [ALICE_UID],
+      updatedAt: pastTimestamp(),
+    })
+  );
+});
+
 
 
 

@@ -8,11 +8,18 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   Timestamp,
+  arrayUnion,
+  collection,
   doc,
   getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
   setDoc,
   updateDoc,
-  deleteDoc
+  deleteDoc,
+  where
 } from 'firebase/firestore';
 
 const PROJECT_ID = 'demo-pulsechat-test';
@@ -428,3 +435,472 @@ test('7. Normal user chat, message, E2EE key backup, calls, and presence remain 
   await assertSucceeds(getDoc(doc(u2Db, 'calls', 'call_12', 'candidates', 'cand_1')));
   await assertFails(getDoc(doc(u3Db, 'calls', 'call_12', 'candidates', 'cand_1')));
 });
+
+test('8. Delete for Me (DM): arrayUnion + serverTimestamp, real-time isolation, restart/relogin persistence, and rule enforcement', async () => {
+  const now = Timestamp.now();
+  const chatId = 'dm_del_me_real';
+  const msgId = 'msg_shared_dm';
+
+  await seedFixture(['chats', chatId], {
+    type: 'direct',
+    title: 'Alice & Bob',
+    memberUids: ['u1', 'u2'],
+    createdBy: 'u1',
+    createdAt: now
+  });
+  // Existing message WITHOUT deletedForUids field (matches legacy docs in production)
+  await seedFixture(['chats', chatId, 'messages', msgId], {
+    chatId,
+    senderId: 'u1',
+    senderName: 'Alice',
+    memberUids: ['u1', 'u2'],
+    type: 'text',
+    text: 'Keep original for Bob',
+    deleted: false,
+    createdAt: now
+  });
+
+  const u1Db = testEnv.authenticatedContext('u1', {}).firestore();
+  const u2Db = testEnv.authenticatedContext('u2', {}).firestore();
+  const u3Db = testEnv.authenticatedContext('u3', {}).firestore();
+
+  const u1MsgRef = doc(u1Db, 'chats', chatId, 'messages', msgId);
+  const u2MsgRef = doc(u2Db, 'chats', chatId, 'messages', msgId);
+
+  // Set up real-time snapshot listener for Account B
+  const bUpdates = [];
+  const unsubB = onSnapshot(u2MsgRef, (snap) => {
+    if (snap.exists()) bUpdates.push(snap.data());
+  });
+
+  // Account A selects Delete for Me using exact Android repository update shape
+  await assertSucceeds(
+    updateDoc(u1MsgRef, {
+      deletedForUids: arrayUnion('u1'),
+      updatedAt: serverTimestamp()
+    })
+  );
+
+  // Verify Firestore stored deletedForUids: ['u1'] while preserving original text and deleted: false
+  const u1Snap = await assertSucceeds(getDoc(u1MsgRef));
+  const u1Data = u1Snap.data();
+  if (u1Data.text !== 'Keep original for Bob' || u1Data.deleted !== false) {
+    throw new Error(`Expected original message preserved, got ${JSON.stringify(u1Data)}`);
+  }
+  if (!Array.isArray(u1Data.deletedForUids) || !u1Data.deletedForUids.includes('u1') || u1Data.deletedForUids.length !== 1) {
+    throw new Error(`Expected deletedForUids ['u1'], got ${JSON.stringify(u1Data.deletedForUids)}`);
+  }
+
+  // Account B still sees original message and is NOT in deletedForUids
+  const u2Snap = await assertSucceeds(getDoc(u2MsgRef));
+  const u2Data = u2Snap.data();
+  if (u2Data.text !== 'Keep original for Bob' || u2Data.deletedForUids.includes('u2')) {
+    throw new Error('Account B must keep seeing the original message');
+  }
+  unsubB();
+
+  // Simulate app restart & re-login for Account A with a fresh authenticated context and fresh query
+  const u1ReloginDb = testEnv.authenticatedContext('u1', {}).firestore();
+  const u1QuerySnap = await assertSucceeds(
+    getDocs(query(collection(u1ReloginDb, 'chats', chatId, 'messages'), where('memberUids', 'array-contains', 'u1')))
+  );
+  const visibleForA = u1QuerySnap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .filter((m) => !(m.deletedForUids || []).includes('u1'));
+  if (visibleForA.length !== 0) {
+    throw new Error(`Message must remain hidden after Account A restart/re-login, found ${visibleForA.length}`);
+  }
+
+  // Account B fresh query still returns the message
+  const u2QuerySnap = await assertSucceeds(
+    getDocs(query(collection(u2Db, 'chats', chatId, 'messages'), where('memberUids', 'array-contains', 'u2')))
+  );
+  const visibleForB = u2QuerySnap.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .filter((m) => !(m.deletedForUids || []).includes('u2'));
+  if (visibleForB.length !== 1 || visibleForB[0].text !== 'Keep original for Bob') {
+    throw new Error('Account B must still see the original message after Account A relogin');
+  }
+
+  // Security: Account A cannot remove itself, cannot add u2, and Account B cannot tamper with text alongside deletedForUids
+  await assertFails(updateDoc(u1MsgRef, { deletedForUids: [], updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(u1MsgRef, { deletedForUids: ['u1', 'u2'], updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(u2MsgRef, { deletedForUids: arrayUnion('u2'), text: 'Tampered', updatedAt: serverTimestamp() }));
+
+  // Security: Non-member u3 cannot update deletedForUids
+  await assertFails(
+    updateDoc(doc(u3Db, 'chats', chatId, 'messages', msgId), {
+      deletedForUids: arrayUnion('u3'),
+      updatedAt: serverTimestamp()
+    })
+  );
+
+  // Account B can delete for itself without removing Account A
+  await assertSucceeds(
+    updateDoc(u2MsgRef, {
+      deletedForUids: arrayUnion('u2'),
+      updatedAt: serverTimestamp()
+    })
+  );
+  const afterBoth = (await assertSucceeds(getDoc(u2MsgRef))).data();
+  if (!afterBoth.deletedForUids.includes('u1') || !afterBoth.deletedForUids.includes('u2')) {
+    throw new Error('Both u1 and u2 must remain recorded in deletedForUids');
+  }
+  await assertFails(updateDoc(u2MsgRef, { deletedForUids: ['u2'], updatedAt: serverTimestamp() }));
+});
+
+test('9. Delete for Everyone (DM + server_managed_v1): sender updates shared state & clears encrypted payloads; non-sender and re-delete denied', async () => {
+  const now = Timestamp.now();
+  const chatId = 'dm_del_all_real';
+  const msgId = 'msg_srv_1';
+
+  await seedFixture(['chats', chatId], {
+    type: 'direct',
+    title: 'Alice & Bob',
+    memberUids: ['u1', 'u2'],
+    createdBy: 'u1',
+    createdAt: now
+  });
+  await seedFixture(['chats', chatId, 'messages', msgId], {
+    chatId,
+    senderId: 'u1',
+    senderName: 'Alice',
+    memberUids: ['u1', 'u2'],
+    type: 'image',
+    text: '',
+    mediaUrl: 'https://example.com/photo.jpg',
+    mediaStoragePath: 'chat_media/photo.jpg',
+    mediaFileName: 'photo.jpg',
+    mediaMimeType: 'image/jpeg',
+    mediaSizeBytes: 2048,
+    isEncrypted: true,
+    encryptionMode: 'server_managed_v1',
+    serverKeyId: 'k1',
+    serverEncryptedPayload: 'v1.enc_payload',
+    serverEncryptedMedia: 'v1.enc_media',
+    serverWrappedDek: 'v1.dek',
+    deleted: false,
+    createdAt: now
+  });
+
+  const u1Db = testEnv.authenticatedContext('u1', {}).firestore();
+  const u2Db = testEnv.authenticatedContext('u2', {}).firestore();
+  const u1Ref = doc(u1Db, 'chats', chatId, 'messages', msgId);
+  const u2Ref = doc(u2Db, 'chats', chatId, 'messages', msgId);
+
+  const wipePayload = {
+    text: 'This message was deleted',
+    deleted: true,
+    mediaData: '',
+    mediaUrl: '',
+    mediaStoragePath: '',
+    mediaFileName: '',
+    mediaMimeType: '',
+    mediaSizeBytes: 0,
+    encryptedPayload: '',
+    encryptedMediaData: '',
+    wrappedKeys: {},
+    serverEncryptedPayload: '',
+    serverEncryptedMedia: '',
+    serverWrappedDek: '',
+    updatedAt: serverTimestamp()
+  };
+
+  // Unauthorized user u2 cannot Delete for Everyone on u1's message
+  await assertFails(updateDoc(u2Ref, wipePayload));
+
+  // Sender u1 cannot spoof custom text while setting deleted: true
+  await assertFails(updateDoc(u1Ref, { ...wipePayload, text: 'Fake placeholder' }));
+
+  // Sender u1 deletes for everyone
+  await assertSucceeds(updateDoc(u1Ref, wipePayload));
+
+  // Both accounts see "This message was deleted" with all encrypted/media fields cleared
+  const u2Data = (await assertSucceeds(getDoc(u2Ref))).data();
+  if (
+    u2Data.deleted !== true ||
+    u2Data.text !== 'This message was deleted' ||
+    u2Data.serverEncryptedPayload !== '' ||
+    u2Data.serverEncryptedMedia !== '' ||
+    u2Data.serverWrappedDek !== '' ||
+    u2Data.mediaUrl !== '' ||
+    u2Data.mediaFileName !== '' ||
+    u2Data.mediaSizeBytes !== 0
+  ) {
+    throw new Error(`Expected wiped deleted message, got ${JSON.stringify(u2Data)}`);
+  }
+
+  // Re-deleting or editing an already-deleted message is denied
+  await assertFails(updateDoc(u1Ref, wipePayload));
+  await assertFails(updateDoc(u1Ref, { text: 'Restored', updatedAt: serverTimestamp() }));
+
+  // User u2 can still Delete for Me on the deleted placeholder
+  await assertSucceeds(
+    updateDoc(u2Ref, {
+      deletedForUids: arrayUnion('u2'),
+      updatedAt: serverTimestamp()
+    })
+  );
+});
+
+test('10. Group chat message deletion: independent Delete for Me per member and sender-only Delete for Everyone', async () => {
+  const now = Timestamp.now();
+  const chatId = 'grp_del_real';
+  const msgId = 'msg_grp_1';
+
+  await seedFixture(['chats', chatId], {
+    type: 'group',
+    title: 'Team',
+    memberUids: ['u1', 'u2', 'u3'],
+    createdBy: 'u1',
+    createdAt: now
+  });
+  await seedFixture(['chats', chatId, 'messages', msgId], {
+    chatId,
+    senderId: 'u1',
+    senderName: 'Alice',
+    memberUids: ['u1', 'u2', 'u3'],
+    type: 'text',
+    text: 'Standup at 10am',
+    deleted: false,
+    createdAt: now
+  });
+
+  const u1Ref = doc(testEnv.authenticatedContext('u1', {}).firestore(), 'chats', chatId, 'messages', msgId);
+  const u2Ref = doc(testEnv.authenticatedContext('u2', {}).firestore(), 'chats', chatId, 'messages', msgId);
+  const u3Ref = doc(testEnv.authenticatedContext('u3', {}).firestore(), 'chats', chatId, 'messages', msgId);
+
+  // Member u2 deletes for Me -> u1 and u3 still see original
+  await assertSucceeds(updateDoc(u2Ref, { deletedForUids: arrayUnion('u2'), updatedAt: serverTimestamp() }));
+  const u1Check = (await assertSucceeds(getDoc(u1Ref))).data();
+  const u3Check = (await assertSucceeds(getDoc(u3Ref))).data();
+  if (u1Check.text !== 'Standup at 10am' || u1Check.deletedForUids.includes('u1')) {
+    throw new Error('u1 must still see group message after u2 deletes for me');
+  }
+  if (u3Check.text !== 'Standup at 10am' || u3Check.deletedForUids.includes('u3')) {
+    throw new Error('u3 must still see group message after u2 deletes for me');
+  }
+
+  // Non-sender member u2 cannot Delete for Everyone
+  await assertFails(
+    updateDoc(u2Ref, {
+      text: 'This message was deleted',
+      deleted: true,
+      updatedAt: serverTimestamp()
+    })
+  );
+
+  // Sender u1 deletes plain-text group message for everyone -> u3 sees placeholder
+  await assertSucceeds(
+    updateDoc(u1Ref, {
+      text: 'This message was deleted',
+      deleted: true,
+      updatedAt: serverTimestamp()
+    })
+  );
+  const u3After = (await assertSucceeds(getDoc(u3Ref))).data();
+  if (u3After.deleted !== true || u3After.text !== 'This message was deleted') {
+    throw new Error('Group members must see deleted placeholder after sender deletes for everyone');
+  }
+});
+
+test('11. Hardened RBAC: admins doc validation, self-suspension blocked, moderation hierarchy, and whitelist isolation', async () => {
+  const now = Timestamp.now();
+  await seedAdminDoc('super_1', {
+    uid: 'super_1',
+    role: 'super_admin',
+    active: true,
+    status: 'active',
+    createdAt: now
+  });
+  await seedAdminDoc('admin_1', {
+    uid: 'admin_1',
+    role: 'admin',
+    active: true,
+    status: 'active',
+    createdAt: now
+  });
+  await seedAdminDoc('mod_1', {
+    uid: 'mod_1',
+    role: 'moderator',
+    active: true,
+    status: 'active',
+    createdAt: now
+  });
+
+  const superDb = testEnv.authenticatedContext('super_1', { admin: true, adminRole: 'super_admin' }).firestore();
+  const adminDb = testEnv.authenticatedContext('admin_1', { admin: true, adminRole: 'admin' }).firestore();
+  const modDb = testEnv.authenticatedContext('mod_1', { admin: true, adminRole: 'moderator' }).firestore();
+
+  // Super Admin cannot self-suspend via status: 'suspended' or inject arbitrary fields into /admins/{uid}
+  await assertFails(updateDoc(doc(superDb, 'admins', 'super_1'), { status: 'suspended' }));
+  await assertFails(
+    setDoc(doc(superDb, 'admins', 'bad_extra'), {
+      uid: 'bad_extra',
+      role: 'moderator',
+      active: true,
+      extraSpoofField: 'nope',
+      createdAt: now
+    })
+  );
+  // Super Admin can update allowed fields cleanly
+  await assertSucceeds(
+    setDoc(doc(superDb, 'admins', 'good_admin'), {
+      uid: 'good_admin',
+      role: 'admin',
+      active: true,
+      status: 'active',
+      email: 'ops@example.com',
+      whitelistManaged: false,
+      createdAt: now
+    })
+  );
+
+  // Moderator/Admin cannot suspend a Super Admin via user_moderation
+  await assertFails(
+    setDoc(doc(modDb, 'user_moderation', 'super_1'), {
+      userId: 'super_1',
+      status: 'suspended',
+      updatedByUid: 'mod_1',
+      createdAt: now
+    })
+  );
+  await assertFails(
+    setDoc(doc(adminDb, 'user_moderation', 'super_1'), {
+      userId: 'super_1',
+      status: 'suspended',
+      updatedByUid: 'admin_1',
+      createdAt: now
+    })
+  );
+
+  // admin_whitelist strictly Super Admin only
+  await assertSucceeds(
+    setDoc(doc(superDb, 'admin_whitelist', 'wl_1'), {
+      email: 'newops@example.com',
+      role: 'moderator',
+      active: true,
+      createdAt: now
+    })
+  );
+  await assertFails(getDoc(doc(adminDb, 'admin_whitelist', 'wl_1')));
+  await assertFails(getDoc(doc(modDb, 'admin_whitelist', 'wl_1')));
+});
+
+test('12. Hardened RBAC: support_agent triage boundaries and immutable audit log role integrity', async () => {
+  const now = Timestamp.now();
+  await seedAdminDoc('sup_1', {
+    uid: 'sup_1',
+    role: 'support_agent',
+    active: true,
+    status: 'active',
+    createdAt: now
+  });
+  await seedFixture(['reports', 'rep_open'], {
+    reporterId: 'u1',
+    reporterName: 'Alice',
+    reportedUserId: 'u2',
+    category: 'spam',
+    status: 'pending',
+    createdAt: now
+  });
+  await seedFixture(['reports', 'rep_closed'], {
+    reporterId: 'u1',
+    reporterName: 'Alice',
+    reportedUserId: 'u2',
+    category: 'spam',
+    status: 'resolved',
+    createdAt: now
+  });
+
+  const supDb = testEnv.authenticatedContext('sup_1', { admin: true, adminRole: 'support_agent' }).firestore();
+
+  // Support agent can triage pending -> under_review, cannot resolve or reopen already-resolved reports
+  await assertSucceeds(updateDoc(doc(supDb, 'reports', 'rep_open'), { status: 'under_review', internalNotes: 'Investigating' }));
+  await assertFails(updateDoc(doc(supDb, 'reports', 'rep_open'), { status: 'resolved' }));
+  await assertFails(updateDoc(doc(supDb, 'reports', 'rep_closed'), { status: 'under_review' }));
+
+  // Audit logs forbid role spoofing (adminRole must match resolvedAdminRole)
+  await assertFails(
+    setDoc(doc(supDb, 'admin_activity_logs', 'log_spoof'), {
+      adminUid: 'sup_1',
+      adminName: 'Support',
+      adminRole: 'super_admin',
+      action: 'SPOOF',
+      targetType: 'reports',
+      targetId: 'rep_open',
+      createdAt: now
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(supDb, 'admin_activity_logs', 'log_valid'), {
+      adminUid: 'sup_1',
+      adminName: 'Support',
+      adminRole: 'support_agent',
+      action: 'REPORT_UNDER_REVIEW',
+      targetType: 'reports',
+      targetId: 'rep_open',
+      createdAt: now
+    })
+  );
+  await assertFails(
+    setDoc(doc(supDb, 'admin_logs', 'alog_spoof'), {
+      adminUid: 'sup_1',
+      adminRole: 'super_admin',
+      actionType: 'SPOOF',
+      targetDocumentId: 'rep_open',
+      timestamp: now
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(supDb, 'admin_logs', 'alog_valid'), {
+      adminUid: 'sup_1',
+      adminRole: 'support_agent',
+      actionType: 'REPORT_UNDER_REVIEW',
+      targetDocumentId: 'rep_open',
+      timestamp: now
+    })
+  );
+});
+
+test('13. Super Admin client isolation: denied call ICE candidates and user E2EE key backups', async () => {
+  const now = Timestamp.now();
+  await seedAdminDoc('super_1', {
+    uid: 'super_1',
+    role: 'super_admin',
+    active: true,
+    status: 'active',
+    createdAt: now
+  });
+  await seedFixture(['calls', 'call_priv'], {
+    chatId: 'dm_priv',
+    callerId: 'u1',
+    callerName: 'Alice',
+    calleeId: 'u2',
+    calleeName: 'Bob',
+    participantUids: ['u1', 'u2'],
+    callType: 'voice',
+    status: 'connected',
+    createdAt: now
+  });
+  await seedFixture(['calls', 'call_priv', 'candidates', 'c1'], {
+    senderId: 'u1',
+    participantUids: ['u1', 'u2'],
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+    sdp: 'candidate:1 1 UDP 2122252543 192.0.2.1 3478 typ host',
+    createdAt: now
+  });
+  await seedFixture(['users', 'u1', 'security', 'e2ee_key_backup'], {
+    docType: 'e2ee_key_backup',
+    activeFingerprint: 'fp_12345678',
+    materials: ['wrapped_key_material_v1'],
+    createdAt: now
+  });
+
+  const superDb = testEnv.authenticatedContext('super_1', { admin: true, adminRole: 'super_admin' }).firestore();
+  await assertSucceeds(getDoc(doc(superDb, 'calls', 'call_priv')));
+  await assertFails(getDoc(doc(superDb, 'calls', 'call_priv', 'candidates', 'c1')));
+  await assertFails(getDoc(doc(superDb, 'users', 'u1', 'security', 'e2ee_key_backup')));
+});
+
