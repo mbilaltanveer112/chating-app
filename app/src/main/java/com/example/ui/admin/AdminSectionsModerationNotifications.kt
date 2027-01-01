@@ -80,6 +80,7 @@ fun AdminReportsModerationSection(
     ) -> Unit
 ) {
     var statusTab by remember { mutableStateOf("pending") } // pending | under_review | resolved | rejected | all
+    var reportSearch by remember { mutableStateOf("") }
     var activeReport by remember { mutableStateOf<UserReport?>(null) }
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
 
@@ -90,15 +91,25 @@ fun AdminReportsModerationSection(
         reports.count { it.statusEnum == ReportStatus.REJECTED || it.statusEnum == ReportStatus.DISMISSED }
     }
 
-    val filtered = remember(reports, statusTab) {
-        when (statusTab) {
-            "pending" -> reports.filter { it.statusEnum == ReportStatus.PENDING }
-            "under_review" -> reports.filter { it.statusEnum == ReportStatus.UNDER_REVIEW }
-            "resolved" -> reports.filter { it.statusEnum == ReportStatus.RESOLVED }
-            "rejected" -> reports.filter {
-                it.statusEnum == ReportStatus.REJECTED || it.statusEnum == ReportStatus.DISMISSED
+    val filtered = remember(reports, statusTab, reportSearch) {
+        val q = reportSearch.trim().lowercase(Locale.US)
+        reports.filter { rep ->
+            val matchesTab = when (statusTab) {
+                "pending" -> rep.statusEnum == ReportStatus.PENDING
+                "under_review" -> rep.statusEnum == ReportStatus.UNDER_REVIEW
+                "resolved" -> rep.statusEnum == ReportStatus.RESOLVED
+                "rejected" -> rep.statusEnum == ReportStatus.REJECTED || rep.statusEnum == ReportStatus.DISMISSED
+                else -> true
             }
-            else -> reports
+            val matchesSearch = q.isEmpty() ||
+                rep.id.lowercase(Locale.US).contains(q) ||
+                rep.reporterName.lowercase(Locale.US).contains(q) ||
+                rep.reportedUserName.lowercase(Locale.US).contains(q) ||
+                rep.reportedUserId.lowercase(Locale.US).contains(q) ||
+                rep.categoryEnum.label.lowercase(Locale.US).contains(q) ||
+                rep.description.lowercase(Locale.US).contains(q) ||
+                rep.messagePreview.lowercase(Locale.US).contains(q)
+            matchesTab && matchesSearch
         }
     }
 
@@ -112,6 +123,19 @@ fun AdminReportsModerationSection(
             AdminSectionHeader(
                 title = "Reports & Moderation",
                 subtitle = "Review submitted evidence, assign moderators, record internal notes, and log actions"
+            )
+        }
+
+        item {
+            OutlinedTextField(
+                value = reportSearch,
+                onValueChange = { reportSearch = it },
+                placeholder = { Text("Search report ID, user, category, or reason...") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_reports_search")
             )
         }
 
@@ -355,7 +379,7 @@ private fun ReportModerationDialog(
                         },
                         label = { Text("Assign to Me") }
                     )
-                    adminAccounts.filter { it.isAccountActive && it.resolvedUid != currentAdminUid }.take(4).forEach { mod ->
+                    adminAccounts.filter { it.isAccountActive && it.resolvedUid != currentAdminUid }.take(12).forEach { mod ->
                         FilterChip(
                             selected = assignedUid == mod.resolvedUid,
                             onClick = {
@@ -455,13 +479,16 @@ fun AdminNotificationsSection(
         targetAudience: String,
         targetGroupId: String,
         targetUserIds: List<String>,
-        scheduledAtEpochMs: Long
-    ) -> Unit
+        scheduledAtEpochMs: Long,
+        onComplete: (Boolean) -> Unit
+    ) -> Unit,
+    onDispatchPendingAnnouncement: (AdminAnnouncement) -> Unit = {}
 ) {
     var title by remember { mutableStateOf("") }
     var body by remember { mutableStateOf("") }
     var targetAudience by remember { mutableStateOf("all") } // all | online | group | selected
     var selectedGroupId by remember { mutableStateOf("") }
+    var recipientSearch by remember { mutableStateOf("") }
     val selectedUserIds = remember { mutableStateListOf<String>() }
     var scheduleLater by remember { mutableStateOf(false) }
     var scheduleOffsetHours by remember { mutableLongStateOf(1L) }
@@ -568,8 +595,25 @@ fun AdminNotificationsSection(
                             }
                         }
                     } else if (targetAudience == "selected") {
+                        OutlinedTextField(
+                            value = recipientSearch,
+                            onValueChange = { recipientSearch = it },
+                            label = { Text("Search users to target") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val candidateUsers = remember(profiles, recipientSearch) {
+                            val q = recipientSearch.trim().lowercase(Locale.US)
+                            val list = if (q.isEmpty()) profiles else profiles.filter { u ->
+                                u.displayName.lowercase(Locale.US).contains(q) ||
+                                    u.handle.lowercase(Locale.US).contains(q) ||
+                                    u.userId.lowercase(Locale.US).contains(q)
+                            }
+                            list.take(30)
+                        }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            profiles.take(20).forEach { user ->
+                            candidateUsers.forEach { user ->
                                 val isSelected = selectedUserIds.contains(user.userId)
                                 FilterChip(
                                     selected = isSelected,
@@ -580,6 +624,13 @@ fun AdminNotificationsSection(
                                     label = { Text(user.displayName.ifBlank { user.handle.ifBlank { user.userId.take(8) } }) }
                                 )
                             }
+                        }
+                        if (selectedUserIds.isNotEmpty()) {
+                            Text(
+                                text = "${selectedUserIds.size} user(s) selected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AdminTokens.AccentCyan
+                            )
                         }
                     }
 
@@ -632,9 +683,14 @@ fun AdminNotificationsSection(
                                 selectedGroupId,
                                 selectedUserIds.toList(),
                                 scheduledMs
-                            )
-                            title = ""
-                            body = ""
+                            ) { success ->
+                                if (success) {
+                                    title = ""
+                                    body = ""
+                                    selectedUserIds.clear()
+                                    recipientSearch = ""
+                                }
+                            }
                         },
                         enabled = title.isNotBlank() && body.isNotBlank() &&
                             (targetAudience != "group" || selectedGroupId.isNotBlank()) &&
@@ -707,6 +763,16 @@ fun AdminNotificationsSection(
                             style = MaterialTheme.typography.labelSmall,
                             color = AdminTokens.Amber
                         )
+                        if (currentAdminRole.canBroadcastNotifications && isBackendConfigured) {
+                            OutlinedButton(
+                                onClick = { onDispatchPendingAnnouncement(ann) },
+                                modifier = Modifier.testTag("admin_dispatch_pending_${ann.id}")
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Dispatch Now")
+                            }
+                        }
                     }
                     Text(
                         text = "Audience: ${ann.targetAudience} • Sent: ${ann.sentCount} • Failed: ${ann.failedCount} • By ${ann.createdByName.ifBlank { "Admin" }} • $ts",

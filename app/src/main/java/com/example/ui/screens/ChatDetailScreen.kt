@@ -158,6 +158,7 @@ import com.example.data.model.MessageType
 import com.example.data.model.PublicProfile
 import com.example.data.model.ReadReceiptStatus
 import com.example.data.model.ReportCategory
+import com.example.security.EncryptedMediaRequest
 import com.example.security.PresenceFormatter
 import com.example.security.PrivacyVisibilityResolver
 import com.example.security.SpamProtectionEngine
@@ -166,6 +167,7 @@ import com.example.ui.components.ChatCategoryBadge
 import com.example.ui.components.ChatDatePill
 import com.example.ui.components.ChatPickerBottomSheet
 import com.example.ui.components.ChatRecoveryCodeDialog
+import com.example.ui.components.EncryptedChatMediaImage
 import com.example.ui.components.ClearChatConfirmDialog
 import com.example.ui.components.DeleteChatConfirmDialog
 import com.example.ui.components.DeleteMessageOptionsDialog
@@ -593,6 +595,8 @@ fun ChatDetailScreen(
     // Full-screen viewer state
     var viewerBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var viewerImageUrl by remember { mutableStateOf<String?>(null) }
+    var viewerEncryptedRequest by remember { mutableStateOf<EncryptedMediaRequest?>(null) }
+    var viewerIsLegacyUnencrypted by remember { mutableStateOf(false) }
     var viewerCaption by remember { mutableStateOf("") }
     var viewerIsAi by remember { mutableStateOf(false) }
 
@@ -1057,18 +1061,38 @@ fun ChatDetailScreen(
             },
             onOpenSharedGallery = { showSharedMediaSheet = true },
             onOpenImage = { imgMsg ->
-                if (imgMsg.mediaUrl.isNotBlank()) {
-                    viewerImageUrl = imgMsg.mediaUrl
-                    viewerBitmap = null
-                    viewerCaption = imgMsg.displayText
-                    viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
+                if (imgMsg.isLockedEncryptedRemoteMedia) {
+                    onNotify("Encrypted media key unavailable on this device")
                 } else {
-                    val bmp = MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
-                    if (bmp != null) {
-                        viewerBitmap = bmp
-                        viewerImageUrl = null
-                        viewerCaption = imgMsg.displayText
-                        viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
+                    val encReq = EncryptedMediaRequest.fromMessage(imgMsg)
+                    when {
+                        encReq != null -> {
+                            viewerEncryptedRequest = encReq
+                            viewerIsLegacyUnencrypted = false
+                            viewerImageUrl = null
+                            viewerBitmap = null
+                            viewerCaption = imgMsg.displayText
+                            viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
+                        }
+                        imgMsg.mediaUrl.isNotBlank() -> {
+                            viewerEncryptedRequest = null
+                            viewerIsLegacyUnencrypted = imgMsg.isLegacyUnencryptedRemoteMedia
+                            viewerImageUrl = imgMsg.mediaUrl
+                            viewerBitmap = null
+                            viewerCaption = imgMsg.displayText
+                            viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
+                        }
+                        else -> {
+                            val bmp = MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
+                            if (bmp != null) {
+                                viewerEncryptedRequest = null
+                                viewerIsLegacyUnencrypted = false
+                                viewerBitmap = bmp
+                                viewerImageUrl = null
+                                viewerCaption = imgMsg.displayText
+                                viewerIsAi = imgMsg.messageType == MessageType.AI_IMAGE
+                            }
+                        }
                     }
                 }
             },
@@ -1887,18 +1911,38 @@ fun ChatDetailScreen(
                                                                     } else if (!msg.deleted && !msg.viewOnce && msg.decryptionError.isBlank() &&
                                                                         (msg.messageType == MessageType.IMAGE || msg.messageType == MessageType.AI_IMAGE)
                                                                     ) {
-                                                                        if (msg.mediaUrl.isNotBlank()) {
-                                                                            viewerImageUrl = msg.mediaUrl
-                                                                            viewerBitmap = null
-                                                                            viewerCaption = msg.text
-                                                                            viewerIsAi = msg.messageType == MessageType.AI_IMAGE
+                                                                        if (msg.isLockedEncryptedRemoteMedia) {
+                                                                            onNotify("Encrypted media key unavailable on this device")
                                                                         } else {
-                                                                            val bmp = MediaUtils.decodeBase64ToBitmap(msg.mediaData)
-                                                                            if (bmp != null) {
-                                                                                viewerBitmap = bmp
-                                                                                viewerImageUrl = null
-                                                                                viewerCaption = msg.text
-                                                                                viewerIsAi = msg.messageType == MessageType.AI_IMAGE
+                                                                            val encReq = EncryptedMediaRequest.fromMessage(msg)
+                                                                            when {
+                                                                                encReq != null -> {
+                                                                                    viewerEncryptedRequest = encReq
+                                                                                    viewerIsLegacyUnencrypted = false
+                                                                                    viewerImageUrl = null
+                                                                                    viewerBitmap = null
+                                                                                    viewerCaption = msg.text
+                                                                                    viewerIsAi = msg.messageType == MessageType.AI_IMAGE
+                                                                                }
+                                                                                msg.mediaUrl.isNotBlank() -> {
+                                                                                    viewerEncryptedRequest = null
+                                                                                    viewerIsLegacyUnencrypted = msg.isLegacyUnencryptedRemoteMedia
+                                                                                    viewerImageUrl = msg.mediaUrl
+                                                                                    viewerBitmap = null
+                                                                                    viewerCaption = msg.text
+                                                                                    viewerIsAi = msg.messageType == MessageType.AI_IMAGE
+                                                                                }
+                                                                                else -> {
+                                                                                    val bmp = MediaUtils.decodeBase64ToBitmap(msg.mediaData)
+                                                                                    if (bmp != null) {
+                                                                                        viewerEncryptedRequest = null
+                                                                                        viewerIsLegacyUnencrypted = false
+                                                                                        viewerBitmap = bmp
+                                                                                        viewerImageUrl = null
+                                                                                        viewerCaption = msg.text
+                                                                                        viewerIsAi = msg.messageType == MessageType.AI_IMAGE
+                                                                                    }
+                                                                                }
                                                                             }
                                                                         }
                                                                     }
@@ -2186,7 +2230,7 @@ fun ChatDetailScreen(
                                                                             }
                                                                             val progress = uploadProgress[msg.id]
                                                                             val hasRemoteUrl = msg.mediaUrl.isNotBlank()
-                                                                            if (hasRemoteUrl || bmp != null) {
+                                                                            if (hasRemoteUrl || bmp != null || msg.isLockedEncryptedRemoteMedia) {
                                                                                 Box(
                                                                                     modifier = Modifier
                                                                                         .fillMaxWidth()
@@ -2194,71 +2238,30 @@ fun ChatDetailScreen(
                                                                                         .clip(RoundedCornerShape(10.dp))
                                                                                         .testTag("image_message_content_${msg.id}")
                                                                                 ) {
-                                                                                    if (hasRemoteUrl) {
-                                                                                        SubcomposeAsyncImage(
-                                                                                            model = ImageRequest.Builder(context)
-                                                                                                .data(msg.mediaUrl)
-                                                                                                .crossfade(true)
-                                                                                                .build(),
-                                                                                            contentDescription = msg.text.ifBlank { "Shared image" },
-                                                                                            contentScale = ContentScale.Crop,
-                                                                                            loading = {
-                                                                                                if (bmp != null) {
-                                                                                                    Image(
-                                                                                                        bitmap = bmp.asImageBitmap(),
-                                                                                                        contentDescription = msg.text.ifBlank { "Loading image" },
-                                                                                                        contentScale = ContentScale.Crop,
-                                                                                                        modifier = Modifier.fillMaxSize()
-                                                                                                    )
-                                                                                                } else {
-                                                                                                    Box(
-                                                                                                        modifier = Modifier
-                                                                                                            .fillMaxSize()
-                                                                                                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                                                                                                        contentAlignment = Alignment.Center
-                                                                                                    ) {
-                                                                                                        CircularProgressIndicator(
-                                                                                                            color = effectiveAccent,
-                                                                                                            strokeWidth = 2.5.dp,
-                                                                                                            modifier = Modifier.size(28.dp)
-                                                                                                        )
-                                                                                                    }
-                                                                                                }
-                                                                                            },
-                                                                                            error = {
-                                                                                                if (bmp != null) {
-                                                                                                    Image(
-                                                                                                        bitmap = bmp.asImageBitmap(),
-                                                                                                        contentDescription = msg.text.ifBlank { "Shared image" },
-                                                                                                        contentScale = ContentScale.Crop,
-                                                                                                        modifier = Modifier.fillMaxSize()
-                                                                                                    )
-                                                                                                } else {
-                                                                                                    Box(
-                                                                                                        modifier = Modifier
-                                                                                                            .fillMaxSize()
-                                                                                                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                                                                                                        contentAlignment = Alignment.Center
-                                                                                                    ) {
-                                                                                                        Icon(
-                                                                                                            imageVector = Icons.Rounded.PhotoLibrary,
-                                                                                                            contentDescription = "Unable to load photo",
-                                                                                                            tint = metaColor,
-                                                                                                            modifier = Modifier.size(32.dp)
-                                                                                                        )
-                                                                                                    }
-                                                                                                }
-                                                                                            },
-                                                                                            modifier = Modifier.fillMaxSize()
-                                                                                        )
-                                                                                    } else if (bmp != null) {
-                                                                                        Image(
-                                                                                            bitmap = bmp.asImageBitmap(),
-                                                                                            contentDescription = msg.text.ifBlank { "Shared image" },
-                                                                                            contentScale = ContentScale.Crop,
-                                                                                            modifier = Modifier.fillMaxSize()
-                                                                                        )
-                                                                                    }
+                                                                                    EncryptedChatMediaImage(
+                                                                                        msg = msg,
+                                                                                        contentDescription = msg.text.ifBlank { "Shared image" },
+                                                                                        contentScale = ContentScale.Crop,
+                                                                                        accentColor = effectiveAccent,
+                                                                                        fallbackBitmap = bmp,
+                                                                                        showLegacyBadge = true,
+                                                                                        errorFallback = {
+                                                                                            Box(
+                                                                                                modifier = Modifier
+                                                                                                    .fillMaxSize()
+                                                                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                                                                                contentAlignment = Alignment.Center
+                                                                                            ) {
+                                                                                                Icon(
+                                                                                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                                                                                    contentDescription = "Unable to load photo",
+                                                                                                    tint = metaColor,
+                                                                                                    modifier = Modifier.size(32.dp)
+                                                                                                )
+                                                                                            }
+                                                                                        },
+                                                                                        modifier = Modifier.fillMaxSize()
+                                                                                    )
 
                                                                                     if (progress != null) {
                                                                                         val pct = (progress * 100f).toInt().coerceIn(0, 100)
@@ -3333,17 +3336,23 @@ fun ChatDetailScreen(
         },
         viewerBitmap = viewerBitmap,
         viewerImageUrl = viewerImageUrl,
+        viewerEncryptedRequest = viewerEncryptedRequest,
+        viewerIsLegacyUnencrypted = viewerIsLegacyUnencrypted,
         viewerCaption = viewerCaption,
         viewerIsAi = viewerIsAi,
-        onOpenImageViewer = { bmp, url, caption, isAi ->
+        onOpenImageViewer = { bmp, url, caption, isAi, encReq, isLegacy ->
             viewerBitmap = bmp
             viewerImageUrl = url
+            viewerEncryptedRequest = encReq
+            viewerIsLegacyUnencrypted = isLegacy
             viewerCaption = caption
             viewerIsAi = isAi
         },
         onDismissImageViewer = {
             viewerBitmap = null
             viewerImageUrl = null
+            viewerEncryptedRequest = null
+            viewerIsLegacyUnencrypted = false
         },
         forwardingMessage = forwardingMessage,
         onConfirmForward = onConfirmForward,

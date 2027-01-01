@@ -41,6 +41,8 @@ import com.example.security.AppLockConfig
 import com.example.security.AppLockController
 import com.example.security.DeviceSecurityStore
 import com.example.security.E2eeCryptoManager
+import com.example.security.EncryptedMediaLoader
+import com.example.security.EncryptedMediaRequest
 import com.example.security.LocalE2eeKeyMaterial
 import com.example.security.MessageSecurityBridge
 import com.example.security.OutgoingSpamVerdict
@@ -154,21 +156,17 @@ class PulseChatViewModel(
             val nowMs = System.currentTimeMillis()
             updatePrivacySettings { current ->
                 current.copy(
-                    e2eeEnabled = false,
-                    encryptionPolicyVersion = ServerMessageRepository.MODE_SERVER_MANAGED_V1,
+                    e2eeEnabled = true,
+                    encryptionPolicyVersion = ServerMessageRepository.MODE_E2EE_V1,
                     adminAccessDisclosureAcceptedAtEpochMs = if (disclosureAccepted) nowMs else current.adminAccessDisclosureAcceptedAtEpochMs,
-                    migrationConsentStatus = migrationConsentStatus.ifBlank { current.migrationConsentStatus }
+                    migrationConsentStatus = "declined"
                 )
             }
             serverMessageRepository.recordPrivacyConsent(
                 disclosureAccepted = disclosureAccepted,
-                migrationConsentStatus = migrationConsentStatus
+                migrationConsentStatus = "declined"
             )
-            if (migrationConsentStatus == "accepted") {
-                _snackbarEvents.tryEmit("Consent saved. Legacy chats are now eligible for server-managed migration.")
-            } else if (migrationConsentStatus == "declined") {
-                _snackbarEvents.tryEmit("Preference saved. Existing legacy messages will remain untouched.")
-            }
+            _snackbarEvents.tryEmit("Privacy preference saved. Strict client-side end-to-end encryption remains enabled.")
         }
     }
 
@@ -609,47 +607,6 @@ class PulseChatViewModel(
                         !it.isExpired(now) &&
                             !it.isDeletedFor(currentUserId) &&
                             (deletedAt == null || it.createdAt == null || it.createdAt.compareTo(deletedAt) > 0)
-                    }
-                    val pendingServerMsgs = if (serverMessageRepository.isConfigured()) {
-                        liveMessages.filter {
-                            !it.deleted &&
-                                it.isServerManagedEncrypted &&
-                                !messageSecurityBridge.hasCachedServerMessage(it) &&
-                                inFlightServerDecryptIds.add(it.id)
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    if (pendingServerMsgs.isNotEmpty()) {
-                        viewModelScope.launch {
-                            try {
-                                val res = serverMessageRepository.decryptBatch(
-                                    chatId = chatId,
-                                    messageIds = pendingServerMsgs.map { it.id },
-                                    includeMedia = true
-                                )
-                                res.onSuccess { items ->
-                                    var updated = false
-                                    pendingServerMsgs.forEach { msg ->
-                                        val dec = items[msg.id]
-                                        if (dec != null && dec.ok) {
-                                            messageSecurityBridge.cacheServerDecryptedMessage(
-                                                message = msg,
-                                                text = dec.text,
-                                                mediaData = dec.mediaData.orEmpty(),
-                                                replyToPreview = dec.replyToPreview
-                                            )
-                                            updated = true
-                                        }
-                                    }
-                                    if (updated) {
-                                        _serverDecryptRevision.update { it + 1 }
-                                    }
-                                }
-                            } finally {
-                                pendingServerMsgs.forEach { inFlightServerDecryptIds.remove(it.id) }
-                            }
-                        }
                     }
 
                     val displayList = messageSecurityBridge.decryptMessagesForDisplay(
@@ -1489,60 +1446,10 @@ class PulseChatViewModel(
             0L
         }
 
-        val tryServerManaged = serverMessageRepository.isServerEncryptionReady()
         val useE2ee = privacySettings.value.e2eeEnabled
-        var sentViaServerManaged = false
         var sentViaE2ee = false
-        var serverAttemptResult: Result<String>? = null
 
-        if (tryServerManaged) {
-            val replyPreview = replyTo?.let { r ->
-                when (r.messageType) {
-                    MessageType.TEXT -> r.text.ifBlank { "Message" }
-                    MessageType.IMAGE -> if (r.text.isNotBlank()) "Photo: ${r.text}" else "Photo"
-                    MessageType.AI_IMAGE -> if (r.text.isNotBlank()) "AI Image: ${r.text}" else "AI Image"
-                    MessageType.VIDEO -> if (r.text.isNotBlank()) "Video: ${r.text}" else "Video"
-                    MessageType.VOICE -> "Voice note"
-                    MessageType.DOCUMENT -> if (r.mediaFileName.isNotBlank()) "Document: ${r.mediaFileName}" else "Document"
-                    MessageType.CALL -> r.text.ifBlank { "Call" }
-                    MessageType.POLL -> "Poll: ${r.pollQuestion.ifBlank { r.text }}"
-                    MessageType.SYSTEM -> r.text.ifBlank { "Security notice" }
-                }
-            }.orEmpty()
-            messageSecurityBridge.cacheSentMessage(
-                messageId = messageId,
-                text = plainText,
-                mediaData = mediaData.orEmpty(),
-                replyToPreview = replyPreview
-            )
-            val attempt = serverMessageRepository.sendEncryptedMessage(
-                SendServerEncryptedMessageRequestDto(
-                    chatId = chat.id,
-                    messageId = messageId,
-                    senderName = currentDisplayName(),
-                    type = type.wireValue,
-                    text = plainText,
-                    mediaData = mediaData?.takeIf { it.isNotBlank() },
-                    mediaFileName = mediaFileName,
-                    mediaMimeType = mediaMimeType,
-                    mediaSizeBytes = mediaSizeBytes,
-                    durationMs = durationMs,
-                    waveform = waveform,
-                    replyToMessageId = replyTo?.id?.takeIf { it.isNotBlank() },
-                    replyToSenderName = replyTo?.senderName?.takeIf { it.isNotBlank() },
-                    replyToPreview = replyPreview.takeIf { it.isNotBlank() },
-                    expiresAtEpochMs = expiresAtEpochMs
-                )
-            )
-            if (attempt.isSuccess) {
-                sentViaServerManaged = true
-                serverAttemptResult = attempt
-            } else if (attempt.exceptionOrNull() !is ServerEncryptionUnavailableException) {
-                serverAttemptResult = attempt
-            }
-        }
-
-        val result = serverAttemptResult ?: if (useE2ee) {
+        val result = if (useE2ee) {
             val myMaterial = _localE2eeMaterial.value
                 ?: runCatching { ensureLocalE2eeKeysReady() }.getOrNull()
             if (myMaterial == null) {
@@ -1654,7 +1561,7 @@ class PulseChatViewModel(
                     messageId = persistedId,
                     preview = plainText,
                     messageType = type,
-                    isEncrypted = sentViaE2ee || sentViaServerManaged,
+                    isEncrypted = sentViaE2ee,
                     sentAtEpochMs = sentAtMs
                 )
             }
@@ -2324,23 +2231,47 @@ class PulseChatViewModel(
             return
         }
         viewModelScope.launch {
+            var forwardedCount = 0
             forwardable.forEach { msg ->
-                dispatchEncryptedOrPlainMessage(
+                val resolvedMediaData = if (msg.isStorageEncryptedMedia) {
+                    val req = EncryptedMediaRequest.fromMessage(msg)
+                    val plainBytes = req?.let { EncryptedMediaLoader.downloadAndDecryptBytes(it) }
+                    if (plainBytes == null) {
+                        _snackbarEvents.tryEmit("Unable to decrypt media for forwarding")
+                        return@forEach
+                    }
+                    try {
+                        val raw = android.util.Base64.encodeToString(plainBytes, android.util.Base64.NO_WRAP)
+                        if (raw.length <= 440_000) raw
+                        else {
+                            val bmp = android.graphics.BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size)
+                            if (bmp != null) MediaUtils.encodeBitmapToBase64(bmp, maxDimension = 720, quality = 70) else raw
+                        }
+                    } finally {
+                        plainBytes.fill(0)
+                    }
+                } else {
+                    msg.mediaData.takeIf { it.isNotBlank() }
+                }
+                val ok = dispatchEncryptedOrPlainMessage(
                     chat = targetChat,
                     type = msg.messageType,
                     plainText = msg.text,
-                    mediaData = msg.mediaData.takeIf { it.isNotBlank() },
+                    mediaData = resolvedMediaData,
                     mediaFileName = msg.mediaFileName.takeIf { it.isNotBlank() },
                     mediaMimeType = msg.mediaMimeType.takeIf { it.isNotBlank() },
-                    mediaSizeBytes = msg.mediaSizeBytes.takeIf { it > 0L },
+                    mediaSizeBytes = resolvedMediaData?.let { (it.length * 3L) / 4L } ?: msg.mediaSizeBytes.takeIf { it > 0L },
                     durationMs = msg.durationMs.takeIf { it > 0L },
                     waveform = msg.waveform.takeIf { it.isNotEmpty() },
                     replyTo = null
                 )
+                if (ok) forwardedCount += 1
             }
-            val label = if (forwardable.size == 1) "Forwarded to ${targetChat.displayTitleFor(currentUserId)}"
-            else "Forwarded ${forwardable.size} messages to ${targetChat.displayTitleFor(currentUserId)}"
-            _snackbarEvents.tryEmit(label)
+            if (forwardedCount > 0) {
+                val label = if (forwardedCount == 1) "Forwarded to ${targetChat.displayTitleFor(currentUserId)}"
+                else "Forwarded $forwardedCount messages to ${targetChat.displayTitleFor(currentUserId)}"
+                _snackbarEvents.tryEmit(label)
+            }
         }
     }
 

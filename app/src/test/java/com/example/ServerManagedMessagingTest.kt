@@ -98,16 +98,17 @@ class ServerManagedMessagingTest {
     }
 
     @Test
-    fun privacySettingsAndAdminNoticesAreHonestAboutServerManagedEncryption() {
+    fun privacySettingsAndAdminNoticesEnforceStrictClientSideE2ee() {
         val defaults = PrivacySettings()
-        assertFalse(defaults.e2eeEnabled)
-        assertEquals("pending", defaults.migrationConsentStatus)
-        assertEquals("server_managed_v1", defaults.encryptionPolicyVersion)
+        assertTrue(defaults.e2eeEnabled)
+        assertEquals("declined", defaults.migrationConsentStatus)
+        assertEquals(ServerMessageRepository.MODE_E2EE_V1, defaults.encryptionPolicyVersion)
 
         assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("zero-knowledge"))
         assertTrue(SERVER_MANAGED_ADMIN_NOTICE.contains("cannot decrypt"))
         assertTrue(E2EE_ADMIN_CONTENT_NOTICE.contains("end-to-end encrypted"))
         assertTrue(E2EE_ADMIN_CONTENT_NOTICE.contains("cannot decrypt"))
-        assertTrue(ServerMessageRepository.HONEST_DISCLOSURE.contains("not end-to-end encryption"))
+        assertTrue(ServerMessageRepository.HONEST_DISCLOSURE.contains("strict client-side end-to-end encryption"))
+        assertTrue(ServerMessageRepository.HONEST_DISCLOSURE.contains("neither the server nor administrators can decrypt"))
     }
 }

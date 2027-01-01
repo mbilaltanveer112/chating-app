@@ -12,7 +12,6 @@ import com.example.data.model.AdminAnnouncement
 import com.example.data.model.AdminAppSettings
 import com.example.data.model.AdminBlockedUsersSnapshot
 import com.example.data.model.AdminBlockedUsersUiState
-import com.example.data.model.AdminChatListItem
 import com.example.data.model.AdminChatMessagesPage
 import com.example.data.model.AdminChatSummary
 import com.example.data.model.AdminChatsPage
@@ -30,6 +29,7 @@ import com.example.data.model.SecurityEventRecord
 import com.example.data.model.ServerAdminOverview
 import com.example.data.model.UserModerationRecord
 import com.example.data.model.UserReport
+import com.example.data.repository.AdminBackendOverviewResult
 import com.example.data.repository.AdminRepository
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +40,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+sealed interface AdminBackendAuthState {
+    data object Verifying : AdminBackendAuthState
+    data object Authorized : AdminBackendAuthState
+    data class Denied(val message: String) : AdminBackendAuthState
+    data class Offline(val message: String) : AdminBackendAuthState
+}
 
 class AdminViewModel(
     private val currentUserId: String,
@@ -53,6 +61,12 @@ class AdminViewModel(
     private val _isActionLoading = MutableStateFlow(false)
     val isActionLoading: StateFlow<Boolean> = _isActionLoading.asStateFlow()
 
+    private val _backendAuthState = MutableStateFlow<AdminBackendAuthState>(AdminBackendAuthState.Verifying)
+    val backendAuthState: StateFlow<AdminBackendAuthState> = _backendAuthState.asStateFlow()
+
+    private val _dataSyncErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val dataSyncErrors: StateFlow<Map<String, String>> = _dataSyncErrors.asStateFlow()
+
     private val _serverOverview = MutableStateFlow(ServerAdminOverview())
     val serverOverview: StateFlow<ServerAdminOverview> = _serverOverview.asStateFlow()
 
@@ -64,17 +78,33 @@ class AdminViewModel(
 
     private val _backendAdmins = MutableStateFlow<List<AdminAccountRecord>>(emptyList())
 
+    private val _adminRolesLoading = MutableStateFlow(false)
+    val adminRolesLoading: StateFlow<Boolean> = _adminRolesLoading.asStateFlow()
+
+    private val _adminRolesError = MutableStateFlow<String?>(null)
+    val adminRolesError: StateFlow<String?> = _adminRolesError.asStateFlow()
+
     private val _whitelistEntries = MutableStateFlow<List<AdminWhitelistEntry>>(emptyList())
     val whitelistEntries: StateFlow<List<AdminWhitelistEntry>> = _whitelistEntries.asStateFlow()
 
     private val _whitelistLoading = MutableStateFlow(false)
     val whitelistLoading: StateFlow<Boolean> = _whitelistLoading.asStateFlow()
 
-    private val _paginatedChats = MutableStateFlow<AdminChatsPage>(AdminChatsPage())
+    private val _whitelistError = MutableStateFlow<String?>(null)
+    val whitelistError: StateFlow<String?> = _whitelistError.asStateFlow()
+
+    private val _paginatedChats = MutableStateFlow(AdminChatsPage())
     val paginatedChats: StateFlow<AdminChatsPage> = _paginatedChats.asStateFlow()
 
     private val _paginatedChatsLoading = MutableStateFlow(false)
     val paginatedChatsLoading: StateFlow<Boolean> = _paginatedChatsLoading.asStateFlow()
+
+    private val _chatsError = MutableStateFlow<String?>(null)
+    val chatsError: StateFlow<String?> = _chatsError.asStateFlow()
+
+    private var activeChatSearch: String = ""
+    private var activeChatTypeFilter: String = "all"
+    private var verifiedSessionKey: String? = null
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
@@ -89,35 +119,69 @@ class AdminViewModel(
         .onEach { _myAdminRecordResolved.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val profiles: StateFlow<List<PublicProfile>> = adminRepository.observeAllProfiles()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private fun reportLoaded(key: String) {
+        _dataSyncErrors.update { current ->
+            if (current.containsKey(key)) current - key else current
+        }
+    }
 
-    val moderationMap: StateFlow<Map<String, UserModerationRecord>> = adminRepository.observeAllUserModeration()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    private fun reportError(key: String, message: String) {
+        _dataSyncErrors.update { current -> current + (key to message) }
+    }
 
-    val chats: StateFlow<List<ChatRoom>> = adminRepository.observeAllChatMetadata()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    fun dismissSyncErrors() {
+        _dataSyncErrors.value = emptyMap()
+    }
 
-    val calls: StateFlow<List<CallSession>> = adminRepository.observeAllCallMetadata()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val profiles: StateFlow<List<PublicProfile>> = adminRepository.observeAllProfiles(
+        onLoaded = { reportLoaded("profiles") },
+        onError = { reportError("profiles", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val reports: StateFlow<List<UserReport>> = adminRepository.observeAllReports()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val moderationMap: StateFlow<Map<String, UserModerationRecord>> = adminRepository.observeAllUserModeration(
+        onLoaded = { reportLoaded("moderation") },
+        onError = { reportError("moderation", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val appSettings: StateFlow<AdminAppSettings> = adminRepository.observeAdminSettings()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AdminAppSettings())
+    val chats: StateFlow<List<ChatRoom>> = adminRepository.observeAllChatMetadata(
+        onLoaded = { reportLoaded("chats") },
+        onError = { reportError("chats", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val announcements: StateFlow<List<AdminAnnouncement>> = adminRepository.observeAnnouncements()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val calls: StateFlow<List<CallSession>> = adminRepository.observeAllCallMetadata(
+        onLoaded = { reportLoaded("calls") },
+        onError = { reportError("calls", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val activityLogs: StateFlow<List<AdminActivityLog>> = adminRepository.observeActivityLogs()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val reports: StateFlow<List<UserReport>> = adminRepository.observeAllReports(
+        onLoaded = { reportLoaded("reports") },
+        onError = { reportError("reports", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val securityEvents: StateFlow<List<SecurityEventRecord>> = adminRepository.observeSecurityEvents()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val appSettings: StateFlow<AdminAppSettings> = adminRepository.observeAdminSettings(
+        onLoaded = { reportLoaded("settings") },
+        onError = { reportError("settings", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AdminAppSettings())
 
-    private val firestoreAdmins: StateFlow<List<AdminAccountRecord>> = adminRepository.observeFirestoreAdmins()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val announcements: StateFlow<List<AdminAnnouncement>> = adminRepository.observeAnnouncements(
+        onLoaded = { reportLoaded("announcements") },
+        onError = { reportError("announcements", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activityLogs: StateFlow<List<AdminActivityLog>> = adminRepository.observeActivityLogs(
+        onLoaded = { reportLoaded("logs") },
+        onError = { reportError("logs", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val securityEvents: StateFlow<List<SecurityEventRecord>> = adminRepository.observeSecurityEvents(
+        onLoaded = { reportLoaded("security") },
+        onError = { reportError("security", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val firestoreAdmins: StateFlow<List<AdminAccountRecord>> = adminRepository.observeFirestoreAdmins(
+        onLoaded = { reportLoaded("admins") },
+        onError = { reportError("admins", it) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val adminRoles: StateFlow<List<AdminAccountRecord>> = combine(
         firestoreAdmins,
@@ -128,10 +192,12 @@ class AdminViewModel(
         backendList.forEach { b ->
             val existing = merged[b.resolvedUid]
             merged[b.resolvedUid] = if (existing != null) {
+                val combinedActive = b.isAccountActive && existing.isAccountActive
                 b.copy(
                     createdAt = existing.createdAt,
                     updatedAt = existing.updatedAt,
-                    active = b.isAccountActive && existing.active
+                    active = combinedActive,
+                    status = if (combinedActive) "active" else "suspended"
                 )
             } else {
                 b
@@ -155,9 +221,62 @@ class AdminViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AdminAnalyticsSnapshot())
 
     init {
-        refreshServerOverview()
-        refreshAdminRoles()
-        refreshBlockedUsers()
+        viewModelScope.launch {
+            myAdminRecord.collect { record ->
+                if (record != null && record.isAccountActive) {
+                    val key = "${record.resolvedUid}:${record.roleEnum.wireValue}"
+                    if (verifiedSessionKey != key) {
+                        verifiedSessionKey = key
+                        verifyBackendAndLoadInitialData(record)
+                    }
+                } else {
+                    verifiedSessionKey = null
+                    _backendAdmins.value = emptyList()
+                    _whitelistEntries.value = emptyList()
+                }
+            }
+        }
+    }
+
+    private fun verifyBackendAndLoadInitialData(record: AdminAccountRecord) {
+        viewModelScope.launch {
+            _backendAuthState.value = AdminBackendAuthState.Verifying
+            when (val res = adminRepository.verifyAndFetchOverview(forceRefreshToken = true)) {
+                is AdminBackendOverviewResult.Authorized -> {
+                    _backendAuthState.value = AdminBackendAuthState.Authorized
+                    _serverOverview.value = res.overview
+                    refreshBlockedUsers()
+                    if (record.roleEnum.canViewSecurityEvents) {
+                        refreshAdminRoles()
+                    }
+                    if (record.roleEnum.canManageRoles) {
+                        refreshAdminWhitelist()
+                    }
+                    searchAdminChats(search = activeChatSearch, typeFilter = activeChatTypeFilter, reset = true)
+                }
+                is AdminBackendOverviewResult.Unauthorized -> {
+                    _backendAuthState.value = AdminBackendAuthState.Denied(res.message)
+                    _serverOverview.value = ServerAdminOverview(
+                        backendReachable = false,
+                        backendMessage = res.message
+                    )
+                }
+                is AdminBackendOverviewResult.Unreachable -> {
+                    _backendAuthState.value = AdminBackendAuthState.Offline(res.message)
+                    _serverOverview.value = ServerAdminOverview(
+                        backendReachable = false,
+                        backendMessage = res.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryBackendVerification() {
+        val record = myAdminRecord.value ?: return
+        if (!record.isAccountActive) return
+        verifiedSessionKey = "${record.resolvedUid}:${record.roleEnum.wireValue}"
+        verifyBackendAndLoadInitialData(record)
     }
 
     private fun requireVerifiedActor(): AdminAccountRecord? {
@@ -166,48 +285,91 @@ class AdminViewModel(
             _snackbarEvents.tryEmit("Verified administrator access is required for this action.")
             return null
         }
+        if (_backendAuthState.value is AdminBackendAuthState.Denied) {
+            _snackbarEvents.tryEmit("Backend denied admin authorization. Refresh your session to continue.")
+            return null
+        }
         return actor
     }
 
     fun selectSection(section: AdminSection) {
         _currentSection.value = section
+        val actor = myAdminRecord.value ?: return
+        if (!actor.isAccountActive || _backendAuthState.value is AdminBackendAuthState.Denied) return
         when (section) {
-            AdminSection.DASHBOARD, AdminSection.ANALYTICS -> refreshServerOverview()
+            AdminSection.DASHBOARD, AdminSection.ANALYTICS, AdminSection.SECURITY_AND_PRIVACY -> refreshServerOverview()
             AdminSection.ADMIN_ROLES -> {
-                refreshAdminRoles()
-                refreshAdminWhitelist()
+                if (actor.roleEnum.canViewSecurityEvents) refreshAdminRoles()
+                if (actor.roleEnum.canManageRoles) refreshAdminWhitelist()
             }
             AdminSection.BLOCKED_USERS, AdminSection.USERS_MANAGEMENT -> refreshBlockedUsers()
-            AdminSection.MESSAGES_AND_CHATS -> searchAdminChats(search = "", reset = true)
+            AdminSection.MESSAGES_AND_CHATS -> searchAdminChats(
+                search = activeChatSearch,
+                typeFilter = activeChatTypeFilter,
+                reset = true
+            )
             else -> Unit
         }
     }
 
     fun refreshServerOverview() {
+        val actor = myAdminRecord.value ?: return
+        if (!actor.isAccountActive) return
         viewModelScope.launch {
-            _serverOverview.value = adminRepository.fetchServerOverview()
+            when (val res = adminRepository.verifyAndFetchOverview(forceRefreshToken = false)) {
+                is AdminBackendOverviewResult.Authorized -> {
+                    _backendAuthState.value = AdminBackendAuthState.Authorized
+                    _serverOverview.value = res.overview
+                }
+                is AdminBackendOverviewResult.Unauthorized -> {
+                    _backendAuthState.value = AdminBackendAuthState.Denied(res.message)
+                    _serverOverview.value = ServerAdminOverview(
+                        backendReachable = false,
+                        backendMessage = res.message
+                    )
+                }
+                is AdminBackendOverviewResult.Unreachable -> {
+                    _backendAuthState.value = AdminBackendAuthState.Offline(res.message)
+                    _serverOverview.value = ServerAdminOverview(
+                        backendReachable = false,
+                        backendMessage = res.message
+                    )
+                }
+            }
         }
     }
 
     fun refreshAdminRoles() {
         if (!isBackendConfigured) return
+        val actor = myAdminRecord.value ?: return
+        if (!actor.isAccountActive || !actor.roleEnum.canViewSecurityEvents) return
         viewModelScope.launch {
+            _adminRolesLoading.value = true
+            _adminRolesError.value = null
             adminRepository.fetchAdminRolesFromBackend().onSuccess { list ->
                 _backendAdmins.value = list
+            }.onFailure { err ->
+                val msg = err.message ?: "Unable to load admin roles from backend."
+                _adminRolesError.value = msg
+                _snackbarEvents.emit(msg)
             }
+            _adminRolesLoading.value = false
         }
     }
 
     fun refreshAdminWhitelist() {
         if (!isBackendConfigured) return
         val actor = myAdminRecord.value ?: return
-        if (!actor.roleEnum.canManageRoles) return
+        if (!actor.isAccountActive || !actor.roleEnum.canManageRoles) return
         viewModelScope.launch {
             _whitelistLoading.value = true
+            _whitelistError.value = null
             adminRepository.fetchAdminWhitelist().onSuccess { list ->
                 _whitelistEntries.value = list
             }.onFailure { err ->
-                _snackbarEvents.emit(err.message ?: "Unable to load admin whitelist.")
+                val msg = err.message ?: "Unable to load admin whitelist."
+                _whitelistError.value = msg
+                _snackbarEvents.emit(msg)
             }
             _whitelistLoading.value = false
         }
@@ -302,6 +464,8 @@ class AdminViewModel(
         page: Int = 1,
         pageSize: Int = 50
     ) {
+        val actor = myAdminRecord.value ?: return
+        if (!actor.isAccountActive || _backendAuthState.value is AdminBackendAuthState.Denied) return
         viewModelScope.launch {
             _blockedUsersState.value = AdminBlockedUsersUiState.Loading
             adminRepository.fetchBlockedUsersSnapshot(
@@ -326,18 +490,25 @@ class AdminViewModel(
     }
 
     fun searchAdminChats(
-        search: String = "",
-        typeFilter: String = "all",
+        search: String = activeChatSearch,
+        typeFilter: String = activeChatTypeFilter,
         reset: Boolean = true
     ) {
         if (!isBackendConfigured) return
+        val actor = myAdminRecord.value ?: return
+        if (!actor.isAccountActive || _backendAuthState.value is AdminBackendAuthState.Denied) return
         val cursor = if (reset) null else _paginatedChats.value.nextCursor
         if (!reset && (cursor.isNullOrBlank() || _paginatedChatsLoading.value)) return
+        if (reset) {
+            activeChatSearch = search
+            activeChatTypeFilter = typeFilter
+        }
         viewModelScope.launch {
             _paginatedChatsLoading.value = true
+            _chatsError.value = null
             adminRepository.fetchAdminChatsPage(
-                search = search,
-                typeFilter = typeFilter,
+                search = activeChatSearch,
+                typeFilter = activeChatTypeFilter,
                 limit = 40,
                 cursor = cursor
             ).onSuccess { page ->
@@ -353,7 +524,9 @@ class AdminViewModel(
                     )
                 }
             }.onFailure { err ->
-                _snackbarEvents.emit(err.message ?: "Unable to search conversations.")
+                val msg = err.message ?: "Unable to search conversations."
+                _chatsError.value = msg
+                _snackbarEvents.emit(msg)
             }
             _paginatedChatsLoading.value = false
         }
@@ -397,7 +570,8 @@ class AdminViewModel(
     }
 
     suspend fun loadChatSummary(chatRoom: ChatRoom): AdminChatSummary {
-        return adminRepository.fetchChatSummary(chatRoom).getOrElse {
+        return adminRepository.fetchChatSummary(chatRoom).getOrElse { err ->
+            _snackbarEvents.tryEmit(err.message ?: "Unable to load conversation summary.")
             AdminChatSummary(
                 chatId = chatRoom.id,
                 type = if (chatRoom.isGroup) "group" else "direct",
@@ -498,20 +672,26 @@ class AdminViewModel(
         targetAudience: String,
         targetGroupId: String,
         targetUserIds: List<String>,
-        scheduledAtEpochMs: Long
+        scheduledAtEpochMs: Long,
+        onComplete: (Boolean) -> Unit = {}
     ) {
-        val actor = requireVerifiedActor() ?: return
+        val actor = requireVerifiedActor() ?: run {
+            onComplete(false)
+            return
+        }
         if (!actor.roleEnum.canBroadcastNotifications) {
             _snackbarEvents.tryEmit("Only Admin or Super Admin can send announcements.")
+            onComplete(false)
             return
         }
         if (title.isBlank() || body.isBlank()) {
             _snackbarEvents.tryEmit("Title and announcement message are required.")
+            onComplete(false)
             return
         }
         viewModelScope.launch {
             _isActionLoading.value = true
-            adminRepository.createOrBroadcastAnnouncement(
+            val result = adminRepository.createOrBroadcastAnnouncement(
                 title = title,
                 body = body,
                 targetAudience = targetAudience,
@@ -519,9 +699,41 @@ class AdminViewModel(
                 targetUserIds = targetUserIds,
                 scheduledAtEpochMs = scheduledAtEpochMs,
                 actor = actor
+            )
+            _isActionLoading.value = false
+            result.fold(
+                onSuccess = { msg ->
+                    _snackbarEvents.emit(msg)
+                    onComplete(true)
+                },
+                onFailure = { err ->
+                    _snackbarEvents.emit(err.message ?: "Unable to dispatch announcement.")
+                    onComplete(false)
+                }
+            )
+        }
+    }
+
+    fun dispatchPendingAnnouncement(announcement: AdminAnnouncement) {
+        val actor = requireVerifiedActor() ?: return
+        if (!actor.roleEnum.canBroadcastNotifications) {
+            _snackbarEvents.tryEmit("Only Admin or Super Admin can dispatch announcements.")
+            return
+        }
+        viewModelScope.launch {
+            _isActionLoading.value = true
+            adminRepository.createOrBroadcastAnnouncement(
+                title = announcement.title,
+                body = announcement.body,
+                targetAudience = announcement.targetAudience,
+                targetGroupId = announcement.targetGroupId,
+                targetUserIds = announcement.targetUserIds,
+                scheduledAtEpochMs = 0L,
+                existingId = announcement.id,
+                actor = actor
             ).fold(
                 onSuccess = { msg -> _snackbarEvents.emit(msg) },
-                onFailure = { err -> _snackbarEvents.emit(err.message ?: "Unable to dispatch announcement.") }
+                onFailure = { err -> _snackbarEvents.emit(err.message ?: "Unable to dispatch pending announcement.") }
             )
             _isActionLoading.value = false
         }

@@ -284,6 +284,7 @@ data class ChatMessage(
     val pollOptions: List<String> = emptyList(),
     val pollVotes: Map<String, String> = emptyMap(),
     val pollAllowMultiple: Boolean = false,
+    @get:Exclude val encryptedMediaDescriptor: com.example.security.EncryptedMediaDescriptor? = null,
     @get:Exclude val decryptionError: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -313,6 +314,24 @@ data class ChatMessage(
     @get:Exclude
     val isUnrecoverableLegacy: Boolean
         get() = encryptionMode == "unrecoverable_legacy_e2ee"
+
+    /** True when this message points to a client-side AES-256-GCM encrypted Storage blob. */
+    @get:Exclude
+    val isStorageEncryptedMedia: Boolean
+        get() = isEncrypted && mediaUrl.isNotBlank() && encryptedMediaDescriptor != null
+
+    /** True when an encrypted remote Storage image cannot be decrypted on this device. */
+    @get:Exclude
+    val isLockedEncryptedRemoteMedia: Boolean
+        get() = isEncrypted && mediaUrl.isNotBlank() && encryptedMediaDescriptor == null && decryptionError.isNotBlank()
+
+    /** True when a remote Storage URL has no per-message AES-256-GCM descriptor (uploaded pre-migration). */
+    @get:Exclude
+    val isLegacyUnencryptedRemoteMedia: Boolean
+        get() = mediaUrl.isNotBlank() &&
+            encryptedMediaDescriptor == null &&
+            decryptionError.isBlank() &&
+            (mediaStoragePath.isNotBlank() || mediaUrl.contains("firebasestorage.googleapis.com") || mediaUrl.contains("storage.googleapis.com"))
 
     @get:Exclude
     val isEditedMessage: Boolean

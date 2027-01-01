@@ -47,20 +47,20 @@ service cloud.firestore {
       return !('admin' in request.auth.token) || request.auth.token.admin != false;
     }
 
-    function hasAdminDoc() {
-      return isSignedIn() &&
-             exists(/databases/$(database)/documents/admins/$(request.auth.uid));
-    }
-
-    function isAdminRecordActive() {
-      let adminData = get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
-      return hasAdminDoc() &&
+    function isActiveAdminData(adminData) {
+      return 'active' in adminData &&
         adminData.active == true &&
         (!('status' in adminData) || adminData.status == 'active') &&
         (!('uid' in adminData) || adminData.uid == request.auth.uid) &&
         ('role' in adminData &&
          isValidAdminRoleName(adminData.role) &&
          adminData.role == request.auth.token.adminRole);
+    }
+
+    function isAdminRecordActive() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        isActiveAdminData(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data);
     }
 
     function resolvedAdminRole() {
@@ -87,13 +87,23 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/users/$(uidB)/blocked_users/$(uidA));
     }
 
-    function isChatMessagingAllowed(chatId, senderUid) {
-      let chatData = get(/databases/$(database)/documents/chats/$(chatId)).data;
+    function isChatMemberDataAllowed(chatData, senderUid, msgMembers) {
       let otherUid = chatData.memberUids.size() == 2
         ? (chatData.memberUids[0] == senderUid ? chatData.memberUids[1] : chatData.memberUids[0])
         : senderUid;
       return senderUid in chatData.memberUids &&
+             msgMembers.hasAll(chatData.memberUids) &&
+             chatData.memberUids.hasAll(msgMembers) &&
              (chatData.type != 'direct' || chatData.memberUids.size() != 2 || !isBlockedBetween(senderUid, otherUid));
+    }
+
+    function isChatMessagingAllowedWithMembers(chatId, senderUid, msgMembers) {
+      return exists(/databases/$(database)/documents/chats/$(chatId)) &&
+             isChatMemberDataAllowed(
+               get(/databases/$(database)/documents/chats/$(chatId)).data,
+               senderUid,
+               msgMembers
+             );
     }
 
     // --- Entity Validation Helpers ---
@@ -441,15 +451,24 @@ service cloud.firestore {
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
 
-    function isValidMessage(data) {
-      return data.chatId is string && data.chatId.size() >= 1 && data.chatId.size() <= 128 &&
-             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
-             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50 &&
+    function isValidMessageCore(data) {
+      return data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50 &&
              isBoundedStringList(data.memberUids, 1, 20) &&
-             data.type is string && isValidMessageType(data.type) &&
+             data.type in ['text', 'image', 'video', 'document', 'voice', 'ai_image', 'call', 'system', 'poll'] &&
              data.text is string && data.text.size() <= 4000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
-             (!('mediaData' in data) || (data.mediaData is string && data.mediaData.size() <= 450000)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             (!('deleted' in data) || data.deleted is bool) &&
+             (!('deletedForUids' in data) || isBoundedStringList(data.deletedForUids, 0, 20)) &&
+             (!('deliveredByUids' in data) || isBoundedStringList(data.deliveredByUids, 0, 20)) &&
+             (!('deliveredTimestamps' in data) || (data.deliveredTimestamps is map && data.deliveredTimestamps.size() <= 20)) &&
+             (!('readByUids' in data) || isBoundedStringList(data.readByUids, 0, 20)) &&
+             (!('readTimestamps' in data) || (data.readTimestamps is map && data.readTimestamps.size() <= 20)) &&
+             (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 20));
+    }
+
+    function isValidMessageMedia(data) {
+      return (!('mediaData' in data) || (data.mediaData is string && data.mediaData.size() <= 450000)) &&
              (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2048)) &&
              (!('mediaStoragePath' in data) || (data.mediaStoragePath is string && data.mediaStoragePath.size() <= 300)) &&
              (!('mediaFileName' in data) || (data.mediaFileName is string && data.mediaFileName.size() <= 200)) &&
@@ -460,20 +479,16 @@ service cloud.firestore {
              (!('replyToMessageId' in data) || (data.replyToMessageId is string && data.replyToMessageId.size() <= 128)) &&
              (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 50)) &&
              (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 200)) &&
-             (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 50)) &&
-             (!('deliveredByUids' in data) || isBoundedStringList(data.deliveredByUids, 0, 20)) &&
-             (!('deliveredTimestamps' in data) || (data.deliveredTimestamps is map && data.deliveredTimestamps.size() <= 20)) &&
-             (!('readByUids' in data) || isBoundedStringList(data.readByUids, 0, 20)) &&
-             (!('readTimestamps' in data) || (data.readTimestamps is map && data.readTimestamps.size() <= 20)) &&
-             (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 20)) &&
-             (!('deleted' in data) || data.deleted is bool) &&
-             (!('deletedForUids' in data) || isBoundedStringList(data.deletedForUids, 0, 20)) &&
-             (!('isEncrypted' in data) || data.isEncrypted is bool) &&
+             (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 50));
+    }
+
+    function isValidMessageCryptoAndFeatures(data) {
+      return (!('isEncrypted' in data) || data.isEncrypted is bool) &&
              (!('encryptionVersion' in data) || (data.encryptionVersion is int && data.encryptionVersion >= 0 && data.encryptionVersion <= 10)) &&
              (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 16000)) &&
              (!('encryptedMediaData' in data) || (data.encryptedMediaData is string && data.encryptedMediaData.size() <= 650000)) &&
              (!('wrappedKeys' in data) || (data.wrappedKeys is map && data.wrappedKeys.size() <= 20)) &&
-             (!('encryptionMode' in data) || data.encryptionMode in ['server_managed_v1', 'legacy_e2ee_v1', 'unrecoverable_legacy_e2ee', 'plaintext']) &&
+             (!('encryptionMode' in data) || data.encryptionMode in ['legacy_e2ee_v1', 'unrecoverable_legacy_e2ee', 'plaintext']) &&
              (!('serverKeyId' in data) || (data.serverKeyId is string && data.serverKeyId.size() <= 32)) &&
              (!('serverEncryptedPayload' in data) || (data.serverEncryptedPayload is string && data.serverEncryptedPayload.size() <= 20000)) &&
              (!('serverEncryptedMedia' in data) || (data.serverEncryptedMedia is string && data.serverEncryptedMedia.size() <= 900000)) &&
@@ -490,8 +505,13 @@ service cloud.firestore {
              (!('pollQuestion' in data) || (data.pollQuestion is string && data.pollQuestion.size() <= 240)) &&
              (!('pollOptions' in data) || isBoundedStringList(data.pollOptions, 0, 8)) &&
              (!('pollVotes' in data) || (data.pollVotes is map && data.pollVotes.size() <= 20)) &&
-             (!('pollAllowMultiple' in data) || data.pollAllowMultiple is bool) &&
-             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+             (!('pollAllowMultiple' in data) || data.pollAllowMultiple is bool);
+    }
+
+    function isValidMessage(data) {
+      return isValidMessageCore(data) &&
+             isValidMessageMedia(data) &&
+             isValidMessageCryptoAndFeatures(data);
     }
 
     function isValidViewOnceCreate(data) {
@@ -553,7 +573,7 @@ service cloud.firestore {
              );
     }
 
-    function isReceiptMessageUpdate(inc, ex, changed) {
+    function isReceiptMessageUpdate(inc, changed) {
       return changed.hasAny([
         'deliveredByUids', 'deliveredTimestamps',
         'readByUids', 'readTimestamps', 'reactions'
@@ -638,12 +658,112 @@ service cloud.firestore {
 
     function canUpdateMessage(inc, ex) {
       let changed = inc.diff(ex).affectedKeys();
-      return isSelfDeleteMessageForMeUpdate(inc, ex, changed) ||
-             isSenderDeleteForEveryoneUpdate(inc, ex, changed) ||
-             isSenderEditMessageUpdate(inc, ex, changed) ||
-             isReceiptMessageUpdate(inc, ex, changed) ||
-             isPollVoteUpdate(inc, ex, changed) ||
-             (ex.get('viewOnce', false) == true && isViewOnceConsumptionUpdate(inc, ex, changed));
+      let uid = request.auth.uid;
+      return (changed.hasOnly(['deletedForUids', 'updatedAt']) && isSelfDeleteMessageForMeUpdate(inc, ex, changed)) ||
+             (uid == ex.senderId && 'deleted' in changed && isSenderDeleteForEveryoneUpdate(inc, ex, changed)) ||
+             (ex.type == 'poll' && changed.hasOnly(['pollVotes', 'updatedAt']) && isPollVoteUpdate(inc, ex, changed)) ||
+             (ex.get('viewOnce', false) == true && 'viewOnceOpenedByUids' in changed && isViewOnceConsumptionUpdate(inc, ex, changed)) ||
+             (uid == ex.senderId && !('deleted' in changed) && changed.hasOnly(['text', 'encryptedPayload', 'encryptedMediaData', 'wrappedKeys', 'updatedAt']) && isSenderEditMessageUpdate(inc, ex, changed)) ||
+             (changed.hasOnly(['deliveredByUids', 'deliveredTimestamps', 'readByUids', 'readTimestamps', 'reactions', 'updatedAt']) && isReceiptMessageUpdate(inc, changed));
+    }
+
+    function canCreateMessage(chatId, messageId, inc) {
+      return isValidId(chatId) &&
+             isValidId(messageId) &&
+             inc.chatId == chatId &&
+             inc.senderId == request.auth.uid &&
+             request.auth.uid in inc.memberUids &&
+             inc.keys().hasAll([
+               'chatId', 'senderId', 'senderName', 'memberUids', 'type', 'text', 'createdAt'
+             ]) &&
+             inc.keys().hasOnly([
+               'chatId', 'senderId', 'senderName', 'memberUids', 'type', 'text',
+               'mediaData', 'mediaUrl', 'mediaStoragePath', 'mediaFileName', 'mediaMimeType', 'mediaSizeBytes',
+               'durationMs', 'waveform', 'replyToMessageId', 'replyToSenderName',
+               'replyToPreview', 'forwardedFrom', 'deliveredByUids', 'deliveredTimestamps',
+               'readByUids', 'readTimestamps', 'reactions',
+               'deleted', 'deletedForUids', 'isEncrypted', 'encryptionVersion', 'encryptedPayload',
+               'encryptedMediaData', 'wrappedKeys', 'encryptionMode', 'serverKeyId',
+               'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
+               'migratedFromLegacy', 'migratedAt', 'expiresAtEpochMs',
+               'systemEventType', 'screenshotActorId',
+               'viewOnce', 'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'viewOnceExpired',
+               'pollQuestion', 'pollOptions', 'pollVotes', 'pollAllowMultiple',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidMessage(inc) &&
+             isValidViewOnceCreate(inc) &&
+             isChatMessagingAllowedWithMembers(chatId, request.auth.uid, inc.memberUids);
+    }
+
+    function canUpdateChat(inc, ex) {
+      let uid = request.auth.uid;
+      let changed = inc.diff(ex).affectedKeys();
+      return inc.createdAt == ex.createdAt &&
+             (
+               (uid in ex.memberUids &&
+                inc.createdBy == ex.createdBy &&
+                (
+                  // Action 1: New message metadata + delivery/read/typing state update
+                  (changed.hasAny(['lastMessageAt', 'lastMessageText', 'lastMessageType', 'lastMessageSenderId']) &&
+                    changed.hasOnly([
+                      'lastMessageText', 'lastMessageType', 'lastMessageSenderId',
+                      'lastMessageAt', 'deliveredByUids', 'readByUids', 'typingUids', 'typingTimestamps', 'updatedAt'
+                    ])) ||
+                  // Action 2: Pin, archive, delivery/read receipt, or typing indicator toggle
+                  changed.hasOnly([
+                    'pinnedBy', 'archivedBy', 'deliveredByUids', 'readByUids', 'typingUids', 'typingTimestamps', 'updatedAt'
+                  ]) ||
+                  // Action 4: Any chat member updates disappearing message timer
+                  ('disappearingDurationSeconds' in changed &&
+                    changed.hasOnly([
+                      'disappearingDurationSeconds', 'disappearingUpdatedBy',
+                      'disappearingUpdatedAt', 'updatedAt'
+                    ])) ||
+                  // Action 8: Any chat member hides/deletes this chat only for themselves
+                  ('deletedAtBy' in changed && isValidSelfChatDeleteUpdate(inc, ex, changed)) ||
+                  // Action 3: Group owner or admin updates title, description, avatar, invite code, members, or admin roles
+                  ((ex.createdBy == uid || uid in ex.get('adminUids', [])) &&
+                    changed.hasOnly([
+                      'title', 'description', 'avatarData', 'inviteCode',
+                      'memberUids', 'memberNames', 'adminUids', 'updatedAt'
+                    ]) &&
+                    ex.createdBy in inc.memberUids &&
+                    (!('adminUids' in inc) ||
+                     !('adminUids' in ex) ||
+                     ex.createdBy in inc.adminUids ||
+                     !(ex.createdBy in ex.get('adminUids', [])))) ||
+                  // Action 6: Non-owner member leaves group voluntarily
+                  (ex.type == 'group' &&
+                    uid != ex.createdBy &&
+                    changed.hasOnly([
+                      'memberUids', 'memberNames', 'adminUids', 'updatedAt'
+                    ]) &&
+                    !(uid in inc.memberUids) &&
+                    ex.createdBy in inc.memberUids &&
+                    inc.memberUids.size() == ex.memberUids.size() - 1)
+                )) ||
+               // Action 5: Group owner transfers ownership to an existing group member
+               (ex.type == 'group' &&
+                uid == ex.createdBy &&
+                'createdBy' in changed &&
+                changed.hasOnly(['createdBy', 'adminUids', 'updatedAt']) &&
+                inc.createdBy != ex.createdBy &&
+                inc.createdBy in inc.memberUids &&
+                inc.createdBy in ex.memberUids) ||
+               // Action 7: Signed-in user joins group using an active invite code
+               (ex.type == 'group' &&
+                !(uid in ex.memberUids) &&
+                changed.hasOnly(['memberUids', 'memberNames', 'updatedAt']) &&
+                ex.get('inviteCode', '').size() >= 6 &&
+                inc.get('inviteCode', '') == ex.get('inviteCode', '') &&
+                inc.createdBy == ex.createdBy &&
+                uid in inc.memberUids &&
+                inc.memberUids.hasAll(ex.memberUids) &&
+                inc.memberUids.size() == ex.memberUids.size() + 1 &&
+                exists(/databases/$(database)/documents/group_invites/$(ex.inviteCode)))
+             ) &&
+             isValidChat(inc);
     }
 
     function isValidCallType(t) {
@@ -1002,7 +1122,7 @@ service cloud.firestore {
                        request.auth.uid != userId;
     }
 
-    // 2b-1. Admin Whitelist (Super Admin only; synced to Auth custom claims by Cloud Functions)
+    // 2b-1. Admin Whitelist (Super Admin only; synced to Auth custom claims by the Node.js admin backend)
     match /admin_whitelist/{entryId} {
       allow get, list: if isSignedIn() && isSuperAdmin();
 
@@ -1108,77 +1228,7 @@ service cloud.firestore {
 
       allow update: if isSignedIn() &&
                        isValidId(chatId) &&
-                       isValidChat(incoming()) &&
-                       incoming().createdAt == existing().createdAt &&
-                       (
-                         (request.auth.uid in existing().memberUids &&
-                          incoming().createdBy == existing().createdBy &&
-                          (
-                            // Action 1: New message metadata + delivery/read/typing state update
-                            incoming().diff(existing()).affectedKeys().hasOnly([
-                              'lastMessageText', 'lastMessageType', 'lastMessageSenderId',
-                              'lastMessageAt', 'deliveredByUids', 'readByUids', 'typingUids', 'typingTimestamps', 'updatedAt'
-                            ]) ||
-                            // Action 2: Pin, archive, delivery/read receipt, or typing indicator toggle
-                            incoming().diff(existing()).affectedKeys().hasOnly([
-                              'pinnedBy', 'archivedBy', 'deliveredByUids', 'readByUids', 'typingUids', 'typingTimestamps', 'updatedAt'
-                            ]) ||
-                            // Action 3: Group owner or admin updates title, description, avatar, invite code, members, or admin roles
-                            ((existing().createdBy == request.auth.uid ||
-                              request.auth.uid in existing().get('adminUids', [])) &&
-                             existing().createdBy in incoming().memberUids &&
-                             (!('adminUids' in incoming()) ||
-                              !('adminUids' in existing()) ||
-                              existing().createdBy in incoming().adminUids ||
-                              !(existing().createdBy in existing().get('adminUids', []))) &&
-                             incoming().diff(existing()).affectedKeys().hasOnly([
-                               'title', 'description', 'avatarData', 'inviteCode',
-                               'memberUids', 'memberNames', 'adminUids', 'updatedAt'
-                             ])) ||
-                            // Action 4: Any chat member updates disappearing message timer
-                            incoming().diff(existing()).affectedKeys().hasOnly([
-                              'disappearingDurationSeconds', 'disappearingUpdatedBy',
-                              'disappearingUpdatedAt', 'updatedAt'
-                            ]) ||
-                            // Action 6: Non-owner member leaves group voluntarily
-                            (existing().type == 'group' &&
-                             request.auth.uid != existing().createdBy &&
-                             !(request.auth.uid in incoming().memberUids) &&
-                             existing().createdBy in incoming().memberUids &&
-                             incoming().memberUids.size() == existing().memberUids.size() - 1 &&
-                             incoming().diff(existing()).affectedKeys().hasOnly([
-                               'memberUids', 'memberNames', 'adminUids', 'updatedAt'
-                             ])) ||
-                            // Action 8: Any chat member hides/deletes this chat only for themselves
-                            isValidSelfChatDeleteUpdate(
-                              incoming(),
-                              existing(),
-                              incoming().diff(existing()).affectedKeys()
-                            )
-                          )) ||
-                         // Action 5: Group owner transfers ownership to an existing group member
-                         (request.auth.uid == existing().createdBy &&
-                          existing().type == 'group' &&
-                          incoming().createdBy != existing().createdBy &&
-                          incoming().createdBy in incoming().memberUids &&
-                          incoming().createdBy in existing().memberUids &&
-                          incoming().diff(existing()).affectedKeys().hasOnly([
-                            'createdBy', 'adminUids', 'updatedAt'
-                          ])) ||
-                         // Action 7: Signed-in user joins group using an active invite code
-                         (existing().type == 'group' &&
-                          !(request.auth.uid in existing().memberUids) &&
-                          existing().get('inviteCode', '').size() >= 6 &&
-                          incoming().get('inviteCode', '') == existing().get('inviteCode', '') &&
-                          incoming().createdBy == existing().createdBy &&
-                          request.auth.uid in incoming().memberUids &&
-                          incoming().memberUids.hasAll(existing().memberUids) &&
-                          incoming().memberUids.size() == existing().memberUids.size() + 1 &&
-                          exists(/databases/$(database)/documents/group_invites/$(existing().inviteCode)) &&
-                          incoming().diff(existing()).affectedKeys().hasOnly([
-                            'memberUids', 'memberNames', 'updatedAt'
-                          ]))
-                       );
+                       canUpdateChat(request.resource.data, resource.data);
 
       allow delete: if isSignedIn() && isValidId(chatId) &&
                        isAdminRoleIn(['super_admin', 'admin', 'moderator']) &&
@@ -1196,33 +1246,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
 
         allow create: if isSignedIn() &&
-                         isValidId(chatId) &&
-                         isValidId(messageId) &&
-                         incoming().chatId == chatId &&
-                         incoming().senderId == request.auth.uid &&
-                         request.auth.uid in incoming().memberUids &&
-                         incoming().keys().hasAll([
-                           'chatId', 'senderId', 'senderName', 'memberUids', 'type', 'text', 'createdAt'
-                         ]) &&
-                         incoming().keys().hasOnly([
-                           'chatId', 'senderId', 'senderName', 'memberUids', 'type', 'text',
-                           'mediaData', 'mediaUrl', 'mediaStoragePath', 'mediaFileName', 'mediaMimeType', 'mediaSizeBytes',
-                           'durationMs', 'waveform', 'replyToMessageId', 'replyToSenderName',
-                           'replyToPreview', 'forwardedFrom', 'deliveredByUids', 'deliveredTimestamps',
-                           'readByUids', 'readTimestamps', 'reactions',
-                           'deleted', 'deletedForUids', 'isEncrypted', 'encryptionVersion', 'encryptedPayload',
-                           'encryptedMediaData', 'wrappedKeys', 'encryptionMode', 'serverKeyId',
-                           'serverEncryptedPayload', 'serverEncryptedMedia', 'serverWrappedDek',
-                           'migratedFromLegacy', 'migratedAt', 'expiresAtEpochMs',
-                           'systemEventType', 'screenshotActorId',
-                           'viewOnce', 'viewOnceOpenedByUids', 'viewOnceOpenedTimestamps', 'viewOnceExpired',
-                           'pollQuestion', 'pollOptions', 'pollVotes', 'pollAllowMultiple',
-                           'createdAt', 'updatedAt'
-                         ]) &&
-                         isValidMessage(incoming()) &&
-                         isValidViewOnceCreate(incoming()) &&
-                         exists(/databases/$(database)/documents/chats/$(chatId)) &&
-                         isChatMessagingAllowed(chatId, request.auth.uid);
+                         canCreateMessage(chatId, messageId, request.resource.data);
 
         allow update: if isSignedIn() &&
                          isValidId(chatId) &&

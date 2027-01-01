@@ -295,3 +295,58 @@ test('classifyMessageEncryptionMode distinguishes server-managed, legacy, unreco
   );
   assert.equal(classifyMessageEncryptionMode({ text: 'plain' }), 'plaintext');
 });
+
+test('messages router enforces strict client-side E2EE and blocks server-managed encrypt/decrypt routes', async () => {
+  const { createMessagesRouter } = await import('../src/routes/messages.js');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(
+    '/messages',
+    createMessagesRouter({
+      firebaseAuth: {
+        verifyIdToken: async (token) => {
+          if (token === 'valid-token') return { uid: 'user_1', name: 'Alice' };
+          throw new Error('bad token');
+        }
+      },
+      firestoreDb: null
+    })
+  );
+
+  const server = app.listen(0);
+  try {
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}/messages`;
+
+    const statusRes = await fetch(`${base}/encryption-status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.isEndToEndEncrypted, true);
+    assert.equal(statusJson.serverManagedEncryptionDisabled, true);
+    assert.equal(statusJson.configured, false);
+    assert.equal(statusJson.mode, 'e2ee_x3dh_aes256gcm_v1');
+
+    const headers = { Authorization: 'Bearer valid-token', 'Content-Type': 'application/json' };
+    const sendRes = await fetch(`${base}/send-encrypted`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ chatId: 'c1', text: 'secret' })
+    });
+    assert.equal(sendRes.status, 403);
+    assert.equal((await sendRes.json()).e2eeEnforced, true);
+
+    const decryptRes = await fetch(`${base}/decrypt-batch`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ chatId: 'c1', messageIds: ['m1'] })
+    });
+    assert.equal(decryptRes.status, 403);
+    assert.equal((await decryptRes.json()).e2eeEnforced, true);
+
+    const mediaRes = await fetch(`${base}/c1/m1/media`, { headers });
+    assert.equal(mediaRes.status, 403);
+    assert.equal((await mediaRes.json()).e2eeEnforced, true);
+  } finally {
+    server.close();
+  }
+});

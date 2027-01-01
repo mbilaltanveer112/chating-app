@@ -59,7 +59,8 @@ data class EncryptedMessageEnvelope(
 data class DecryptedMessageContent(
     val text: String,
     val mediaData: String,
-    val replyToPreview: String = ""
+    val replyToPreview: String = "",
+    val storageMediaDescriptor: EncryptedMediaDescriptor? = null
 )
 
 /**
@@ -393,7 +394,8 @@ object E2eeCryptoManager {
         plaintextText: String,
         mediaData: String,
         recipientBundles: List<UserKeyBundle>,
-        replyToPreview: String = ""
+        replyToPreview: String = "",
+        storageMediaDescriptor: EncryptedMediaDescriptor? = null
     ): EncryptedMessageEnvelope {
         val cek = ByteArray(CEK_BYTES).also { secureRandom.nextBytes(it) }
         val cekSpec = SecretKeySpec(cek, "AES")
@@ -403,6 +405,9 @@ object E2eeCryptoManager {
             put("text", plaintextText)
             if (replyToPreview.isNotBlank()) {
                 put("replyPreview", replyToPreview.take(200))
+            }
+            if (storageMediaDescriptor != null) {
+                put("smedia", storageMediaDescriptor.toJson())
             }
             put("v", PROTOCOL_VERSION)
         }.toString()
@@ -559,6 +564,7 @@ object E2eeCryptoManager {
             }
             val decodedText = payloadObj?.optString("text", "").orEmpty()
             val decodedReplyPreview = payloadObj?.optString("replyPreview", "").orEmpty()
+            val decodedStorageMedia = EncryptedMediaDescriptor.fromJson(payloadObj?.optJSONObject("smedia"))
 
             val decodedMedia = if (encryptedMediaData.isNotBlank()) {
                 val mediaAad = "$chatId|$messageId|$senderId|media".toByteArray(StandardCharsets.UTF_8)
@@ -573,7 +579,8 @@ object E2eeCryptoManager {
             DecryptedMessageContent(
                 text = decodedText,
                 mediaData = decodedMedia,
-                replyToPreview = decodedReplyPreview
+                replyToPreview = decodedReplyPreview,
+                storageMediaDescriptor = decodedStorageMedia
             )
         }.getOrNull()
     }

@@ -212,10 +212,10 @@ data class PrivacySettings(
     val screenshotMode: String = ScreenshotProtectionMode.ALLOW.wireValue,
     val defaultDisappearingSeconds: Long = 0L,
     val spamProtectionLevel: String = SpamProtectionLevel.STANDARD.wireValue,
-    val e2eeEnabled: Boolean = false,
+    val e2eeEnabled: Boolean = true,
     val adminAccessDisclosureAcceptedAtEpochMs: Long = 0L,
-    val migrationConsentStatus: String = "pending",
-    val encryptionPolicyVersion: String = "server_managed_v1",
+    val migrationConsentStatus: String = "declined",
+    val encryptionPolicyVersion: String = "e2ee_x3dh_aes256gcm_v1",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {

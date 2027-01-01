@@ -256,13 +256,18 @@ class AdminAuditService(
             details = "Admin signed out"
         )
 
-    fun observeAdminLogs(limit: Long = 250L): Flow<List<AdminLogEntry>> = flow {
+    fun observeAdminLogs(
+        limit: Long = 250L,
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<AdminLogEntry>> = flow {
         emitAll(
             db.collection(COLLECTION_ADMIN_LOGS)
                 .orderBy("timestamp", Query.Direction.DESCENDING)
                 .limit(limit.coerceIn(1L, 500L))
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         AdminLogEntry::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -270,6 +275,7 @@ class AdminAuditService(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(error.localizedMessage ?: "Unable to sync admin activity logs.")
                     emit(emptyList())
                 }
         )

@@ -119,306 +119,51 @@ export function createMessagesRouter({
 
   // GET /messages/encryption-status — Public-safe status (never leaks key material)
   router.get('/encryption-status', (_req, res) => {
-    const configured = isCryptoConfigured();
     res.json({
       ok: true,
-      mode: ENCRYPTION_MODE_SERVER_V1,
-      configured,
-      isEndToEndEncrypted: false,
+      mode: 'e2ee_x3dh_aes256gcm_v1',
+      configured: false,
+      isEndToEndEncrypted: true,
+      serverManagedEncryptionDisabled: true,
       disclosure:
-        'PulseChat uses server-managed encryption (TLS in transit and AES-256-GCM at rest). Verified Super Admins can access message content for moderation and security.'
+        'PulseChat uses strict client-side end-to-end encryption (ECDH P-256 + HKDF-SHA256 + AES-256-GCM). Messages and media are encrypted on your device before upload, and neither the server nor administrators can decrypt them.'
     });
   });
 
-  // POST /messages/send-encrypted — Encrypts content on server and stores server_managed_v1 envelope
+  // POST /messages/send-encrypted — Disabled under strict client-side E2EE policy
   router.post('/send-encrypted', async (req, res) => {
-    try {
-      const user = await requireUserBearer(req, res);
-      if (!user) return;
-
-      if (!isCryptoConfigured()) {
-        return res.status(503).json({
-          error: 'Server-managed message encryption key is not configured on the backend.'
-        });
-      }
-
-      const chatId = String(req.body?.chatId || '').trim();
-      const ctx = await requireChatMember(chatId, user.uid, res);
-      if (!ctx) return;
-
-      if (ctx.chatData.type === 'direct' && (await isDirectChatBlocked(firestoreDb, ctx.memberUids))) {
-        return res.status(403).json({ error: 'Messaging is disabled because one participant has blocked the other.' });
-      }
-
-      const messageIdRaw = String(req.body?.messageId || '').trim();
-      const messageId = messageIdRaw
-        ? (SAFE_ID_REGEX.test(messageIdRaw) ? messageIdRaw : null)
-        : `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
-      if (!messageId) {
-        return res.status(400).json({ error: 'Invalid message ID.' });
-      }
-
-      const type = String(req.body?.type || 'text').trim();
-      if (!VALID_MESSAGE_TYPES.has(type)) {
-        return res.status(400).json({ error: 'Unsupported message type.' });
-      }
-
-      const text = String(req.body?.text || '').slice(0, MAX_TEXT_LENGTH);
-      const mediaData = typeof req.body?.mediaData === 'string' ? req.body.mediaData : '';
-      if (mediaData.length > MAX_MEDIA_DATA_LENGTH) {
-        return res.status(413).json({ error: 'Inline media attachment exceeds maximum allowed size.' });
-      }
-
-      const replyToPreview = String(req.body?.replyToPreview || '').slice(0, 200);
-      const replyToMessageId = String(req.body?.replyToMessageId || '').trim().slice(0, 128);
-      const replyToSenderName = String(req.body?.replyToSenderName || '').trim().slice(0, 50);
-      const senderName = String(
-        req.body?.senderName ||
-          ctx.chatData.memberNames?.[user.uid] ||
-          user.name ||
-          'PulseChat User'
-      )
-        .trim()
-        .slice(0, 50) || 'PulseChat User';
-
-      const keyConfig = getKeyConfig();
-      const envelope = encryptMessageEnvelope({
-        chatId,
-        messageId,
-        senderId: user.uid,
-        text,
-        replyToPreview,
-        mediaData,
-        keyConfig
-      });
-
-      const ts = serverTimestamp();
-      const messageDoc = {
-        chatId,
-        senderId: user.uid,
-        senderName,
-        memberUids: ctx.memberUids,
-        type,
-        // Never persist plaintext message body when server_managed_v1 envelope is stored
-        text: '',
-        mediaData: '',
-        deliveredByUids: [user.uid],
-        readByUids: [user.uid],
-        reactions: {},
-        deleted: false,
-        isEncrypted: true,
-        encryptionVersion: 2,
-        encryptionMode: envelope.encryptionMode,
-        serverKeyId: envelope.serverKeyId,
-        serverEncryptedPayload: envelope.serverEncryptedPayload,
-        serverEncryptedMedia: envelope.serverEncryptedMedia,
-        serverWrappedDek: envelope.serverWrappedDek,
-        migratedFromLegacy: false,
-        expiresAtEpochMs: Math.max(0, Number(req.body?.expiresAtEpochMs || 0) || 0),
-        createdAt: ts,
-        updatedAt: ts
-      };
-
-      const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl.trim().slice(0, 2048) : '';
-      const mediaStoragePath =
-        typeof req.body?.mediaStoragePath === 'string' ? req.body.mediaStoragePath.trim().slice(0, 300) : '';
-      const mediaFileName =
-        typeof req.body?.mediaFileName === 'string' ? req.body.mediaFileName.trim().slice(0, 200) : '';
-      const mediaMimeType =
-        typeof req.body?.mediaMimeType === 'string' ? req.body.mediaMimeType.trim().slice(0, 100) : '';
-      const mediaSizeBytes = Number(req.body?.mediaSizeBytes);
-      const durationMs = Number(req.body?.durationMs);
-      const forwardedFrom =
-        typeof req.body?.forwardedFrom === 'string' ? req.body.forwardedFrom.trim().slice(0, 50) : '';
-      const systemEventType =
-        typeof req.body?.systemEventType === 'string' ? req.body.systemEventType.trim().slice(0, 40) : '';
-
-      if (mediaUrl) messageDoc.mediaUrl = mediaUrl;
-      if (mediaStoragePath) messageDoc.mediaStoragePath = mediaStoragePath;
-      if (mediaFileName) messageDoc.mediaFileName = mediaFileName;
-      if (mediaMimeType) messageDoc.mediaMimeType = mediaMimeType;
-      if (Number.isFinite(mediaSizeBytes) && mediaSizeBytes >= 0) messageDoc.mediaSizeBytes = Math.round(mediaSizeBytes);
-      if (Number.isFinite(durationMs) && durationMs >= 0 && durationMs <= 600_000) {
-        messageDoc.durationMs = Math.round(durationMs);
-      }
-      if (Array.isArray(req.body?.waveform)) {
-        messageDoc.waveform = req.body.waveform
-          .slice(0, 64)
-          .map((n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0))));
-      }
-      if (replyToMessageId && SAFE_ID_REGEX.test(replyToMessageId)) {
-        messageDoc.replyToMessageId = replyToMessageId;
-        messageDoc.replyToSenderName = replyToSenderName;
-        // Keep replyToPreview encrypted inside serverEncryptedPayload
-        messageDoc.replyToPreview = '';
-      }
-      if (forwardedFrom) messageDoc.forwardedFrom = forwardedFrom;
-      if (systemEventType) messageDoc.systemEventType = systemEventType;
-
-      const msgRef = ctx.chatRef.collection('messages').doc(messageId);
-      const preview = sanitizePreview(type, ''); // Do not store plaintext preview in unencrypted chat summary
-
-      const batch = firestoreDb.batch();
-      batch.set(msgRef, messageDoc);
-      batch.update(ctx.chatRef, {
-        lastMessageText: type === 'text' ? 'Encrypted message' : preview,
-        lastMessageType: type,
-        lastMessageSenderId: user.uid,
-        lastMessageAt: ts,
-        deliveredByUids: [user.uid],
-        readByUids: [user.uid],
-        updatedAt: ts
-      });
-      await batch.commit();
-
-      return res.status(201).json({
-        ok: true,
-        messageId,
-        chatId,
-        encryptionMode: envelope.encryptionMode,
-        serverKeyId: envelope.serverKeyId
-      });
-    } catch {
-      return res.status(500).json({ error: 'Unable to encrypt and store message.' });
-    }
+    const user = await requireUserBearer(req, res);
+    if (!user) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Server-managed encryption is disabled. PulseChat enforces strict client-side end-to-end encryption.'
+    });
   });
 
-  // POST /messages/decrypt-batch — Decrypts server_managed_v1 messages for an authorized chat participant
+  // POST /messages/decrypt-batch — Disabled under strict client-side E2EE policy
   router.post('/decrypt-batch', async (req, res) => {
-    try {
-      const user = await requireUserBearer(req, res);
-      if (!user) return;
-
-      if (!isCryptoConfigured()) {
-        return res.status(503).json({
-          error: 'Server-managed message encryption key is not configured on the backend.'
-        });
-      }
-
-      const chatId = String(req.body?.chatId || '').trim();
-      const ctx = await requireChatMember(chatId, user.uid, res);
-      if (!ctx) return;
-
-      const messageIdsRaw = Array.isArray(req.body?.messageIds) ? req.body.messageIds : [];
-      const messageIds = [...new Set(messageIdsRaw.map((id) => String(id || '').trim()).filter((id) => SAFE_ID_REGEX.test(id)))]
-        .slice(0, MAX_DECRYPT_BATCH_SIZE);
-
-      if (messageIds.length === 0) {
-        return res.json({ ok: true, items: {} });
-      }
-
-      const includeMedia = Boolean(req.body?.includeMedia);
-      const keyConfig = getKeyConfig();
-      const refs = messageIds.map((id) => ctx.chatRef.collection('messages').doc(id));
-      const snaps = await firestoreDb.getAll(...refs);
-
-      const items = {};
-      for (const snap of snaps) {
-        if (!snap.exists) continue;
-        const data = snap.data() || {};
-        const memberUids = Array.isArray(data.memberUids) ? data.memberUids : ctx.memberUids;
-        if (!memberUids.includes(user.uid)) continue;
-        if (data.deleted === true) {
-          items[snap.id] = { ok: false, deleted: true };
-          continue;
-        }
-
-        const mode = classifyMessageEncryptionMode(data);
-        if (mode !== ENCRYPTION_MODE_SERVER_V1) {
-          items[snap.id] = { ok: false, encryptionMode: mode };
-          continue;
-        }
-
-        try {
-          const decrypted = decryptMessageEnvelope({
-            chatId,
-            messageId: snap.id,
-            senderId: data.senderId || '',
-            serverKeyId: data.serverKeyId || '',
-            serverEncryptedPayload: data.serverEncryptedPayload || '',
-            serverEncryptedMedia: data.serverEncryptedMedia || '',
-            serverWrappedDek: data.serverWrappedDek || '',
-            includeMedia,
-            keyConfig
-          });
-          items[snap.id] = {
-            ok: true,
-            encryptionMode: ENCRYPTION_MODE_SERVER_V1,
-            text: decrypted.text,
-            replyToPreview: decrypted.replyToPreview,
-            hasEncryptedMedia: decrypted.hasEncryptedMedia,
-            ...(includeMedia && decrypted.mediaData ? { mediaData: decrypted.mediaData } : {})
-          };
-        } catch {
-          items[snap.id] = { ok: false, encryptionMode: mode, error: 'decryption_failed' };
-        }
-      }
-
-      return res.json({ ok: true, chatId, items });
-    } catch {
-      return res.status(500).json({ error: 'Unable to decrypt messages.' });
-    }
+    const user = await requireUserBearer(req, res);
+    if (!user) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Server-managed decryption is disabled. Private messages use client-side end-to-end encryption.'
+    });
   });
 
-  // GET /messages/:chatId/:messageId/media — Authorized participant retrieval of decrypted inline media
+  // GET /messages/:chatId/:messageId/media — Disabled under strict client-side E2EE policy
   router.get('/:chatId/:messageId/media', async (req, res) => {
-    try {
-      const user = await requireUserBearer(req, res);
-      if (!user) return;
-
-      if (!isCryptoConfigured()) {
-        return res.status(503).json({
-          error: 'Server-managed message encryption key is not configured on the backend.'
-        });
-      }
-
-      const chatId = String(req.params.chatId || '').trim();
-      const messageId = String(req.params.messageId || '').trim();
-      if (!SAFE_ID_REGEX.test(messageId)) {
-        return res.status(400).json({ error: 'Invalid message ID.' });
-      }
-
-      const ctx = await requireChatMember(chatId, user.uid, res);
-      if (!ctx) return;
-
-      const msgSnap = await ctx.chatRef.collection('messages').doc(messageId).get();
-      if (!msgSnap.exists) {
-        return res.status(404).json({ error: 'Message not found.' });
-      }
-      const data = msgSnap.data() || {};
-      const mode = classifyMessageEncryptionMode(data);
-      if (mode !== ENCRYPTION_MODE_SERVER_V1) {
-        return res.status(409).json({
-          error: 'Message media is not in server-managed encrypted format.',
-          encryptionMode: mode
-        });
-      }
-
-      const decrypted = decryptMessageEnvelope({
-        chatId,
-        messageId,
-        senderId: data.senderId || '',
-        serverKeyId: data.serverKeyId || '',
-        serverEncryptedPayload: '',
-        serverEncryptedMedia: data.serverEncryptedMedia || '',
-        serverWrappedDek: data.serverWrappedDek || '',
-        includeMedia: true,
-        keyConfig: getKeyConfig()
-      });
-
-      return res.json({
-        ok: true,
-        chatId,
-        messageId,
-        mediaData: decrypted.mediaData || '',
-        mediaUrl: data.mediaUrl || '',
-        mediaMimeType: data.mediaMimeType || '',
-        mediaFileName: data.mediaFileName || '',
-        durationMs: Number(data.durationMs || 0)
-      });
-    } catch {
-      return res.status(500).json({ error: 'Unable to retrieve decrypted media.' });
-    }
+    const user = await requireUserBearer(req, res);
+    if (!user) return;
+    return res.status(403).json({
+      ok: false,
+      e2eeEnforced: true,
+      error:
+        'Server-managed media decryption is disabled. Private media uses client-side end-to-end encryption.'
+    });
   });
 
   // POST /messages/consent — Records explicit user acknowledgment / migration consent
@@ -433,7 +178,7 @@ export function createMessagesRouter({
       }
       const disclosureAccepted = Boolean(req.body?.disclosureAccepted);
       const nowMs = Date.now();
-      const policyVersion = 'server_managed_v1';
+      const policyVersion = 'e2ee_x3dh_aes256gcm_v1';
 
       if (userConsentsCol) {
         await userConsentsCol.updateOne(
@@ -463,6 +208,7 @@ export function createMessagesRouter({
         const snap = await privacyRef.get().catch(() => null);
         const updateFields = {
           encryptionPolicyVersion: policyVersion,
+          e2eeEnabled: true,
           updatedAt: serverTimestamp()
         };
         if (disclosureAccepted) {
@@ -481,7 +227,7 @@ export function createMessagesRouter({
             screenshotMode: 'allow',
             defaultDisappearingSeconds: 0,
             spamProtectionLevel: 'standard',
-            e2eeEnabled: false,
+            e2eeEnabled: true,
             ...updateFields,
             createdAt: serverTimestamp()
           });
@@ -493,7 +239,7 @@ export function createMessagesRouter({
         uid: user.uid,
         policyVersion,
         disclosureAccepted,
-        migrationConsentStatus: consentRaw || 'pending',
+        migrationConsentStatus: consentRaw || 'declined',
         recordedAtEpochMs: nowMs
       });
     } catch {

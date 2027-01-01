@@ -60,37 +60,16 @@ class ServerMessageRepository(
         }
     }
 
-    fun isConfigured(): Boolean = api != null
+    fun isConfigured(): Boolean = false
 
     /**
-     * Returns true when the backend URL is configured AND the backend encryption key
-     * was not recently reported missing (HTTP 503 / 404 / configured=false).
+     * Server-managed encryption is disabled in favor of strict client-side E2EE
+     * (ECDH P-256 + HKDF-SHA256 + AES-256-GCM). Always returns false so new messages
+     * never silently switch away from device-side encryption.
      */
-    fun isServerEncryptionReady(): Boolean =
-        api != null && System.currentTimeMillis() >= sharedKeyUnavailableUntilEpochMs
+    fun isServerEncryptionReady(): Boolean = false
 
-    suspend fun refreshEncryptionStatus(): Boolean = withContext(Dispatchers.IO) {
-        val service = api ?: return@withContext false
-        try {
-            val status = service.getEncryptionStatus()
-            if (status.configured) {
-                sharedKeyUnavailableUntilEpochMs = 0L
-                true
-            } else {
-                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
-                false
-            }
-        } catch (e: HttpException) {
-            if (e.code() == 404 || e.code() == 503) {
-                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
-                false
-            } else {
-                isServerEncryptionReady()
-            }
-        } catch (_: Exception) {
-            isServerEncryptionReady()
-        }
-    }
+    suspend fun refreshEncryptionStatus(): Boolean = false
 
     private suspend fun requireBearer(): String {
         val user = auth.currentUser ?: throw IllegalStateException("Please sign in first.")
@@ -106,75 +85,22 @@ class ServerMessageRepository(
     }
 
     suspend fun sendEncryptedMessage(
-        request: SendServerEncryptedMessageRequestDto
-    ): Result<String> = withContext(Dispatchers.IO) {
-        val service = api ?: return@withContext Result.failure(
-            ServerEncryptionUnavailableException("Message encryption backend is not configured.")
+        @Suppress("UNUSED_PARAMETER") request: SendServerEncryptedMessageRequestDto
+    ): Result<String> = Result.failure(
+        ServerEncryptionUnavailableException(
+            "Server-managed encryption is disabled. PulseChat enforces strict client-side end-to-end encryption."
         )
-        try {
-            val bearer = requireBearer()
-            val response = service.sendEncryptedMessage(bearer, request)
-            if (!response.ok || response.messageId.isBlank()) {
-                return@withContext Result.failure(IllegalStateException("Failed to store encrypted message."))
-            }
-            sharedKeyUnavailableUntilEpochMs = 0L
-            Result.success(response.messageId)
-        } catch (e: HttpException) {
-            val msg = parseHttpError(e)
-            val isServerEncryptionUnavailable = e.code() in listOf(404, 500, 502, 503, 504) ||
-                msg.contains("not configured", ignoreCase = true) ||
-                msg.contains("encryption key", ignoreCase = true) ||
-                msg.contains("master key", ignoreCase = true) ||
-                msg.contains("unavailable", ignoreCase = true) ||
-                msg.contains("MESSAGE_ENCRYPTION_MASTER_KEY", ignoreCase = true)
-            if (isServerEncryptionUnavailable) {
-                sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
-                Result.failure(ServerEncryptionUnavailableException(msg))
-            } else {
-                Result.failure(IllegalStateException(msg))
-            }
-        } catch (e: IOException) {
-            sharedKeyUnavailableUntilEpochMs = System.currentTimeMillis() + KEY_RETRY_COOLDOWN_MS
-            Result.failure(
-                ServerEncryptionUnavailableException("Cannot reach encryption server. Switching to device encryption.")
-            )
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    )
 
     suspend fun decryptBatch(
-        chatId: String,
-        messageIds: List<String>,
-        includeMedia: Boolean = true
-    ): Result<Map<String, DecryptedBatchItemDto>> = withContext(Dispatchers.IO) {
-        if (messageIds.isEmpty()) return@withContext Result.success(emptyMap())
-        val service = api ?: return@withContext Result.failure(
-            IllegalStateException("Message encryption backend is not configured.")
+        @Suppress("UNUSED_PARAMETER") chatId: String,
+        @Suppress("UNUSED_PARAMETER") messageIds: List<String>,
+        @Suppress("UNUSED_PARAMETER") includeMedia: Boolean = true
+    ): Result<Map<String, DecryptedBatchItemDto>> = Result.failure(
+        ServerEncryptionUnavailableException(
+            "Server-managed decryption is disabled. Private messages use client-side end-to-end encryption."
         )
-        try {
-            val bearer = requireBearer()
-            val out = linkedMapOf<String, DecryptedBatchItemDto>()
-            for (chunk in messageIds.distinct().chunked(80)) {
-                val res = service.decryptBatch(
-                    bearer,
-                    DecryptBatchRequestDto(
-                        chatId = chatId,
-                        messageIds = chunk,
-                        includeMedia = includeMedia
-                    )
-                )
-                out.putAll(res.items)
-            }
-            Result.success(out)
-        } catch (e: HttpException) {
-            Result.failure(IllegalStateException(parseHttpError(e)))
-        } catch (e: IOException) {
-            Result.failure(IllegalStateException("Cannot reach encryption server to decrypt messages."))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    )
 
     suspend fun recordPrivacyConsent(
         disclosureAccepted: Boolean,
@@ -203,17 +129,13 @@ class ServerMessageRepository(
     }
 
     companion object {
-        private const val KEY_RETRY_COOLDOWN_MS = 120_000L
-
-        @Volatile
-        private var sharedKeyUnavailableUntilEpochMs: Long = 0L
-
+        const val MODE_E2EE_V1 = "e2ee_x3dh_aes256gcm_v1"
         const val MODE_SERVER_MANAGED_V1 = "server_managed_v1"
         const val MODE_LEGACY_E2EE_V1 = "legacy_e2ee_v1"
         const val MODE_UNRECOVERABLE_LEGACY = "unrecoverable_legacy_e2ee"
         const val HONEST_DISCLOSURE =
-            "PulseChat uses server-managed encryption (TLS in transit and AES-256-GCM at rest). " +
-                "This is not end-to-end encryption — verified Super Admins can inspect message content for moderation and security."
+            "PulseChat uses strict client-side end-to-end encryption (ECDH P-256 + HKDF-SHA256 + AES-256-GCM). " +
+                "Private messages and media are encrypted on your device before upload, and neither the server nor administrators can decrypt them."
 
         fun needsServerDecryption(msg: ChatMessage): Boolean =
             !msg.deleted &&

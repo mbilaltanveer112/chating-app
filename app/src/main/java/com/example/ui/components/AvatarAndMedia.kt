@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -90,10 +91,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material3.CircularProgressIndicator
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRoom
 import com.example.data.model.PublicProfile
+import com.example.security.EncryptedMediaLoader
+import com.example.security.EncryptedMediaRequest
 import com.example.security.PrivacyVisibilityResolver
 import com.example.ui.theme.OnlineGreen
 import com.example.util.MediaUtils
@@ -586,11 +593,14 @@ fun VideoAttachmentContent(
 fun FullScreenImageDialog(
     bitmap: Bitmap? = null,
     imageUrl: String? = null,
+    encryptedRequest: EncryptedMediaRequest? = null,
+    isLegacyUnencrypted: Boolean = false,
     caption: String,
     isAiImage: Boolean,
     onDismiss: () -> Unit,
     onSaveToGallery: () -> Unit
 ) {
+    val context = LocalContext.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -601,7 +611,43 @@ fun FullScreenImageDialog(
                 .background(Color.Black.copy(alpha = 0.95f))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            if (!imageUrl.isNullOrBlank()) {
+            if (encryptedRequest != null) {
+                val encryptedLoader = remember(context) { EncryptedMediaLoader.getImageLoader(context) }
+                SubcomposeAsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(encryptedRequest)
+                        .diskCachePolicy(CachePolicy.DISABLED)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .crossfade(true)
+                        .build(),
+                    imageLoader = encryptedLoader,
+                    contentDescription = caption.ifBlank { "Encrypted full screen photo" },
+                    contentScale = ContentScale.Fit,
+                    loading = {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = Color.White)
+                        }
+                    },
+                    error = {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Unable to decrypt photo",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(vertical = 72.dp)
+                )
+            } else if (!imageUrl.isNullOrBlank()) {
                 AsyncImage(
                     model = imageUrl,
                     contentDescription = caption.ifBlank { "Full screen photo" },
@@ -629,7 +675,14 @@ fun FullScreenImageDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Spacer(modifier = Modifier.width(8.dp))
+                if (encryptedRequest == null && isLegacyUnencrypted && !imageUrl.isNullOrBlank()) {
+                    LegacyUnencryptedBadge(
+                        compactMode = false,
+                        modifier = Modifier.testTag("fullscreen_legacy_media_badge")
+                    )
+                } else {
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
 
                 IconButton(
                     onClick = onDismiss,

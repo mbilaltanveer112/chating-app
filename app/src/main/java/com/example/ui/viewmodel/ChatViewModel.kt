@@ -29,6 +29,10 @@ import com.example.notifications.FcmTokenRepository
 import com.example.notifications.NoOpPushNotificationDispatcher
 import com.example.notifications.PushNotificationDispatcher
 import com.example.security.E2eeCryptoManager
+import com.example.security.EncryptedMediaCrypto
+import com.example.security.EncryptedMediaDescriptor
+import com.example.security.EncryptedMediaLoader
+import com.example.security.EncryptedMediaRequest
 import com.example.security.LocalE2eeKeyMaterial
 import com.example.security.MessageSecurityBridge
 import com.example.security.OutgoingSpamVerdict
@@ -118,7 +122,7 @@ class ChatViewModel(
     private val currentUserId: String,
     initialChatId: String? = null,
     private val mediaStorage: ChatMediaStorage = FirebaseChatStorageRepository(),
-    private val privacySettingsFlow: StateFlow<PrivacySettings> = MutableStateFlow(PrivacySettings(e2eeEnabled = false)),
+    private val privacySettingsFlow: StateFlow<PrivacySettings> = MutableStateFlow(PrivacySettings(e2eeEnabled = true)),
     private val spamGuardStateFlow: StateFlow<SpamGuardState> = MutableStateFlow(SpamGuardState()),
     private val blockedUserIdsFlow: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
     private val blockedEitherWayUserIdsFlow: StateFlow<Set<String>> = blockedUserIdsFlow,
@@ -304,48 +308,6 @@ class ChatViewModel(
 
                     val liveRemote = mergedRaw.filterNot {
                         it.isExpired(now) || it.isDeletedFor(currentUserId)
-                    }
-                    val pendingServerMsgs = if (serverMessageRepository?.isConfigured() == true) {
-                        liveRemote.filter {
-                            !it.deleted &&
-                                it.isServerManagedEncrypted &&
-                                !messageSecurityBridge.hasCachedServerMessage(it) &&
-                                inFlightServerDecryptIds.add(it.id)
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    if (pendingServerMsgs.isNotEmpty()) {
-                        val repo = serverMessageRepository!!
-                        viewModelScope.launch {
-                            try {
-                                val res = repo.decryptBatch(
-                                    chatId = id,
-                                    messageIds = pendingServerMsgs.map { it.id },
-                                    includeMedia = true
-                                )
-                                res.onSuccess { items ->
-                                    var updated = false
-                                    pendingServerMsgs.forEach { msg ->
-                                        val dec = items[msg.id]
-                                        if (dec != null && dec.ok) {
-                                            messageSecurityBridge.cacheServerDecryptedMessage(
-                                                message = msg,
-                                                text = dec.text,
-                                                mediaData = dec.mediaData.orEmpty(),
-                                                replyToPreview = dec.replyToPreview
-                                            )
-                                            updated = true
-                                        }
-                                    }
-                                    if (updated) {
-                                        _serverDecryptRevision.update { it + 1 }
-                                    }
-                                }
-                            } finally {
-                                pendingServerMsgs.forEach { inFlightServerDecryptIds.remove(it.id) }
-                            }
-                        }
                     }
 
                     val decryptedRemote = messageSecurityBridge.decryptMessagesForDisplay(
@@ -994,26 +956,56 @@ class ChatViewModel(
                 )
                 addPendingMessage(chat.id, optimistic)
 
-                // View Once photos must NEVER be uploaded as publicly accessible Storage URLs.
-                val uploadResult = if (!viewOnce && mediaStorage.isStorageAvailable()) {
-                    mediaStorage.uploadChatImage(
+                // View Once photos must NEVER be uploaded to Firebase Storage.
+                // Regular photos are encrypted client-side with a fresh 256-bit AES-256-GCM key before upload;
+                // plaintext image bytes are NEVER uploaded to Cloud Storage.
+                val uploadOutcome = if (!viewOnce && mediaStorage.isStorageAvailable()) {
+                    val keysReady = verifyAllMembersHaveE2eeKeys(chat)
+                    if (!keysReady) {
+                        removePendingMessage(chat.id, messageId)
+                        clearUploadProgress(messageId)
+                        if (hadActiveTyping) {
+                            typingWriteMutex.withLock { dataSource.setTyping(chat.id, false) }
+                        }
+                        jpegBytes.fill(0)
+                        return@launch
+                    }
+                    val encryptedBlob = withContext(mediaWorkDispatcher) {
+                        EncryptedMediaCrypto.encryptBytes(
+                            plainBytes = jpegBytes,
+                            chatId = chat.id,
+                            messageId = messageId,
+                            senderId = currentUserId,
+                            mimeType = "image/jpeg"
+                        )
+                    }
+                    jpegBytes.fill(0)
+                    val res = mediaStorage.uploadChatImage(
                         chatId = chat.id,
                         messageId = messageId,
-                        imageBytes = jpegBytes,
+                        imageBytes = encryptedBlob.ciphertextPayload,
                         mimeType = "image/jpeg",
+                        memberUids = chat.memberUids,
+                        isEncryptedCiphertext = true,
                         onProgress = { fraction ->
                             _uploadProgress.update { it + (messageId to fraction) }
                         }
                     )
+                    res to encryptedBlob.descriptor
                 } else {
-                    Result.failure(StorageBucketUnavailableException("Inline encrypted storage required."))
+                    jpegBytes.fill(0)
+                    Result.failure<com.example.data.repository.UploadedChatMedia>(
+                        StorageBucketUnavailableException("Inline encrypted storage required.")
+                    ) to null
                 }
 
+                val uploadResult = uploadOutcome.first
+                val storageDescriptor = uploadOutcome.second
                 val uploadError = uploadResult.exceptionOrNull()
                 if (!viewOnce && uploadError != null && uploadError !is StorageBucketUnavailableException) {
                     removePendingMessage(chat.id, messageId)
                     clearUploadProgress(messageId)
-                    emitError(uploadError.localizedMessage ?: "Failed to upload image to Firebase Storage")
+                    emitError(uploadError.localizedMessage ?: "Failed to upload encrypted image")
                     if (hadActiveTyping) {
                         typingWriteMutex.withLock { dataSource.setTyping(chat.id, false) }
                     }
@@ -1022,7 +1014,7 @@ class ChatViewModel(
 
                 clearUploadProgress(messageId)
                 val uploaded = if (viewOnce) null else uploadResult.getOrNull()
-                val sent = if (uploaded != null) {
+                val sent = if (uploaded != null && storageDescriptor != null) {
                     dispatchMessage(
                         chat = chat,
                         type = type,
@@ -1031,7 +1023,7 @@ class ChatViewModel(
                         mediaUrl = uploaded.downloadUrl,
                         mediaStoragePath = uploaded.storagePath,
                         mediaFileName = "${messageId}.jpg",
-                        mediaMimeType = uploaded.mimeType,
+                        mediaMimeType = storageDescriptor.mimeType,
                         mediaSizeBytes = uploaded.sizeBytes,
                         durationMs = null,
                         waveform = null,
@@ -1039,7 +1031,10 @@ class ChatViewModel(
                         forwardedFrom = null,
                         messageIdOverride = messageId,
                         alreadyAddedOptimistic = true,
-                        viewOnce = false
+                        viewOnce = false,
+                        storageMediaDescriptor = storageDescriptor,
+                        forceE2ee = true,
+                        sessionPreviewMediaData = previewThumbBase64
                     )
                 } else {
                     val inlineBase64 = withContext(mediaWorkDispatcher) {
@@ -1161,24 +1156,53 @@ class ChatViewModel(
                 )
                 addPendingMessage(chat.id, optimistic)
 
-                val uploadResult = if (mediaStorage.isStorageAvailable()) {
-                    mediaStorage.uploadChatImage(
+                // Custom stickers uploaded to Firebase Storage are strictly encrypted client-side with AES-256-GCM.
+                val uploadOutcome = if (mediaStorage.isStorageAvailable()) {
+                    val keysReady = verifyAllMembersHaveE2eeKeys(chat)
+                    if (!keysReady) {
+                        removePendingMessage(chat.id, messageId)
+                        clearUploadProgress(messageId)
+                        if (hadActiveTyping) {
+                            typingWriteMutex.withLock { dataSource.setTyping(chat.id, false) }
+                        }
+                        bytes.fill(0)
+                        return@launch
+                    }
+                    val encryptedBlob = withContext(mediaWorkDispatcher) {
+                        EncryptedMediaCrypto.encryptBytes(
+                            plainBytes = bytes,
+                            chatId = chat.id,
+                            messageId = messageId,
+                            senderId = currentUserId,
+                            mimeType = sticker.mimeType
+                        )
+                    }
+                    val res = mediaStorage.uploadChatImage(
                         chatId = chat.id,
                         messageId = messageId,
-                        imageBytes = bytes,
+                        imageBytes = encryptedBlob.ciphertextPayload,
                         mimeType = sticker.mimeType,
+                        memberUids = chat.memberUids,
+                        isEncryptedCiphertext = true,
                         onProgress = { fraction ->
                             _uploadProgress.update { it + (messageId to fraction) }
                         }
                     )
+                    res to encryptedBlob.descriptor
                 } else {
-                    Result.failure(StorageBucketUnavailableException("Cloud Storage unavailable."))
+                    Result.failure<com.example.data.repository.UploadedChatMedia>(
+                        StorageBucketUnavailableException("Cloud Storage unavailable.")
+                    ) to null
                 }
+
+                val uploadResult = uploadOutcome.first
+                val storageDescriptor = uploadOutcome.second
                 val uploadError = uploadResult.exceptionOrNull()
                 if (uploadError != null && uploadError !is StorageBucketUnavailableException) {
+                    bytes.fill(0)
                     removePendingMessage(chat.id, messageId)
                     clearUploadProgress(messageId)
-                    emitError(uploadError.localizedMessage ?: "Failed to upload sticker")
+                    emitError(uploadError.localizedMessage ?: "Failed to upload encrypted sticker")
                     if (hadActiveTyping) {
                         typingWriteMutex.withLock { dataSource.setTyping(chat.id, false) }
                     }
@@ -1187,7 +1211,8 @@ class ChatViewModel(
 
                 clearUploadProgress(messageId)
                 val uploaded = uploadResult.getOrNull()
-                val sent = if (uploaded != null) {
+                val sent = if (uploaded != null && storageDescriptor != null) {
+                    bytes.fill(0)
                     dispatchMessage(
                         chat = chat,
                         type = MessageType.IMAGE,
@@ -1196,14 +1221,16 @@ class ChatViewModel(
                         mediaUrl = uploaded.downloadUrl,
                         mediaStoragePath = uploaded.storagePath,
                         mediaFileName = fileName,
-                        mediaMimeType = uploaded.mimeType,
+                        mediaMimeType = storageDescriptor.mimeType,
                         mediaSizeBytes = uploaded.sizeBytes,
                         durationMs = null,
                         waveform = null,
                         replyTo = reply,
                         forwardedFrom = null,
                         messageIdOverride = messageId,
-                        alreadyAddedOptimistic = true
+                        alreadyAddedOptimistic = true,
+                        storageMediaDescriptor = storageDescriptor,
+                        forceE2ee = true
                     )
                 } else {
                     val inlineStickerBase64 = withContext(mediaWorkDispatcher) {
@@ -1219,6 +1246,7 @@ class ChatViewModel(
                             }
                         }
                     }
+                    bytes.fill(0)
                     dispatchMessage(
                         chat = chat,
                         type = MessageType.IMAGE,
@@ -1301,21 +1329,25 @@ class ChatViewModel(
         viewModelScope.launch {
             var sentCount = 0
             forwardable.forEach { msg ->
-                val sent = dispatchMessage(
-                    chat = targetChat,
-                    type = msg.messageType,
-                    plainText = msg.text,
-                    mediaData = msg.mediaData.takeIf { it.isNotBlank() },
-                    mediaUrl = msg.mediaUrl.takeIf { it.isNotBlank() },
-                    mediaStoragePath = msg.mediaStoragePath.takeIf { it.isNotBlank() },
-                    mediaFileName = msg.mediaFileName.takeIf { it.isNotBlank() },
-                    mediaMimeType = msg.mediaMimeType.takeIf { it.isNotBlank() },
-                    mediaSizeBytes = msg.mediaSizeBytes.takeIf { it > 0L },
-                    durationMs = msg.durationMs.takeIf { it > 0L },
-                    waveform = msg.waveform.takeIf { it.isNotEmpty() },
-                    replyTo = null,
-                    forwardedFrom = msg.senderName.takeIf { it.isNotBlank() }
-                )
+                val sent = if (msg.isStorageEncryptedMedia) {
+                    forwardEncryptedStorageMediaMessage(msg, targetChat)
+                } else {
+                    dispatchMessage(
+                        chat = targetChat,
+                        type = msg.messageType,
+                        plainText = msg.text,
+                        mediaData = msg.mediaData.takeIf { it.isNotBlank() },
+                        mediaUrl = msg.mediaUrl.takeIf { it.isNotBlank() },
+                        mediaStoragePath = msg.mediaStoragePath.takeIf { it.isNotBlank() },
+                        mediaFileName = msg.mediaFileName.takeIf { it.isNotBlank() },
+                        mediaMimeType = msg.mediaMimeType.takeIf { it.isNotBlank() },
+                        mediaSizeBytes = msg.mediaSizeBytes.takeIf { it > 0L },
+                        durationMs = msg.durationMs.takeIf { it > 0L },
+                        waveform = msg.waveform.takeIf { it.isNotEmpty() },
+                        replyTo = null,
+                        forwardedFrom = msg.senderName.takeIf { it.isNotBlank() }
+                    )
+                }
                 if (sent) sentCount += 1
             }
             if (sentCount > 0) {
@@ -1325,6 +1357,126 @@ class ChatViewModel(
                 )
             }
         }
+    }
+
+    /**
+     * Re-encrypts an encrypted Storage photo/sticker with a brand-new 256-bit AES-256-GCM key,
+     * unique nonce, and target chat AAD before forwarding so keys are never reused across chats.
+     */
+    private suspend fun forwardEncryptedStorageMediaMessage(
+        source: ChatMessage,
+        targetChat: ChatRoom
+    ): Boolean {
+        val req = EncryptedMediaRequest.fromMessage(source) ?: run {
+            emitError("Encrypted media key unavailable for forwarding.")
+            return false
+        }
+        val plainBytes = EncryptedMediaLoader.downloadAndDecryptBytes(req) ?: run {
+            emitError("Unable to decrypt media for forwarding.")
+            return false
+        }
+        val newMsgId = "msg_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        return try {
+            val mime = source.encryptedMediaDescriptor?.mimeType ?: source.mediaMimeType.ifBlank { "image/jpeg" }
+            val forwardedFromName = source.senderName.takeIf { it.isNotBlank() }
+            if (mediaStorage.isStorageAvailable() && verifyAllMembersHaveE2eeKeys(targetChat)) {
+                val reEncrypted = withContext(mediaWorkDispatcher) {
+                    EncryptedMediaCrypto.encryptBytes(
+                        plainBytes = plainBytes,
+                        chatId = targetChat.id,
+                        messageId = newMsgId,
+                        senderId = currentUserId,
+                        mimeType = mime
+                    )
+                }
+                val uploadRes = mediaStorage.uploadChatImage(
+                    chatId = targetChat.id,
+                    messageId = newMsgId,
+                    imageBytes = reEncrypted.ciphertextPayload,
+                    mimeType = mime,
+                    memberUids = targetChat.memberUids,
+                    isEncryptedCiphertext = true
+                )
+                val uploaded = uploadRes.getOrNull()
+                if (uploaded != null) {
+                    val sent = dispatchMessage(
+                        chat = targetChat,
+                        type = source.messageType,
+                        plainText = source.text,
+                        mediaData = null,
+                        mediaUrl = uploaded.downloadUrl,
+                        mediaStoragePath = uploaded.storagePath,
+                        mediaFileName = source.mediaFileName.takeIf { it.isNotBlank() },
+                        mediaMimeType = reEncrypted.descriptor.mimeType,
+                        mediaSizeBytes = uploaded.sizeBytes,
+                        durationMs = null,
+                        waveform = null,
+                        replyTo = null,
+                        forwardedFrom = forwardedFromName,
+                        messageIdOverride = newMsgId,
+                        storageMediaDescriptor = reEncrypted.descriptor,
+                        forceE2ee = true
+                    )
+                    if (!sent) {
+                        mediaStorage.deleteMediaByPath(uploaded.storagePath)
+                    }
+                    return sent
+                }
+                if (uploadRes.exceptionOrNull() !is StorageBucketUnavailableException) {
+                    emitError(uploadRes.exceptionOrNull()?.localizedMessage ?: "Failed to forward encrypted media")
+                    return false
+                }
+            }
+            // Fallback: inline E2EE Base64 if Cloud Storage is unavailable for target chat.
+            val inlineB64 = withContext(mediaWorkDispatcher) {
+                val raw = android.util.Base64.encodeToString(plainBytes, android.util.Base64.NO_WRAP)
+                if (raw.length <= 440_000) raw
+                else {
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size)
+                    if (bmp != null) MediaUtils.encodeBitmapToBase64(bmp, maxDimension = 720, quality = 70) else raw
+                }
+            }
+            dispatchMessage(
+                chat = targetChat,
+                type = source.messageType,
+                plainText = source.text,
+                mediaData = inlineB64,
+                mediaUrl = null,
+                mediaStoragePath = null,
+                mediaFileName = source.mediaFileName.takeIf { it.isNotBlank() },
+                mediaMimeType = mime,
+                mediaSizeBytes = ((inlineB64.length * 3L) / 4L),
+                durationMs = null,
+                waveform = null,
+                replyTo = null,
+                forwardedFrom = forwardedFromName,
+                messageIdOverride = newMsgId,
+                forceE2ee = true
+            )
+        } finally {
+            plainBytes.fill(0)
+        }
+    }
+
+    private suspend fun verifyAllMembersHaveE2eeKeys(chat: ChatRoom): Boolean {
+        val myMaterial = localE2eeMaterialFlow.value
+            ?: runCatching { ensureE2eeKeysReady() }.getOrNull()
+        if (myMaterial == null) {
+            emitError("Initializing encryption keys. Please try again.")
+            return false
+        }
+        val bundlesMap = keyBundlesFlow.value
+        val resolvedBundles = chat.memberUids.mapNotNull { uid ->
+            if (uid == currentUserId) myMaterial.toPublicKeyBundle()
+            else bundlesMap[uid] ?: resolvePeerKeyBundle(uid)
+        }
+        val allVerified = chat.memberUids.all { uid ->
+            resolvedBundles.any { it.userId == uid && E2eeCryptoManager.verifySignedPreKey(it) }
+        }
+        if (!allVerified) {
+            emitError("Recipient encryption keys unavailable yet. Ask them to open PulseChat once to sync keys.")
+        }
+        return allVerified
     }
 
     fun markVisibleMessagesDelivered(
@@ -1755,7 +1907,10 @@ class ChatViewModel(
         forwardedFrom: String? = null,
         messageIdOverride: String? = null,
         alreadyAddedOptimistic: Boolean = false,
-        viewOnce: Boolean = false
+        viewOnce: Boolean = false,
+        storageMediaDescriptor: EncryptedMediaDescriptor? = null,
+        forceE2ee: Boolean = false,
+        sessionPreviewMediaData: String = ""
     ): Boolean {
         val isViewOnceMedia = viewOnce && (type == MessageType.IMAGE || type == MessageType.AI_IMAGE || type == MessageType.VOICE)
         val safeMediaUrl = if (isViewOnceMedia) null else mediaUrl
@@ -1769,10 +1924,7 @@ class ChatViewModel(
             0L
         }
         val senderName = senderDisplayNameProvider().trim().ifBlank { "User" }
-        val serverRepo = serverMessageRepository
-        // Keep View Once strictly on client E2EE / inline Firestore doc so atomic consumption and media wipe work cleanly.
-        val tryServerManaged = !isViewOnceMedia && serverRepo?.isServerEncryptionReady() == true
-        val useE2ee = privacySettingsFlow.value.e2eeEnabled
+        val useE2ee = forceE2ee || storageMediaDescriptor != null || privacySettingsFlow.value.e2eeEnabled
         val replyPreview = buildReplyPreview(replyTo)
         val viewOncePreview = when (type) {
             MessageType.VOICE -> "Voice Message • View Once"
@@ -1797,7 +1949,7 @@ class ChatViewModel(
                 waveform = waveform,
                 replyTo = replyTo,
                 forwardedFrom = forwardedFrom,
-                useE2ee = useE2ee || tryServerManaged,
+                useE2ee = useE2ee,
                 expiresAtEpochMs = expiresAtEpochMs,
                 viewOnce = isViewOnceMedia
             )
@@ -1806,48 +1958,9 @@ class ChatViewModel(
         _isSending.value = true
 
         return try {
-            var sentViaServerManaged = false
             var sentViaE2ee = false
-            var serverAttemptResult: Result<String>? = null
 
-            if (tryServerManaged) {
-                messageSecurityBridge.cacheSentMessage(
-                    messageId = messageId,
-                    text = safePlainText,
-                    mediaData = if (!safeMediaUrl.isNullOrBlank()) "" else mediaData.orEmpty(),
-                    replyToPreview = replyPreview
-                )
-                val attempt = serverRepo!!.sendEncryptedMessage(
-                    SendServerEncryptedMessageRequestDto(
-                        chatId = chat.id,
-                        messageId = messageId,
-                        senderName = senderName,
-                        type = type.wireValue,
-                        text = safePlainText,
-                        mediaData = if (!safeMediaUrl.isNullOrBlank()) null else mediaData?.takeIf { it.isNotBlank() },
-                        mediaUrl = safeMediaUrl,
-                        mediaStoragePath = safeMediaStoragePath,
-                        mediaFileName = mediaFileName,
-                        mediaMimeType = mediaMimeType,
-                        mediaSizeBytes = mediaSizeBytes,
-                        durationMs = durationMs,
-                        waveform = waveform,
-                        replyToMessageId = replyTo?.id?.takeIf { it.isNotBlank() },
-                        replyToSenderName = replyTo?.senderName?.takeIf { it.isNotBlank() },
-                        replyToPreview = replyPreview.takeIf { it.isNotBlank() },
-                        forwardedFrom = forwardedFrom,
-                        expiresAtEpochMs = expiresAtEpochMs
-                    )
-                )
-                if (attempt.isSuccess) {
-                    sentViaServerManaged = true
-                    serverAttemptResult = attempt
-                } else if (attempt.exceptionOrNull() !is ServerEncryptionUnavailableException) {
-                    serverAttemptResult = attempt
-                }
-            }
-
-            val result: Result<String> = serverAttemptResult ?: if (useE2ee) {
+            val result: Result<String> = if (useE2ee) {
                 val myMaterial = localE2eeMaterialFlow.value
                     ?: runCatching { ensureE2eeKeysReady() }.getOrNull()
                 if (myMaterial == null) {
@@ -1876,7 +1989,8 @@ class ChatViewModel(
                     plaintextText = safePlainText,
                     mediaData = if (!safeMediaUrl.isNullOrBlank()) "" else mediaData.orEmpty(),
                     recipientBundles = resolvedBundles,
-                    replyToPreview = replyPreview
+                    replyToPreview = replyPreview,
+                    storageMediaDescriptor = storageMediaDescriptor
                 )
                 if (envelope.encryptedMediaData.length > 650_000) {
                     removePendingMessage(chat.id, messageId)
@@ -1893,8 +2007,9 @@ class ChatViewModel(
                     messageSecurityBridge.cacheSentMessage(
                         messageId = messageId,
                         text = safePlainText,
-                        mediaData = if (!safeMediaUrl.isNullOrBlank()) "" else mediaData.orEmpty(),
-                        replyToPreview = replyPreview
+                        mediaData = if (!safeMediaUrl.isNullOrBlank()) sessionPreviewMediaData else mediaData.orEmpty(),
+                        replyToPreview = replyPreview,
+                        storageMediaDescriptor = storageMediaDescriptor
                     )
                 }
                 sentViaE2ee = true
@@ -1976,7 +2091,7 @@ class ChatViewModel(
                         messageId = persistedId,
                         preview = if (isViewOnceMedia) viewOncePreview else safePlainText,
                         messageType = type,
-                        isEncrypted = sentViaE2ee || sentViaServerManaged || isViewOnceMedia,
+                        isEncrypted = sentViaE2ee || isViewOnceMedia,
                         sentAtEpochMs = sentAtMs,
                         isViewOnce = isViewOnceMedia
                     )
@@ -2111,7 +2226,7 @@ class ChatViewModel(
         fun provideFactory(
             currentUserId: String,
             initialChatId: String? = null,
-            privacySettingsFlow: StateFlow<PrivacySettings> = MutableStateFlow(PrivacySettings(e2eeEnabled = false)),
+            privacySettingsFlow: StateFlow<PrivacySettings> = MutableStateFlow(PrivacySettings(e2eeEnabled = true)),
             spamGuardStateFlow: StateFlow<SpamGuardState> = MutableStateFlow(SpamGuardState()),
             blockedUserIdsFlow: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
             blockedEitherWayUserIdsFlow: StateFlow<Set<String>> = blockedUserIdsFlow,

@@ -4,6 +4,7 @@ import com.example.ui.auth.AuthValidators
 import com.google.firebase.Timestamp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Date
@@ -316,5 +317,26 @@ class AdminModelsAndAnalyticsTest {
         assertEquals(2f, snapshot.dailyRegistrations7d.sumOf { it.value.toDouble() }.toFloat())
         assertEquals(6, snapshot.monthlyRegistrations6m.size)
         assertEquals(7, snapshot.dailyActiveMessageThreads.size)
+    }
+
+    @Test
+    fun fromWireOrNull_failsClosedOnUnknownOrBlankRoles() {
+        assertNull(AdminRole.fromWireOrNull(null))
+        assertNull(AdminRole.fromWireOrNull(""))
+        assertNull(AdminRole.fromWireOrNull("owner"))
+        assertNull(AdminRole.fromWireOrNull("root"))
+        assertEquals(AdminRole.SUPER_ADMIN, AdminRole.fromWireOrNull("SUPER_ADMIN"))
+        assertEquals(AdminRole.SUPPORT_AGENT, AdminRole.fromWireOrNull("support_agent"))
+    }
+
+    @Test
+    fun adminAccountRecord_isAccountActive_respectsSuspendedStatus() {
+        val activeRec = AdminAccountRecord(uid = "a1", role = "admin", status = "active", active = true)
+        val suspendedViaStatus = AdminAccountRecord(uid = "a2", role = "admin", status = "suspended", active = true)
+        val suspendedViaFlag = AdminAccountRecord(uid = "a3", role = "admin", status = "active", active = false)
+
+        assertTrue(activeRec.isAccountActive)
+        assertFalse(suspendedViaStatus.isAccountActive)
+        assertFalse(suspendedViaFlag.isAccountActive)
     }
 }

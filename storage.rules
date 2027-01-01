@@ -2,16 +2,52 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    // Chat media images uploaded by authenticated users
+    function isValidSegment(s) {
+      return s is string && s.size() >= 1 && s.size() <= 128 && s.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isAllowedMember(meta) {
+      return meta != null && (
+        meta['senderId'] == request.auth.uid ||
+        ('memberUids' in meta &&
+         meta['memberUids'] is string &&
+         request.auth.uid in meta['memberUids'].split(','))
+      );
+    }
+
+    // Chat media images uploaded by authenticated chat participants.
+    // Note: Cloud Storage rules cannot call firestore.get() against a named Firestore database,
+    // so membership is pinned immutably on object creation and updates/overwrites are forbidden.
+    // View Once media is NEVER uploaded to Firebase Storage.
     match /chat_media/{chatId}/{fileName} {
-      allow read: if request.auth != null;
-      allow create, update: if request.auth != null
+      allow read: if request.auth != null
+        && isValidSegment(chatId)
+        && isValidSegment(fileName)
+        && resource != null
+        && isAllowedMember(resource.metadata);
+
+      allow create: if request.auth != null
+        && isValidSegment(chatId)
+        && isValidSegment(fileName)
         && request.resource != null
         && request.resource.size > 0
         && request.resource.size <= 10 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*')
-        && request.resource.metadata['senderId'] == request.auth.uid;
+        && request.resource.contentType in ['image/jpeg', 'image/png', 'image/webp']
+        && request.resource.metadata != null
+        && request.resource.metadata['chatId'] == chatId
+        && request.resource.metadata['senderId'] == request.auth.uid
+        && 'memberUids' in request.resource.metadata
+        && request.resource.metadata['memberUids'] is string
+        && request.resource.metadata['memberUids'].size() >= 1
+        && request.resource.metadata['memberUids'].size() <= 2600
+        && request.auth.uid in request.resource.metadata['memberUids'].split(',');
+
+      // Disallow overwriting existing chat media objects to prevent tampering.
+      allow update: if false;
+
       allow delete: if request.auth != null
+        && isValidSegment(chatId)
+        && isValidSegment(fileName)
         && resource != null
         && resource.metadata['senderId'] == request.auth.uid;
     }

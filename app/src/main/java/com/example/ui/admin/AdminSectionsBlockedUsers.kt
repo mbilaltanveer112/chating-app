@@ -218,17 +218,34 @@ fun AdminBlockedUsersSection(
         }
 
         item {
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = { Text("Search blocker or blocked username, name, UID, or reason...") },
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("admin_blocked_search")
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Search blocker or blocked user, UID, or reason...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("admin_blocked_search")
+                )
+                OutlinedButton(
+                    onClick = {
+                        currentPage = 1
+                        onRefresh(search, selectedTab.backendStatus, 1)
+                    },
+                    modifier = Modifier
+                        .height(52.dp)
+                        .testTag("admin_blocked_search_button")
+                ) {
+                    Text("Search")
+                }
+            }
         }
 
         item {
@@ -239,7 +256,13 @@ fun AdminBlockedUsersSection(
                 BlockedFilterTab.entries.forEach { tab ->
                     FilterChip(
                         selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
+                        onClick = {
+                            if (selectedTab != tab) {
+                                selectedTab = tab
+                                currentPage = 1
+                                onRefresh(search, tab.backendStatus, 1)
+                            }
+                        },
                         label = { Text(tab.label) },
                         modifier = Modifier.testTag("admin_blocked_tab_${tab.name.lowercase(Locale.US)}")
                     )

@@ -88,6 +88,12 @@ data class AdminSessionAuthResult(
     val role: AdminRole
 )
 
+sealed interface AdminBackendOverviewResult {
+    data class Authorized(val overview: ServerAdminOverview) : AdminBackendOverviewResult
+    data class Unauthorized(val message: String) : AdminBackendOverviewResult
+    data class Unreachable(val message: String) : AdminBackendOverviewResult
+}
+
 class AdminRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
@@ -147,10 +153,10 @@ class AdminRepository(
 
     fun isBackendConfigured(): Boolean = apiLazy.isSuccess
 
-    private suspend fun requireBearer(): String {
+    private suspend fun requireBearer(forceRefresh: Boolean = false): String {
         val user = auth.currentUser
             ?: throw IllegalStateException("Admin session is not signed in.")
-        val token = user.getIdToken(false).await().token
+        val token = user.getIdToken(forceRefresh).await().token
             ?: throw IllegalStateException("Unable to verify admin ID token.")
         return "Bearer $token"
     }
@@ -181,7 +187,10 @@ class AdminRepository(
                 ?: return Result.failure(IllegalStateException("Missing custom token from server."))
             val authRes = auth.signInWithCustomToken(customToken).await()
             val uid = authRes.user?.uid ?: res.uid
-            val role = AdminRole.fromWire(res.role)
+            val role = AdminRole.fromWireOrNull(res.role)
+                ?: return Result.failure(
+                    IllegalStateException("Server returned an unrecognized admin role.")
+                )
             Result.success(
                 AdminSessionAuthResult(
                     uid = uid,
@@ -297,11 +306,15 @@ class AdminRepository(
         )
     }
 
-    fun observeAllProfiles(): Flow<List<PublicProfile>> = flow {
+    fun observeAllProfiles(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<PublicProfile>> = flow {
         emitAll(
             db.collection("public_profiles")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         PublicProfile::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -309,16 +322,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync user profiles."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeAllUserModeration(): Flow<Map<String, UserModerationRecord>> = flow {
+    fun observeAllUserModeration(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<Map<String, UserModerationRecord>> = flow {
         emitAll(
             db.collection("user_moderation")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         UserModerationRecord::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -326,6 +344,7 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync moderation records."))
                     emit(emptyMap())
                 }
         )
@@ -349,11 +368,15 @@ class AdminRepository(
         )
     }
 
-    fun observeAllChatMetadata(): Flow<List<ChatRoom>> = flow {
+    fun observeAllChatMetadata(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<ChatRoom>> = flow {
         emitAll(
             db.collection("chats")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         ChatRoom::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -361,16 +384,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync chat metadata."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeAllCallMetadata(): Flow<List<CallSession>> = flow {
+    fun observeAllCallMetadata(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<CallSession>> = flow {
         emitAll(
             db.collection("calls")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         CallSession::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -378,16 +406,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync call metadata."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeAllReports(): Flow<List<UserReport>> = flow {
+    fun observeAllReports(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<UserReport>> = flow {
         emitAll(
             db.collection("reports")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         UserReport::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -395,16 +428,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync moderation reports."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeAdminSettings(): Flow<AdminAppSettings> = flow {
+    fun observeAdminSettings(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<AdminAppSettings> = flow {
         emitAll(
             db.collection("admin_settings").document("app_config")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     if (!snap.exists()) AdminAppSettings()
                     else snap.toObject(
                         AdminAppSettings::class.java,
@@ -413,16 +451,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync app settings."))
                     emit(AdminAppSettings())
                 }
         )
     }
 
-    fun observeAnnouncements(): Flow<List<AdminAnnouncement>> = flow {
+    fun observeAnnouncements(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<AdminAnnouncement>> = flow {
         emitAll(
             db.collection("admin_notifications")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         AdminAnnouncement::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -430,12 +473,16 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync announcements."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeActivityLogs(): Flow<List<AdminActivityLog>> = flow {
+    fun observeActivityLogs(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<AdminActivityLog>> = flow {
         val legacyFlow = db.collection("admin_activity_logs")
             .snapshots()
             .map { snap ->
@@ -450,7 +497,10 @@ class AdminRepository(
             }
 
         emitAll(
-            combine(auditService.observeAdminLogs(), legacyFlow) { primaryLogs, legacyLogs ->
+            combine(
+                auditService.observeAdminLogs(onLoaded = onLoaded, onError = onError),
+                legacyFlow
+            ) { primaryLogs, legacyLogs ->
                 val merged = linkedMapOf<String, AdminActivityLog>()
                 legacyLogs.forEach { entry ->
                     if (entry.id.isNotBlank()) merged[entry.id] = entry
@@ -464,11 +514,15 @@ class AdminRepository(
         )
     }
 
-    fun observeSecurityEvents(): Flow<List<SecurityEventRecord>> = flow {
+    fun observeSecurityEvents(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<SecurityEventRecord>> = flow {
         emitAll(
             db.collection("security_events")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         SecurityEventRecord::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -476,16 +530,21 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync security events."))
                     emit(emptyList())
                 }
         )
     }
 
-    fun observeFirestoreAdmins(): Flow<List<AdminAccountRecord>> = flow {
+    fun observeFirestoreAdmins(
+        onLoaded: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<AdminAccountRecord>> = flow {
         emitAll(
             db.collection("admins")
                 .snapshots()
                 .map { snap ->
+                    onLoaded?.invoke()
                     snap.toObjects(
                         AdminAccountRecord::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -493,6 +552,7 @@ class AdminRepository(
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
+                    onError?.invoke(mapFirestoreError(error, "Unable to sync admin accounts."))
                     emit(emptyList())
                 }
         )
@@ -500,40 +560,60 @@ class AdminRepository(
 
     // --- Server Overview Aggregates ---
 
-    suspend fun fetchServerOverview(): ServerAdminOverview {
+    suspend fun verifyAndFetchOverview(forceRefreshToken: Boolean = true): AdminBackendOverviewResult {
         val api = apiLazy.getOrElse { err ->
-            return ServerAdminOverview(
-                backendReachable = false,
-                backendMessage = err.message ?: "Admin backend URL not configured."
+            return AdminBackendOverviewResult.Unauthorized(
+                err.message ?: "Admin backend URL is not configured."
             )
         }
         return try {
-            val bearer = requireBearer()
+            val bearer = requireBearer(forceRefresh = forceRefreshToken)
             val dto = api.getOverview(bearer)
-            ServerAdminOverview(
-                backendReachable = true,
-                backendMessage = if (dto.messagesIndexReady) {
-                    "Live Firebase Admin metrics connected"
-                } else {
-                    "Connected • Deploy Firestore collectionGroup index for daily message counts"
-                },
-                totalAuthUsers = dto.totalAuthUsers,
-                disabledUsersCount = dto.disabledUsersCount,
-                totalMessages = dto.totalMessages,
-                messagesIndexReady = dto.messagesIndexReady,
-                indexError = dto.indexError,
-                dailyMessages = dto.dailyMessages.map { DailyMessagePoint(it.dateLabel, it.count) },
-                generatedAtEpochMs = dto.generatedAtEpochMs
+            AdminBackendOverviewResult.Authorized(
+                ServerAdminOverview(
+                    backendReachable = true,
+                    backendMessage = if (dto.messagesIndexReady) {
+                        "Live Firebase Admin metrics connected"
+                    } else {
+                        "Connected • Create messages.createdAt collectionGroup index for daily counts"
+                    },
+                    totalAuthUsers = dto.totalAuthUsers,
+                    disabledUsersCount = dto.disabledUsersCount,
+                    totalMessages = dto.totalMessages,
+                    messagesIndexReady = dto.messagesIndexReady,
+                    indexError = dto.indexError,
+                    dailyMessages = dto.dailyMessages.map { DailyMessagePoint(it.dateLabel, it.count) },
+                    generatedAtEpochMs = dto.generatedAtEpochMs
+                )
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: HttpException) {
+            val msg = mapBackendError(e, "Admin authorization check failed.")
+            if (e.code() == 401 || e.code() == 403) {
+                AdminBackendOverviewResult.Unauthorized(msg)
+            } else {
+                AdminBackendOverviewResult.Unreachable(msg)
+            }
         } catch (e: Exception) {
-            ServerAdminOverview(
-                backendReachable = false,
-                backendMessage = mapBackendError(e, "Backend overview offline")
+            AdminBackendOverviewResult.Unreachable(
+                mapBackendError(e, "Backend overview offline")
             )
         }
     }
+
+    suspend fun fetchServerOverview(): ServerAdminOverview =
+        when (val res = verifyAndFetchOverview(forceRefreshToken = false)) {
+            is AdminBackendOverviewResult.Authorized -> res.overview
+            is AdminBackendOverviewResult.Unauthorized -> ServerAdminOverview(
+                backendReachable = false,
+                backendMessage = res.message
+            )
+            is AdminBackendOverviewResult.Unreachable -> ServerAdminOverview(
+                backendReachable = false,
+                backendMessage = res.message
+            )
+        }
 
     // --- Admin Actions & Mutations ---
 
@@ -845,26 +925,13 @@ class AdminRepository(
         actor: AdminAccountRecord
     ): Result<Unit> = runCatching {
         val api = apiLazy.getOrNull()
-        if (api != null) {
-            val bearer = requireBearer()
-            api.updateAdminRole(
-                bearerToken = bearer,
-                uid = targetUid,
-                body = AdminUpdateRoleRequestDto(role = role?.wireValue, status = status)
-            )
-        } else {
-            val updates = hashMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
-            if (role != null) updates["role"] = role.wireValue
-            if (status != null) updates["active"] = status == "active"
-            db.collection("admins").document(targetUid).update(updates).await()
-            recordActivityLog(
-                actor = actor,
-                action = "ROLE_UPDATED",
-                targetType = "admin_role",
-                targetId = targetUid,
-                details = "role=${role?.wireValue ?: "unchanged"}, status=${status ?: "unchanged"}"
-            )
-        }
+            ?: throw IllegalStateException("Admin backend server is required to modify administrator roles.")
+        val bearer = requireBearer()
+        api.updateAdminRole(
+            bearerToken = bearer,
+            uid = targetUid,
+            body = AdminUpdateRoleRequestDto(role = role?.wireValue, status = status)
+        )
         Unit
     }.recoverCatching { err ->
         if (err is CancellationException) throw err
@@ -877,19 +944,9 @@ class AdminRepository(
     ): Result<Unit> = runCatching {
         require(targetUid != actor.resolvedUid) { "You cannot revoke your own Super Admin role." }
         val api = apiLazy.getOrNull()
-        if (api != null) {
-            val bearer = requireBearer()
-            api.revokeAdminRole(bearer, targetUid)
-        } else {
-            db.collection("admins").document(targetUid).delete().await()
-            recordActivityLog(
-                actor = actor,
-                action = "ROLE_REVOKED",
-                targetType = "admin_role",
-                targetId = targetUid,
-                details = "Revoked Firestore admin privileges"
-            )
-        }
+            ?: throw IllegalStateException("Admin backend server is required to revoke administrator roles.")
+        val bearer = requireBearer()
+        api.revokeAdminRole(bearer, targetUid)
         Unit
     }.recoverCatching { err ->
         if (err is CancellationException) throw err
@@ -1163,6 +1220,12 @@ class AdminRepository(
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: HttpException) {
+            if (e.code() == 401 || e.code() == 403) {
+                Result.failure(Exception(mapBackendError(e, "Admin authorization required.")))
+            } else {
+                Result.success(fallbackChatSummary(chatRoom))
+            }
         } catch (_: Exception) {
             // Fall back to safe in-memory metadata only (never exposes message content or ciphertext)
             Result.success(fallbackChatSummary(chatRoom))
@@ -1336,6 +1399,19 @@ class AdminRepository(
             return "Cannot reach Admin backend server. Check internet connection or AUTH_BACKEND_BASE_URL."
         }
         return error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    private fun mapFirestoreError(error: Throwable, fallback: String): String {
+        val fsErr = unwrapFirestore(error)
+        return when (fsErr?.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                "$fallback Permission denied — verify active admin claims and Firestore rules."
+            FirebaseFirestoreException.Code.UNAVAILABLE ->
+                "$fallback Firestore is temporarily unreachable."
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                "$fallback Please sign in again to refresh your admin session."
+            else -> error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+        }
     }
 
     private fun unwrapFirestore(error: Throwable): FirebaseFirestoreException? =

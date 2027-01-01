@@ -7,4 +7,6 @@
 -->
 <full-backup-content>
     <exclude domain="file" path="datastore/pulsechat_device_security.preferences_pb"/>
+    <exclude domain="file" path="datastore/pulsechat_auth_session.preferences_pb"/>
+    <exclude domain="sharedpref" path="pulsechat_push_state.xml"/>
 </full-backup-content>

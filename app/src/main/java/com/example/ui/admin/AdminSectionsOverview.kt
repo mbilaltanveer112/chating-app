@@ -31,6 +31,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,10 +77,10 @@ fun AdminDashboardSection(
     ) {
         AdminSectionHeader(
             title = "Dashboard",
-            subtitle = if (serverOverview.backendReachable) {
-                serverOverview.backendMessage
-            } else {
-                "Live Firestore telemetry active • Daily active users, messaging volume & registration trends"
+            subtitle = when {
+                serverOverview.backendReachable -> serverOverview.backendMessage
+                serverOverview.backendMessage.isNotBlank() -> "Firestore live • Backend offline: ${serverOverview.backendMessage}"
+                else -> "Firestore live • Backend metrics syncing..."
             },
             trailing = {
                 IconButton(
@@ -339,7 +340,8 @@ fun AdminDashboardSection(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = AdminTokens.BgElevated,
-                    onClick = { onNavigateSection(AdminSection.USERS_MANAGEMENT) }
+                    onClick = { onNavigateSection(AdminSection.USERS_MANAGEMENT) },
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Text(
                         text = "View All",
@@ -403,7 +405,8 @@ fun AdminDashboardSection(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = AdminTokens.BgElevated,
-                    onClick = { onNavigateSection(AdminSection.REPORTS_AND_MODERATION) }
+                    onClick = { onNavigateSection(AdminSection.REPORTS_AND_MODERATION) },
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Text(
                         text = "Moderate",
@@ -465,7 +468,8 @@ fun AdminDashboardSection(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = AdminTokens.BgElevated,
-                    onClick = { onNavigateSection(AdminSection.ACTIVITY_LOGS) }
+                    onClick = { onNavigateSection(AdminSection.ACTIVITY_LOGS) },
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Text(
                         text = "Audit Trail",
@@ -653,7 +657,9 @@ private fun DashboardWindowChip(
             width = 1.dp,
             color = if (selected) AdminTokens.AccentViolet else AdminTokens.BorderSubtle
         ),
-        modifier = modifier.clickable(onClick = onClick)
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clickable(onClick = onClick)
     ) {
         Text(
             text = label,

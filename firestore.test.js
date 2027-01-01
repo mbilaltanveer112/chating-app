@@ -212,10 +212,18 @@ test("Chats & Messages: members can create/read/update/send, non-members denied"
   await assertFails(
     aliceDb.collection("chats").doc(chatId).collection("messages").doc(msgId).delete()
   );
-  // Bob can mark his own message deleted
-  await assertSucceeds(
+  // Bob cannot mark his own message deleted with non-canonical placeholder text
+  await assertFails(
     bobDb.collection("chats").doc(chatId).collection("messages").doc(msgId).update({
       text: "Message deleted",
+      deleted: true,
+      updatedAt: pastTimestamp(),
+    })
+  );
+  // Bob can mark his own message deleted using canonical wipe text
+  await assertSucceeds(
+    bobDb.collection("chats").doc(chatId).collection("messages").doc(msgId).update({
+      text: "This message was deleted",
       deleted: true,
       updatedAt: pastTimestamp(),
     })
@@ -862,17 +870,24 @@ test("Security docs & Reports: owner-only 2FA/chat_lock/privacy_settings; admin-
     })
   );
 
-  // Provision Charlie as admin via disabled-rules admin context
+  // Provision Charlie as active moderator with BOTH matching custom claim AND active /admins/{uid} doc
+  const charlieAdminDb = testEnv.authenticatedContext(CHARLIE_UID, {
+    admin: true,
+    adminRole: "moderator",
+  }).firestore();
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await context.firestore().collection("admins").doc(CHARLIE_UID).set({
+      uid: CHARLIE_UID,
       role: "moderator",
+      active: true,
+      status: "active",
       createdAt: pastTimestamp(),
     });
   });
 
   // Users cannot self-promote to admin
   await assertFails(
-    bobDb.collection("admins").doc(BOB_UID).set({ role: "moderator", createdAt: pastTimestamp() })
+    bobDb.collection("admins").doc(BOB_UID).set({ role: "moderator", active: true, createdAt: pastTimestamp() })
   );
 
   // Alice submits a spam report
@@ -901,10 +916,19 @@ test("Security docs & Reports: owner-only 2FA/chat_lock/privacy_settings; admin-
     })
   );
 
-  // Admin Charlie can list & update report review status
-  await assertSucceeds(charlieDb.collection("reports").get());
-  await assertSucceeds(
+  // Doc-only Charlie (missing admin custom claims) is DENIED listing or updating reports
+  await assertFails(charlieDb.collection("reports").get());
+  await assertFails(
     charlieDb.collection("reports").doc(reportId).update({
+      status: "resolved",
+      updatedAt: pastTimestamp(),
+    })
+  );
+
+  // Dual-verified Admin Charlie (matching custom claims + active /admins doc) can list & update report review status
+  await assertSucceeds(charlieAdminDb.collection("reports").get());
+  await assertSucceeds(
+    charlieAdminDb.collection("reports").doc(reportId).update({
       status: "resolved",
       reviewNotes: "Confirmed spam links; warning issued.",
       reviewedBy: CHARLIE_UID,
@@ -1147,18 +1171,67 @@ test("Bidirectional block markers (blocked_by): blocker sets own marker under ta
   );
 });
 
-test("Firebase Auth custom claims authorize admin roles cleanly and block suspended or normal users", async () => {
+test("Zero-trust admin dual-check: requires matching custom claims AND active /admins doc; blocks claim-only, doc-only, mismatched, or deactivated admins", async () => {
   const superAdminDb = testEnv.authenticatedContext("super_claim_uid", {
     admin: true,
     adminRole: "super_admin",
+  }).firestore();
+  const claimOnlySuperDb = testEnv.authenticatedContext("claim_only_uid", {
+    admin: true,
+    adminRole: "super_admin",
+  }).firestore();
+  const mismatchedAdminDb = testEnv.authenticatedContext("mismatch_uid", {
+    admin: true,
+    adminRole: "moderator",
   }).firestore();
   const supportDb = testEnv.authenticatedContext("support_claim_uid", {
     admin: true,
     adminRole: "support_agent",
   }).firestore();
+  const docOnlyAdminDb = testEnv.authenticatedContext("doc_only_uid").firestore();
   const normalDb = testEnv.authenticatedContext(BOB_UID).firestore();
 
-  // Super Admin authorized purely via custom claims can read & manage /admins and app settings
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await db.collection("admins").doc("super_claim_uid").set({
+      uid: "super_claim_uid",
+      role: "super_admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+      updatedAt: pastTimestamp(),
+    });
+    await db.collection("admins").doc("mismatch_uid").set({
+      uid: "mismatch_uid",
+      role: "super_admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+    await db.collection("admins").doc("doc_only_uid").set({
+      uid: "doc_only_uid",
+      role: "admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+  });
+
+  // Claim-only, doc-only, and mismatched-role admins are all DENIED
+  for (const deniedDb of [claimOnlySuperDb, docOnlyAdminDb, mismatchedAdminDb, normalDb]) {
+    await assertFails(deniedDb.collection("admins").get());
+    await assertFails(
+      deniedDb.collection("admin_settings").doc("app_config").set({
+        appName: "PulseChat",
+        maintenanceMode: true,
+        registrationEnabled: true,
+        updatedByUid: "bad_actor",
+        updatedAt: pastTimestamp(),
+      })
+    );
+  }
+
+  // Dual-verified Super Admin can manage /admins and app settings
   await assertSucceeds(
     superAdminDb.collection("admin_settings").doc("app_config").set({
       appName: "PulseChat",
@@ -1173,6 +1246,7 @@ test("Firebase Auth custom claims authorize admin roles cleanly and block suspen
       uid: "support_claim_uid",
       role: "support_agent",
       active: true,
+      status: "active",
       createdAt: pastTimestamp(),
       updatedAt: pastTimestamp(),
     })
@@ -1195,13 +1269,21 @@ test("Firebase Auth custom claims authorize admin roles cleanly and block suspen
     })
   );
 
-  // Normal user cannot write admin settings or read all admin roles
-  await assertFails(normalDb.collection("admins").get());
+  // Super Admin cannot demote, deactivate, or delete self
   await assertFails(
-    normalDb.collection("admin_settings").doc("app_config").update({
-      maintenanceMode: true,
+    superAdminDb.collection("admins").doc("super_claim_uid").update({
+      role: "admin",
       updatedAt: pastTimestamp(),
     })
+  );
+  await assertFails(
+    superAdminDb.collection("admins").doc("super_claim_uid").update({
+      active: false,
+      updatedAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    superAdminDb.collection("admins").doc("super_claim_uid").delete()
   );
 
   // Deactivating /admins/{uid} overrides claim access cleanly
@@ -1225,6 +1307,24 @@ test("Admin whitelist: super_admin-only CRUD with strict schema validation; norm
     admin: true,
     adminRole: "super_admin",
   }).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await db.collection("admins").doc("super_whitelist_uid").set({
+      uid: "super_whitelist_uid",
+      role: "super_admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+    await db.collection("admins").doc("regular_admin_uid").set({
+      uid: "regular_admin_uid",
+      role: "admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+  });
 
   // Super Admin creates valid UID and email whitelist entries
   await assertSucceeds(
@@ -1310,6 +1410,24 @@ test("Admin logs: authorized admins record immutable admin_logs entries; non-adm
     admin: true,
     adminRole: "admin",
   }).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await db.collection("admins").doc("mod_logger_uid").set({
+      uid: "mod_logger_uid",
+      role: "moderator",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+    await db.collection("admins").doc("other_admin_uid").set({
+      uid: "other_admin_uid",
+      role: "admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+  });
 
   // Moderator records user suspension and report resolution in admin_logs
   await assertSucceeds(
@@ -2185,6 +2303,168 @@ test("Message deletion: Delete for Me is self-scoped and preserves message for o
     })
   );
 });
+
+test("Messages create security: rejects server_managed_v1 and spoofed/incomplete memberUids; allows reversed exact memberUids set", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const chatId = "dm_sec_checks_1";
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).set({
+      type: "direct",
+      title: "Alice & Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      createdBy: ALICE_UID,
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Reject deprecated server_managed_v1 encryption mode on new messages
+  await assertFails(
+    aliceDb.collection("chats").doc(chatId).collection("messages").doc("m_server_mode").set({
+      chatId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID],
+      type: "text",
+      text: "Blocked server mode",
+      encryptionMode: "server_managed_v1",
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Reject missing member from denormalized memberUids
+  await assertFails(
+    aliceDb.collection("chats").doc(chatId).collection("messages").doc("m_missing_member").set({
+      chatId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID],
+      type: "text",
+      text: "Missing Bob",
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Reject spoofed extra member in denormalized memberUids
+  await assertFails(
+    aliceDb.collection("chats").doc(chatId).collection("messages").doc("m_spoof_member").set({
+      chatId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      type: "text",
+      text: "Extra Charlie",
+      createdAt: pastTimestamp(),
+    })
+  );
+
+  // Allow exact same memberUids set in reversed order + legacy_e2ee_v1 mode
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(chatId).collection("messages").doc("m_reversed_ok").set({
+      chatId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      memberUids: [BOB_UID, ALICE_UID],
+      type: "text",
+      text: "Ciphertext envelope",
+      encryptionMode: "legacy_e2ee_v1",
+      isEncrypted: true,
+      createdAt: pastTimestamp(),
+    })
+  );
+});
+
+test("Audit & security logs: admin_activity_logs and security_events enforce RBAC, anti-spoofing, and immutability", async () => {
+  const normalDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const modDb = testEnv.authenticatedContext("audit_mod_uid", {
+    admin: true,
+    adminRole: "moderator",
+  }).firestore();
+  const adminDb = testEnv.authenticatedContext("audit_admin_uid", {
+    admin: true,
+    adminRole: "admin",
+  }).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await db.collection("admins").doc("audit_mod_uid").set({
+      uid: "audit_mod_uid",
+      role: "moderator",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+    await db.collection("admins").doc("audit_admin_uid").set({
+      uid: "audit_admin_uid",
+      role: "admin",
+      active: true,
+      status: "active",
+      createdAt: pastTimestamp(),
+    });
+  });
+
+  // Valid admin_activity_logs create succeeds; role/UID spoof, update, delete fail
+  await assertSucceeds(
+    modDb.collection("admin_activity_logs").doc("act_1").set({
+      adminUid: "audit_mod_uid",
+      adminName: "Audit Mod",
+      adminRole: "moderator",
+      action: "REPORT_REVIEW",
+      targetType: "report",
+      targetId: "rep_1",
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    modDb.collection("admin_activity_logs").doc("act_spoof_role").set({
+      adminUid: "audit_mod_uid",
+      adminName: "Audit Mod",
+      adminRole: "super_admin",
+      action: "REPORT_REVIEW",
+      targetType: "report",
+      targetId: "rep_1",
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_activity_logs").doc("act_1").update({
+      action: "TAMPERED",
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_activity_logs").doc("act_1").delete()
+  );
+  await assertFails(normalDb.collection("admin_activity_logs").get());
+
+  // Valid security_events create succeeds; moderator cannot list; update/delete fail
+  await assertSucceeds(
+    modDb.collection("security_events").doc("sec_1").set({
+      eventType: "ADMIN_ACTION",
+      severity: "info",
+      description: "Reviewed report rep_1",
+      actorUid: "audit_mod_uid",
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertSucceeds(adminDb.collection("security_events").get());
+  await assertFails(modDb.collection("security_events").get());
+  await assertFails(normalDb.collection("security_events").get());
+  await assertFails(
+    modDb.collection("security_events").doc("sec_spoof").set({
+      eventType: "ADMIN_ACTION",
+      severity: "warning",
+      description: "Spoofed actor",
+      actorUid: "audit_admin_uid",
+      createdAt: pastTimestamp(),
+    })
+  );
+  await assertFails(
+    adminDb.collection("security_events").doc("sec_1").update({ severity: "critical" })
+  );
+  await assertFails(
+    adminDb.collection("security_events").doc("sec_1").delete()
+  );
+});
+
 
 
 

@@ -306,29 +306,15 @@ fun SharedMediaGallerySheet(
                                                 }
                                             }
                                     ) {
-                                        if (msg.mediaUrl.isNotBlank()) {
-                                            AsyncImage(
-                                                model = ImageRequest.Builder(context)
-                                                    .data(msg.mediaUrl)
-                                                    .crossfade(true)
-                                                    .build(),
-                                                contentDescription = "Shared media",
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            val bmp = remember(msg.mediaData) {
-                                                MediaUtils.decodeBase64ToBitmap(msg.mediaData)
-                                            }
-                                            if (bmp != null) {
-                                                Image(
-                                                    bitmap = bmp.asImageBitmap(),
-                                                    contentDescription = "Shared media",
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            }
-                                        }
+                                        EncryptedChatMediaImage(
+                                            msg = msg,
+                                            contentDescription = "Shared media",
+                                            contentScale = ContentScale.Crop,
+                                            accentColor = accentColor,
+                                            showLegacyBadge = true,
+                                            compactMode = true,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
                                         if (msg.messageType == MessageType.VIDEO) {
                                             Icon(
                                                 imageVector = Icons.Rounded.PlayCircle,

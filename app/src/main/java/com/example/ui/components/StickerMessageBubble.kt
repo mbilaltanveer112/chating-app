@@ -352,42 +352,16 @@ fun StickerMessageBubble(
                     )
                 }
 
-                msg.mediaUrl.isNotBlank() -> {
-                    SubcomposeAsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(msg.mediaUrl)
-                            .crossfade(true)
-                            .build(),
+                msg.mediaUrl.isNotBlank() || msg.isLockedEncryptedRemoteMedia -> {
+                    EncryptedChatMediaImage(
+                        msg = msg,
                         contentDescription = msg.text.ifBlank { "Sticker" },
                         contentScale = ContentScale.Fit,
-                        loading = {
-                            if (thumbBitmap != null) {
-                                Image(
-                                    bitmap = thumbBitmap.asImageBitmap(),
-                                    contentDescription = msg.text.ifBlank { "Sticker loading" },
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                CircularProgressIndicator(
-                                    color = effectiveAccent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        },
-                        error = {
-                            if (thumbBitmap != null) {
-                                Image(
-                                    bitmap = thumbBitmap.asImageBitmap(),
-                                    contentDescription = msg.text.ifBlank { "Sticker" },
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                StickerFallbackIcon(contentDescription = "Sticker")
-                            }
-                        },
+                        accentColor = effectiveAccent,
+                        fallbackBitmap = thumbBitmap,
+                        showLegacyBadge = false,
+                        compactMode = true,
+                        errorFallback = { StickerFallbackIcon(contentDescription = "Sticker") },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

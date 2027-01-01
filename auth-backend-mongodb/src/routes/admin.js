@@ -1107,8 +1107,13 @@ export function createAdminRouter({
 
       // Flagged accounts remain enabled and keep active sessions; only suspended accounts are disabled & revoked.
       const disableAccount = nextStatus === 'suspended';
+      let priorDisabled = null;
+      let authUpdated = false;
       try {
+        const existingAuthUser = await firebaseAuth.getUser(targetUid);
+        priorDisabled = Boolean(existingAuthUser.disabled);
         await firebaseAuth.updateUser(targetUid, { disabled: disableAccount });
+        authUpdated = true;
         if (disableAccount) {
           await firebaseAuth.revokeRefreshTokens(targetUid);
         }
@@ -1119,20 +1124,30 @@ export function createAdminRouter({
       }
 
       if (firestoreDb) {
-        const modRef = firestoreDb.collection('user_moderation').doc(targetUid);
-        const modSnap = await modRef.get().catch(() => null);
-        const payload = {
-          userId: targetUid,
-          status: nextStatus,
-          reason,
-          updatedByUid: adminActor.uid,
-          updatedByName: adminActor.displayName,
-          updatedAt: serverTimestamp()
-        };
-        if (modSnap && modSnap.exists) {
-          await modRef.update(payload);
-        } else {
-          await modRef.set({ ...payload, createdAt: serverTimestamp() });
+        try {
+          const modRef = firestoreDb.collection('user_moderation').doc(targetUid);
+          const modSnap = await modRef.get().catch(() => null);
+          const payload = {
+            userId: targetUid,
+            status: nextStatus,
+            reason,
+            updatedByUid: adminActor.uid,
+            updatedByName: adminActor.displayName,
+            updatedAt: serverTimestamp()
+          };
+          if (modSnap && modSnap.exists) {
+            await modRef.update(payload);
+          } else {
+            await modRef.set({ ...payload, createdAt: serverTimestamp() });
+          }
+        } catch (fsErr) {
+          if (authUpdated && priorDisabled !== null && priorDisabled !== disableAccount) {
+            await firebaseAuth.updateUser(targetUid, { disabled: priorDisabled }).catch(() => {});
+          }
+          console.error('[admin] Failed to persist user_moderation state:', fsErr?.message || fsErr);
+          return res.status(502).json({
+            error: 'Failed to synchronize moderation status to Firestore. Firebase Auth state was rolled back.'
+          });
         }
       }
 
@@ -1499,15 +1514,24 @@ export function createAdminRouter({
           for (const d of fsSnap.docs) {
             const data = d.data() || {};
             if (!map.has(d.id)) {
+              const isSuspended =
+                data.active === false ||
+                String(data.status || '').trim().toLowerCase() === 'suspended';
+              const createdMs = typeof data.createdAt?.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : Number(data.createdAtEpochMs || 0) || 0;
+              const lastLoginMs = typeof data.lastLoginAt?.toMillis === 'function'
+                ? data.lastLoginAt.toMillis()
+                : Number(data.lastLoginAtEpochMs || 0) || 0;
               map.set(d.id, {
                 uid: d.id,
                 username: data.username || d.id,
                 displayName: data.displayName || 'Admin',
                 email: '',
                 role: VALID_ADMIN_ROLES.has(data.role) ? data.role : 'admin',
-                status: data.active === false ? 'suspended' : 'active',
-                lastLoginAtEpochMs: 0,
-                createdAtEpochMs: 0
+                status: isSuspended ? 'suspended' : 'active',
+                lastLoginAtEpochMs: lastLoginMs,
+                createdAtEpochMs: createdMs
               });
             }
           }

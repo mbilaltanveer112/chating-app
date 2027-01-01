@@ -83,7 +83,8 @@ async function start() {
       smtpConfigured: isSmtpConfigured(),
       fcmPushEnabled: true,
       adminPanelEnabled: true,
-      serverManagedEncryptionConfigured: isMessageCryptoConfigured()
+      e2eeEnforced: true,
+      serverManagedEncryptionConfigured: false
     });
   });
 

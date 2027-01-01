@@ -274,7 +274,7 @@ data class AdminInspectedMessage(
     val replyToPreview: String = "",
     val createdAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
-    val encryptionMode: String = "server_managed_v1",
+    val encryptionMode: String = "e2ee_v1",
     val decryptionStatus: String = "decrypted",
     val migratedFromLegacy: Boolean = false,
     val hasMedia: Boolean = false,
@@ -294,7 +294,7 @@ data class AdminChatMessagesPage(
     val returnedCount: Int = 0,
     val hasMore: Boolean = false,
     val nextCursor: String? = null,
-    val encryptionPolicy: String = "server_managed_encryption",
+    val encryptionPolicy: String = "end_to_end_encrypted",
     val messages: List<AdminInspectedMessage> = emptyList()
 )
 

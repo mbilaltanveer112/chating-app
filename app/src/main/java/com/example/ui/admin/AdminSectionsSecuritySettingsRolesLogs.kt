@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.AddModerator
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
@@ -60,6 +61,7 @@ import com.example.data.model.AdminRole
 import com.example.data.model.AdminWhitelistEntry
 import com.example.data.model.DisappearingTimerOption
 import com.example.data.model.SecurityEventRecord
+import com.example.data.model.ServerAdminOverview
 import com.example.data.model.UserModerationRecord
 import com.example.ui.auth.AuthValidators
 import java.text.SimpleDateFormat
@@ -70,7 +72,9 @@ import java.util.Locale
 fun AdminSecurityPrivacySection(
     currentAdminRole: AdminRole,
     securityEvents: List<SecurityEventRecord>,
-    moderationMap: Map<String, UserModerationRecord>
+    moderationMap: Map<String, UserModerationRecord>,
+    serverOverview: ServerAdminOverview = ServerAdminOverview(),
+    onRefreshStatus: () -> Unit = {}
 ) {
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
     val flaggedCount = remember(moderationMap) { moderationMap.values.count { it.isFlagged } }
@@ -107,6 +111,41 @@ fun AdminSecurityPrivacySection(
                             style = MaterialTheme.typography.bodySmall,
                             color = AdminTokens.TextSecondary
                         )
+                    }
+                }
+            }
+        }
+
+        item {
+            val backendColor = if (serverOverview.backendReachable) AdminTokens.Emerald else AdminTokens.Amber
+            AdminPanelCard(accentBorder = backendColor.copy(alpha = 0.4f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Backend & Authorization Status",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = AdminTokens.TextPrimary
+                        )
+                        Text(
+                            text = serverOverview.backendMessage.ifBlank {
+                                if (serverOverview.backendReachable) "Connected to Admin backend" else "Checking backend connectivity..."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.TextSecondary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AdminStatusPill(
+                            label = if (serverOverview.backendReachable) "Online" else "Offline",
+                            color = backendColor
+                        )
+                        OutlinedButton(onClick = onRefreshStatus) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh status", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
@@ -226,28 +265,31 @@ fun AdminAppSettingsSection(
     settings: AdminAppSettings,
     onSaveSettings: (AdminAppSettings) -> Unit
 ) {
-    var appName by remember(settings) { mutableStateOf(settings.appName) }
-    var tagline by remember(settings) { mutableStateOf(settings.tagline) }
-    var maintenanceMode by remember(settings) { mutableStateOf(settings.maintenanceMode) }
-    var maintenanceMessage by remember(settings) { mutableStateOf(settings.maintenanceMessage) }
-    var registrationEnabled by remember(settings) { mutableStateOf(settings.registrationEnabled) }
-    var maxGroupSize by remember(settings) { mutableIntStateOf(settings.maxGroupSize) }
-    var defaultDisappearing by remember(settings) { mutableLongStateOf(settings.defaultDisappearingSeconds) }
-    var communityGuidelines by remember(settings) { mutableStateOf(settings.communityGuidelines) }
-    var privacyPolicy by remember(settings) { mutableStateOf(settings.privacyPolicy) }
-    var termsOfService by remember(settings) { mutableStateOf(settings.termsOfService) }
+    var appName by remember { mutableStateOf(settings.appName) }
+    var tagline by remember { mutableStateOf(settings.tagline) }
+    var maintenanceMode by remember { mutableStateOf(settings.maintenanceMode) }
+    var maintenanceMessage by remember { mutableStateOf(settings.maintenanceMessage) }
+    var registrationEnabled by remember { mutableStateOf(settings.registrationEnabled) }
+    var maxGroupSize by remember { mutableIntStateOf(settings.maxGroupSize) }
+    var defaultDisappearing by remember { mutableLongStateOf(settings.defaultDisappearingSeconds) }
+    var communityGuidelines by remember { mutableStateOf(settings.communityGuidelines) }
+    var privacyPolicy by remember { mutableStateOf(settings.privacyPolicy) }
+    var termsOfService by remember { mutableStateOf(settings.termsOfService) }
+    var isDirty by remember { mutableStateOf(false) }
 
     LaunchedEffect(settings) {
-        appName = settings.appName
-        tagline = settings.tagline
-        maintenanceMode = settings.maintenanceMode
-        maintenanceMessage = settings.maintenanceMessage
-        registrationEnabled = settings.registrationEnabled
-        maxGroupSize = settings.maxGroupSize
-        defaultDisappearing = settings.defaultDisappearingSeconds
-        communityGuidelines = settings.communityGuidelines
-        privacyPolicy = settings.privacyPolicy
-        termsOfService = settings.termsOfService
+        if (!isDirty) {
+            appName = settings.appName
+            tagline = settings.tagline
+            maintenanceMode = settings.maintenanceMode
+            maintenanceMessage = settings.maintenanceMessage
+            registrationEnabled = settings.registrationEnabled
+            maxGroupSize = settings.maxGroupSize
+            defaultDisappearing = settings.defaultDisappearingSeconds
+            communityGuidelines = settings.communityGuidelines
+            privacyPolicy = settings.privacyPolicy
+            termsOfService = settings.termsOfService
+        }
     }
 
     val canEdit = currentAdminRole.canEditAppSettings
@@ -277,7 +319,7 @@ fun AdminAppSettingsSection(
         AdminPanelCard {
             OutlinedTextField(
                 value = appName,
-                onValueChange = { appName = it },
+                onValueChange = { appName = it; isDirty = true },
                 enabled = canEdit,
                 label = { Text("App Name") },
                 singleLine = true,
@@ -285,7 +327,7 @@ fun AdminAppSettingsSection(
             )
             OutlinedTextField(
                 value = tagline,
-                onValueChange = { tagline = it },
+                onValueChange = { tagline = it; isDirty = true },
                 enabled = canEdit,
                 label = { Text("App Tagline") },
                 singleLine = true,
@@ -307,14 +349,14 @@ fun AdminAppSettingsSection(
                 Switch(
                     checked = maintenanceMode,
                     enabled = canEdit,
-                    onCheckedChange = { maintenanceMode = it },
+                    onCheckedChange = { maintenanceMode = it; isDirty = true },
                     modifier = Modifier.testTag("admin_maintenance_switch")
                 )
             }
             if (maintenanceMode) {
                 OutlinedTextField(
                     value = maintenanceMessage,
-                    onValueChange = { maintenanceMessage = it },
+                    onValueChange = { maintenanceMessage = it; isDirty = true },
                     enabled = canEdit,
                     label = { Text("Maintenance Banner Message") },
                     minLines = 2,
@@ -337,7 +379,7 @@ fun AdminAppSettingsSection(
                 Switch(
                     checked = registrationEnabled,
                     enabled = canEdit,
-                    onCheckedChange = { registrationEnabled = it }
+                    onCheckedChange = { registrationEnabled = it; isDirty = true }
                 )
             }
         }
@@ -350,7 +392,7 @@ fun AdminAppSettingsSection(
                     FilterChip(
                         selected = maxGroupSize == limit,
                         enabled = canEdit,
-                        onClick = { maxGroupSize = limit },
+                        onClick = { maxGroupSize = limit; isDirty = true },
                         label = { Text("$limit members") }
                     )
                 }
@@ -361,7 +403,7 @@ fun AdminAppSettingsSection(
                     FilterChip(
                         selected = defaultDisappearing == opt.seconds,
                         enabled = canEdit,
-                        onClick = { defaultDisappearing = opt.seconds },
+                        onClick = { defaultDisappearing = opt.seconds; isDirty = true },
                         label = { Text(opt.label) }
                     )
                 }
@@ -372,7 +414,7 @@ fun AdminAppSettingsSection(
             Text("Legal & Community Policies", style = MaterialTheme.typography.titleSmall, color = AdminTokens.TextPrimary)
             OutlinedTextField(
                 value = communityGuidelines,
-                onValueChange = { communityGuidelines = it },
+                onValueChange = { communityGuidelines = it; isDirty = true },
                 enabled = canEdit,
                 label = { Text("Community Guidelines") },
                 minLines = 2,
@@ -380,7 +422,7 @@ fun AdminAppSettingsSection(
             )
             OutlinedTextField(
                 value = privacyPolicy,
-                onValueChange = { privacyPolicy = it },
+                onValueChange = { privacyPolicy = it; isDirty = true },
                 enabled = canEdit,
                 label = { Text("Privacy Policy Summary") },
                 minLines = 2,
@@ -388,7 +430,7 @@ fun AdminAppSettingsSection(
             )
             OutlinedTextField(
                 value = termsOfService,
-                onValueChange = { termsOfService = it },
+                onValueChange = { termsOfService = it; isDirty = true },
                 enabled = canEdit,
                 label = { Text("Terms of Service") },
                 minLines = 2,
@@ -397,29 +439,63 @@ fun AdminAppSettingsSection(
         }
 
         if (canEdit) {
-            Button(
-                onClick = {
-                    onSaveSettings(
-                        settings.copy(
-                            appName = appName,
-                            tagline = tagline,
-                            maintenanceMode = maintenanceMode,
-                            maintenanceMessage = maintenanceMessage,
-                            registrationEnabled = registrationEnabled,
-                            maxGroupSize = maxGroupSize,
-                            defaultDisappearingSeconds = defaultDisappearing,
-                            communityGuidelines = communityGuidelines,
-                            privacyPolicy = privacyPolicy,
-                            termsOfService = termsOfService
-                        )
-                    )
-                },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("admin_save_settings_button")
+            if (isDirty) {
+                Text(
+                    text = "You have unsaved setting changes.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AdminTokens.Amber
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Save App Settings")
+                if (isDirty) {
+                    OutlinedButton(
+                        onClick = {
+                            appName = settings.appName
+                            tagline = settings.tagline
+                            maintenanceMode = settings.maintenanceMode
+                            maintenanceMessage = settings.maintenanceMessage
+                            registrationEnabled = settings.registrationEnabled
+                            maxGroupSize = settings.maxGroupSize
+                            defaultDisappearing = settings.defaultDisappearingSeconds
+                            communityGuidelines = settings.communityGuidelines
+                            privacyPolicy = settings.privacyPolicy
+                            termsOfService = settings.termsOfService
+                            isDirty = false
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(50.dp)
+                    ) {
+                        Text("Reset")
+                    }
+                }
+                Button(
+                    onClick = {
+                        onSaveSettings(
+                            settings.copy(
+                                appName = appName,
+                                tagline = tagline,
+                                maintenanceMode = maintenanceMode,
+                                maintenanceMessage = maintenanceMessage,
+                                registrationEnabled = registrationEnabled,
+                                maxGroupSize = maxGroupSize,
+                                defaultDisappearingSeconds = defaultDisappearing,
+                                communityGuidelines = communityGuidelines,
+                                privacyPolicy = privacyPolicy,
+                                termsOfService = termsOfService
+                            )
+                        )
+                        isDirty = false
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).height(50.dp).testTag("admin_save_settings_button")
+                ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Save App Settings")
+                }
             }
         }
     }
@@ -432,8 +508,12 @@ fun AdminRolesSection(
     currentAdminRole: AdminRole,
     isBackendConfigured: Boolean,
     adminAccounts: List<AdminAccountRecord>,
+    adminRolesLoading: Boolean = false,
+    adminRolesError: String? = null,
+    onRefreshRoles: () -> Unit = {},
     whitelistEntries: List<AdminWhitelistEntry> = emptyList(),
     whitelistLoading: Boolean = false,
+    whitelistError: String? = null,
     onRefreshWhitelist: () -> Unit = {},
     onAddWhitelistEntry: (
         email: String,
@@ -468,19 +548,42 @@ fun AdminRolesSection(
                 title = "Admin Roles",
                 subtitle = "Role-based access control • Only Super Admin can create, modify, or revoke roles",
                 trailing = {
-                    if (currentAdminRole.canManageRoles) {
-                        Button(
-                            onClick = { showCreateDialog = true },
-                            enabled = isBackendConfigured,
-                            modifier = Modifier.testTag("admin_create_role_button")
-                        ) {
-                            Icon(Icons.Rounded.AddModerator, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Add Admin")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (currentAdminRole.canViewSecurityEvents && isBackendConfigured) {
+                            OutlinedButton(
+                                onClick = onRefreshRoles,
+                                enabled = !adminRolesLoading,
+                                modifier = Modifier.testTag("admin_roles_refresh_button")
+                            ) {
+                                Text(if (adminRolesLoading) "..." else "Refresh")
+                            }
+                        }
+                        if (currentAdminRole.canManageRoles) {
+                            Button(
+                                onClick = { showCreateDialog = true },
+                                enabled = isBackendConfigured,
+                                modifier = Modifier.testTag("admin_create_role_button")
+                            ) {
+                                Icon(Icons.Rounded.AddModerator, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Add Admin")
+                            }
                         }
                     }
                 }
             )
+        }
+
+        if (!adminRolesError.isNullOrBlank()) {
+            item {
+                AdminPanelCard(accentBorder = AdminTokens.Rose.copy(alpha = 0.5f)) {
+                    Text(
+                        text = "Role sync error: $adminRolesError",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdminTokens.Rose
+                    )
+                }
+            }
         }
 
         if (currentAdminRole.canManageRoles && !isBackendConfigured) {
@@ -488,6 +591,16 @@ fun AdminRolesSection(
                 AdminPanelCard(accentBorder = AdminTokens.Amber.copy(alpha = 0.5f)) {
                     Text(
                         text = "Creating password-backed admin accounts requires AUTH_BACKEND_BASE_URL to be configured.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AdminTokens.Amber
+                    )
+                }
+            }
+        } else if (!currentAdminRole.canManageRoles) {
+            item {
+                AdminPanelCard(accentBorder = AdminTokens.Amber.copy(alpha = 0.45f)) {
+                    Text(
+                        text = "Read-only view: Only a verified Super Admin can create, modify, revoke roles, or manage the admin whitelist.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AdminTokens.Amber
                     )
@@ -659,6 +772,13 @@ fun AdminRolesSection(
                         }
                     }
 
+                    if (!whitelistError.isNullOrBlank()) {
+                        Text(
+                            text = "Whitelist error: $whitelistError",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AdminTokens.Rose
+                        )
+                    }
                     if (!isBackendConfigured) {
                         Text(
                             text = "Connect AUTH_BACKEND_BASE_URL to manage whitelist entries securely.",
@@ -1021,22 +1141,53 @@ private fun AddWhitelistEntryDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AdminActivityLogsSection(
     activityLogs: List<AdminActivityLog>
 ) {
     var search by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("all") }
     val dateFmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm:ss", Locale.getDefault()) }
 
-    val filtered = remember(activityLogs, search) {
+    val categories = remember {
+        listOf(
+            "all" to "All",
+            "auth" to "Auth",
+            "user" to "Users",
+            "report" to "Reports",
+            "role" to "Roles",
+            "whitelist" to "Whitelist",
+            "notification" to "Alerts",
+            "settings" to "Settings",
+            "block" to "Blocks"
+        )
+    }
+
+    val filtered = remember(activityLogs, search, category) {
         val q = search.trim().lowercase(Locale.US)
-        if (q.isEmpty()) activityLogs
-        else activityLogs.filter { log ->
-            log.action.lowercase(Locale.US).contains(q) ||
+        activityLogs.filter { log ->
+            val actionLower = log.action.lowercase(Locale.US)
+            val targetLower = log.targetType.lowercase(Locale.US)
+            val matchesCategory = when (category) {
+                "all" -> true
+                "auth" -> actionLower.contains("login") || actionLower.contains("logout") || actionLower.contains("auth")
+                "user" -> targetLower.contains("user") || actionLower.startsWith("user_")
+                "report" -> targetLower.contains("report") || actionLower.startsWith("report_")
+                "role" -> targetLower.contains("admin") || actionLower.contains("role")
+                "whitelist" -> actionLower.contains("whitelist") || targetLower.contains("whitelist")
+                "notification" -> actionLower.contains("notification") || targetLower.contains("notification")
+                "settings" -> actionLower.contains("setting") || targetLower.contains("setting")
+                "block" -> actionLower.contains("block") || targetLower.contains("block")
+                else -> true
+            }
+            val matchesSearch = q.isEmpty() ||
+                actionLower.contains(q) ||
                 log.adminName.lowercase(Locale.US).contains(q) ||
                 log.adminUid.lowercase(Locale.US).contains(q) ||
                 log.targetId.lowercase(Locale.US).contains(q) ||
                 log.details.lowercase(Locale.US).contains(q)
+            matchesCategory && matchesSearch
         }
     }
 
@@ -1063,6 +1214,22 @@ fun AdminActivityLogsSection(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth().testTag("admin_activity_search")
             )
+        }
+
+        item {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                categories.forEach { (key, label) ->
+                    FilterChip(
+                        selected = category == key,
+                        onClick = { category = key },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("admin_activity_filter_$key")
+                    )
+                }
+            }
         }
 
         if (filtered.isEmpty()) {

@@ -311,7 +311,7 @@ private fun AdminSidebarContent(
                     IconButton(
                         onClick = onToggleCollapse,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("admin_sidebar_collapse_button")
                     ) {
                         Icon(

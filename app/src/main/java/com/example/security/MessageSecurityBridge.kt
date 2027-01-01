@@ -36,6 +36,7 @@ class MessageSecurityBridge {
                     text = "",
                     mediaData = "",
                     mediaUrl = "",
+                    encryptedMediaDescriptor = null,
                     decryptionError = ""
                 )
             }
@@ -90,6 +91,7 @@ class MessageSecurityBridge {
                     text = cached.text,
                     mediaData = cached.mediaData.ifBlank { msg.mediaData },
                     replyToPreview = cached.replyToPreview.ifBlank { msg.replyToPreview },
+                    encryptedMediaDescriptor = cached.storageMediaDescriptor,
                     decryptionError = ""
                 )
             }
@@ -140,6 +142,7 @@ class MessageSecurityBridge {
                     text = decrypted.text,
                     mediaData = decrypted.mediaData.ifBlank { msg.mediaData },
                     replyToPreview = decrypted.replyToPreview.ifBlank { msg.replyToPreview },
+                    encryptedMediaDescriptor = decrypted.storageMediaDescriptor,
                     decryptionError = ""
                 )
             } else {
@@ -150,12 +153,14 @@ class MessageSecurityBridge {
                         text = sessionFallback.text,
                         mediaData = sessionFallback.mediaData.ifBlank { msg.mediaData },
                         replyToPreview = sessionFallback.replyToPreview.ifBlank { msg.replyToPreview },
+                        encryptedMediaDescriptor = sessionFallback.storageMediaDescriptor,
                         decryptionError = ""
                     )
                 } else {
                     msg.copy(
                         isEncrypted = true,
                         text = "",
+                        encryptedMediaDescriptor = null,
                         decryptionError = "Encrypted on another device or previous session."
                     )
                 }
@@ -169,7 +174,8 @@ class MessageSecurityBridge {
         messageId: String,
         text: String,
         mediaData: String = "",
-        replyToPreview: String = ""
+        replyToPreview: String = "",
+        storageMediaDescriptor: EncryptedMediaDescriptor? = null
     ) {
         if (messageId.isBlank()) return
         if (sentInSessionCache.size > MAX_CACHE_ENTRIES) {
@@ -178,7 +184,8 @@ class MessageSecurityBridge {
         sentInSessionCache[messageId] = DecryptedMessageContent(
             text = text,
             mediaData = mediaData,
-            replyToPreview = replyToPreview
+            replyToPreview = replyToPreview,
+            storageMediaDescriptor = storageMediaDescriptor
         )
     }
 
@@ -212,11 +219,13 @@ class MessageSecurityBridge {
             key.startsWith("$messageId|") || key.startsWith("srv|$messageId|")
         }
         keysToRemove.forEach { decryptedCache.remove(it) }
+        EncryptedMediaLoader.evictMessage(messageId)
     }
 
     fun clearCache() {
         decryptedCache.clear()
         sentInSessionCache.clear()
+        EncryptedMediaLoader.clearMemoryCache()
     }
 
     private companion object {

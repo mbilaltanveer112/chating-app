@@ -105,6 +105,7 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.ChatRoom
 import com.example.data.model.MessageType
 import com.example.data.model.PublicProfile
+import com.example.ui.components.EncryptedChatMediaImage
 import com.example.ui.components.GroupInviteQrSheet
 import com.example.ui.components.LeaveGroupDialog
 import com.example.ui.components.LinkExtractor
@@ -544,29 +545,15 @@ fun ChatInfoScreen(
                                             .size(72.dp)
                                             .clickable { onOpenImage(imgMsg) }
                                     ) {
-                                        if (imgMsg.mediaUrl.isNotBlank()) {
-                                            AsyncImage(
-                                                model = ImageRequest.Builder(context)
-                                                    .data(imgMsg.mediaUrl)
-                                                    .crossfade(true)
-                                                    .build(),
-                                                contentDescription = imgMsg.displayText.ifBlank { "Shared media" },
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            val bmp = remember(imgMsg.mediaData) {
-                                                MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
-                                            }
-                                            if (bmp != null) {
-                                                Image(
-                                                    bitmap = bmp.asImageBitmap(),
-                                                    contentDescription = imgMsg.displayText.ifBlank { "Shared media" },
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            }
-                                        }
+                                        EncryptedChatMediaImage(
+                                            msg = imgMsg,
+                                            contentDescription = imgMsg.displayText.ifBlank { "Shared media" },
+                                            contentScale = ContentScale.Crop,
+                                            accentColor = accentColor,
+                                            showLegacyBadge = true,
+                                            compactMode = true,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
                                     }
                                 }
                             }

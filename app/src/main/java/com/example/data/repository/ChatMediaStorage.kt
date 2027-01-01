@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.security.EncryptedMediaCrypto
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -48,6 +49,39 @@ interface ChatMediaStorage {
         mimeType: String = "image/jpeg",
         onProgress: (Float) -> Unit = {}
     ): Result<UploadedChatMedia>
+
+    suspend fun uploadChatImage(
+        chatId: String,
+        messageId: String,
+        imageBytes: ByteArray,
+        mimeType: String = "image/jpeg",
+        memberUids: List<String>,
+        onProgress: (Float) -> Unit = {}
+    ): Result<UploadedChatMedia> = uploadChatImage(
+        chatId = chatId,
+        messageId = messageId,
+        imageBytes = imageBytes,
+        mimeType = mimeType,
+        memberUids = memberUids,
+        isEncryptedCiphertext = false,
+        onProgress = onProgress
+    )
+
+    suspend fun uploadChatImage(
+        chatId: String,
+        messageId: String,
+        imageBytes: ByteArray,
+        mimeType: String = "image/jpeg",
+        memberUids: List<String>,
+        isEncryptedCiphertext: Boolean,
+        onProgress: (Float) -> Unit = {}
+    ): Result<UploadedChatMedia> = uploadChatImage(
+        chatId = chatId,
+        messageId = messageId,
+        imageBytes = imageBytes,
+        mimeType = mimeType,
+        onProgress = onProgress
+    )
 
     suspend fun deleteMediaByPath(storagePath: String): Result<Unit>
 }
@@ -119,6 +153,40 @@ class FirebaseChatStorageRepository(
         imageBytes: ByteArray,
         mimeType: String,
         onProgress: (Float) -> Unit
+    ): Result<UploadedChatMedia> = uploadChatImage(
+        chatId = chatId,
+        messageId = messageId,
+        imageBytes = imageBytes,
+        mimeType = mimeType,
+        memberUids = emptyList(),
+        onProgress = onProgress
+    )
+
+    override suspend fun uploadChatImage(
+        chatId: String,
+        messageId: String,
+        imageBytes: ByteArray,
+        mimeType: String,
+        memberUids: List<String>,
+        onProgress: (Float) -> Unit
+    ): Result<UploadedChatMedia> = uploadChatImage(
+        chatId = chatId,
+        messageId = messageId,
+        imageBytes = imageBytes,
+        mimeType = mimeType,
+        memberUids = memberUids,
+        isEncryptedCiphertext = false,
+        onProgress = onProgress
+    )
+
+    override suspend fun uploadChatImage(
+        chatId: String,
+        messageId: String,
+        imageBytes: ByteArray,
+        mimeType: String,
+        memberUids: List<String>,
+        isEncryptedCiphertext: Boolean,
+        onProgress: (Float) -> Unit
     ): Result<UploadedChatMedia> = try {
         val uid = authProvider().currentUser?.uid
             ?: throw IllegalStateException("Please sign in before sending images.")
@@ -128,28 +196,61 @@ class FirebaseChatStorageRepository(
         require(imageBytes.size <= MAX_UPLOAD_BYTES) {
             "Image exceeds the maximum upload size of ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB"
         }
+        // Hard invariant: never upload plaintext image bytes when ciphertext mode is required.
+        if (isEncryptedCiphertext) {
+            require(EncryptedMediaCrypto.isEncryptedMediaPayload(imageBytes)) {
+                "Refusing to upload unencrypted media bytes in encrypted mode."
+            }
+            require(!EncryptedMediaCrypto.hasPlaintextImageHeader(imageBytes)) {
+                "Refusing to upload plaintext image header in encrypted mode."
+            }
+        }
+
+        val normalizedMime = when (mimeType.trim().lowercase()) {
+            "image/png" -> "image/png"
+            "image/webp" -> "image/webp"
+            else -> "image/jpeg"
+        }
+        val extension = when (normalizedMime) {
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            else -> "jpg"
+        }
 
         val storage = storageProvider()
         if (!ensureBucketProvisioned(storage)) {
             throw StorageBucketUnavailableException("Cloud Storage bucket is not provisioned.")
         }
 
-        val extension = when {
-            mimeType.equals("image/png", ignoreCase = true) -> "png"
-            mimeType.equals("image/webp", ignoreCase = true) -> "webp"
-            else -> "jpg"
-        }
         val cleanChatId = sanitizePathSegment(chatId)
         val cleanMessageId = sanitizePathSegment(messageId)
         val storagePath = "chat_media/$cleanChatId/$cleanMessageId.$extension"
         val ref = storage.reference.child(storagePath)
 
-        val metadata = StorageMetadata.Builder()
-            .setContentType(mimeType.ifBlank { "image/jpeg" })
+        val cleanMemberUids = (memberUids + uid)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.matches(SAFE_UID_REGEX) }
+            .distinct()
+            .sorted()
+            .take(20)
+            .joinToString(",")
+
+        val metadataBuilder = StorageMetadata.Builder()
+            // Keeps compatibility with currently deployed storage.rules until application/octet-stream rule is deployed;
+            // the uploaded bytes themselves are strictly PCEM1 AES-256-GCM ciphertext when isEncryptedCiphertext is true.
+            .setContentType(normalizedMime)
             .setCustomMetadata("chatId", cleanChatId)
             .setCustomMetadata("messageId", cleanMessageId)
             .setCustomMetadata("senderId", uid)
-            .build()
+            .setCustomMetadata("memberUids", cleanMemberUids)
+        if (isEncryptedCiphertext) {
+            metadataBuilder
+                .setCustomMetadata("e2ee", "true")
+                .setCustomMetadata("encAlg", "AES-256-GCM")
+                .setCustomMetadata("encVer", EncryptedMediaCrypto.FORMAT_VERSION.toString())
+                .setCustomMetadata("origMime", normalizedMime)
+        }
+        val metadata = metadataBuilder.build()
 
         onProgress(0.05f)
         val uploadTask = ref.putBytes(imageBytes, metadata)
@@ -230,6 +331,7 @@ class FirebaseChatStorageRepository(
     companion object {
         const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024 // 10 MB
         private const val BUCKET_RETRY_COOLDOWN_MS = 30 * 60_000L
+        private val SAFE_UID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         @Volatile
         private var sharedBucketUnavailableUntilMs: Long = 0L

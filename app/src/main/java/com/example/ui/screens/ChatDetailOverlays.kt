@@ -49,6 +49,8 @@ import com.example.ui.components.ScheduleMessageBottomSheet
 import com.example.ui.components.ScheduledMessagesQueueSheet
 import com.example.ui.components.SharedMediaGallerySheet
 import com.example.ui.components.ViewOncePhotoViewerDialog
+import com.example.security.EncryptedMediaLoader
+import com.example.security.EncryptedMediaRequest
 import com.example.ui.viewmodel.PulseChatViewModel
 import com.example.util.MediaUtils
 import kotlinx.coroutines.CoroutineScope
@@ -126,9 +128,11 @@ internal fun ChatDetailOverlays(
     onDismissViewOnceViewer: () -> Unit,
     viewerBitmap: Bitmap?,
     viewerImageUrl: String?,
+    viewerEncryptedRequest: EncryptedMediaRequest? = null,
+    viewerIsLegacyUnencrypted: Boolean = false,
     viewerCaption: String,
     viewerIsAi: Boolean,
-    onOpenImageViewer: (Bitmap?, String?, String, Boolean) -> Unit,
+    onOpenImageViewer: (Bitmap?, String?, String, Boolean, EncryptedMediaRequest?, Boolean) -> Unit,
     onDismissImageViewer: () -> Unit,
     forwardingMessage: ChatMessage?,
     onConfirmForward: (ChatRoom) -> Unit,
@@ -459,18 +463,23 @@ internal fun ChatDetailOverlays(
 
     val fsBmp = viewerBitmap
     val fsUrl = viewerImageUrl
-    if (fsBmp != null || !fsUrl.isNullOrBlank()) {
+    val fsEnc = viewerEncryptedRequest
+    if (fsBmp != null || !fsUrl.isNullOrBlank() || fsEnc != null) {
         FullScreenImageDialog(
             bitmap = fsBmp,
-            imageUrl = fsUrl,
+            imageUrl = if (fsEnc != null) null else fsUrl,
+            encryptedRequest = fsEnc,
+            isLegacyUnencrypted = viewerIsLegacyUnencrypted,
             caption = viewerCaption,
             isAiImage = viewerIsAi,
             onDismiss = onDismissImageViewer,
             onSaveToGallery = {
                 scope.launch {
-                    val resolvedBmp = fsBmp ?: fsUrl?.let { MediaUtils.downloadUrlToBitmap(it) }
+                    val resolvedBmp = fsBmp
+                        ?: fsEnc?.let { EncryptedMediaLoader.loadDecryptedBitmap(it) }
+                        ?: fsUrl?.let { MediaUtils.downloadUrlToBitmap(it) }
                     if (resolvedBmp == null) {
-                        onNotify("Unable to download photo for saving")
+                        onNotify("Unable to decrypt or download photo for saving")
                     } else {
                         MediaUtils.saveBitmapToGallery(context, resolvedBmp)
                             .onSuccess { onNotify("Saved to Photos/PulseChat") }
@@ -557,13 +566,45 @@ internal fun ChatDetailOverlays(
                 scrollToMessage(target.id)
             },
             onOpenImage = { imgMsg ->
-                onDismissSharedMediaSheet()
-                if (imgMsg.mediaUrl.isNotBlank()) {
-                    onOpenImageViewer(null, imgMsg.mediaUrl, imgMsg.displayText, imgMsg.messageType == MessageType.AI_IMAGE)
+                if (imgMsg.isLockedEncryptedRemoteMedia) {
+                    onNotify("Encrypted media key unavailable on this device")
                 } else {
-                    val bmp = MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
-                    if (bmp != null) {
-                        onOpenImageViewer(bmp, null, imgMsg.displayText, imgMsg.messageType == MessageType.AI_IMAGE)
+                    onDismissSharedMediaSheet()
+                    val encReq = EncryptedMediaRequest.fromMessage(imgMsg)
+                    when {
+                        encReq != null -> {
+                            onOpenImageViewer(
+                                null,
+                                null,
+                                imgMsg.displayText,
+                                imgMsg.messageType == MessageType.AI_IMAGE,
+                                encReq,
+                                false
+                            )
+                        }
+                        imgMsg.mediaUrl.isNotBlank() -> {
+                            onOpenImageViewer(
+                                null,
+                                imgMsg.mediaUrl,
+                                imgMsg.displayText,
+                                imgMsg.messageType == MessageType.AI_IMAGE,
+                                null,
+                                imgMsg.isLegacyUnencryptedRemoteMedia
+                            )
+                        }
+                        else -> {
+                            val bmp = MediaUtils.decodeBase64ToBitmap(imgMsg.mediaData)
+                            if (bmp != null) {
+                                onOpenImageViewer(
+                                    bmp,
+                                    null,
+                                    imgMsg.displayText,
+                                    imgMsg.messageType == MessageType.AI_IMAGE,
+                                    null,
+                                    false
+                                )
+                            }
+                        }
                     }
                 }
             },

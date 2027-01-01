@@ -306,7 +306,7 @@ data class AdminInspectedMessageDto(
     @field:Json(name = "replyToPreview") val replyToPreview: String = "",
     @field:Json(name = "createdAtEpochMs") val createdAtEpochMs: Long = 0L,
     @field:Json(name = "deleted") val deleted: Boolean = false,
-    @field:Json(name = "encryptionMode") val encryptionMode: String = "server_managed_v1",
+    @field:Json(name = "encryptionMode") val encryptionMode: String = "e2ee_v1",
     @field:Json(name = "decryptionStatus") val decryptionStatus: String = "decrypted",
     @field:Json(name = "migratedFromLegacy") val migratedFromLegacy: Boolean = false,
     @field:Json(name = "hasMedia") val hasMedia: Boolean = false,
@@ -327,7 +327,7 @@ data class AdminChatMessagesResponseDto(
     @field:Json(name = "returnedCount") val returnedCount: Int = 0,
     @field:Json(name = "hasMore") val hasMore: Boolean = false,
     @field:Json(name = "nextCursor") val nextCursor: String? = null,
-    @field:Json(name = "encryptionPolicy") val encryptionPolicy: String = "server_managed_encryption",
+    @field:Json(name = "encryptionPolicy") val encryptionPolicy: String = "end_to_end_encrypted",
     @field:Json(name = "messages") val messages: List<AdminInspectedMessageDto> = emptyList()
 )
 

@@ -395,12 +395,14 @@ fun AdminMessagesChatsSection(
     reports: List<UserReport>,
     paginatedChats: AdminChatsPage = AdminChatsPage(),
     paginatedChatsLoading: Boolean = false,
+    chatsError: String? = null,
     isBackendConfigured: Boolean = false,
-    onSearchServerChats: ((search: String, reset: Boolean) -> Unit)? = null,
+    onSearchServerChats: ((search: String, typeFilter: String, reset: Boolean) -> Unit)? = null,
     onInspectChatSummary: (suspend (ChatRoom) -> AdminChatSummary)? = null,
     onOpenReportInModeration: () -> Unit
 ) {
     var search by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf("all") } // all | direct | group
     var tab by remember { mutableStateOf("metadata") } // metadata | reported_evidence
     var inspectedRoom by remember { mutableStateOf<ChatRoom?>(null) }
     var inspectedSummary by remember { mutableStateOf<AdminChatSummary?>(null) }
@@ -436,14 +438,20 @@ fun AdminMessagesChatsSection(
         onSearchServerChats != null &&
         (paginatedChats.scannedCount > 0 || paginatedChats.chats.isNotEmpty() || paginatedChatsLoading)
 
-    val filteredChats = remember(chats, search) {
+    val filteredChats = remember(chats, search, typeFilter) {
         val q = search.trim().lowercase(Locale.US)
-        if (q.isEmpty()) chats
-        else chats.filter { room ->
-            room.id.lowercase(Locale.US).contains(q) ||
+        chats.filter { room ->
+            val matchesType = when (typeFilter) {
+                "direct" -> !room.isGroup
+                "group" -> room.isGroup
+                else -> true
+            }
+            val matchesSearch = q.isEmpty() ||
+                room.id.lowercase(Locale.US).contains(q) ||
                 room.title.lowercase(Locale.US).contains(q) ||
                 room.memberUids.any { it.lowercase(Locale.US).contains(q) } ||
                 room.memberNames.values.any { it.lowercase(Locale.US).contains(q) }
+            matchesType && matchesSearch
         }
     }
 
@@ -517,6 +525,19 @@ fun AdminMessagesChatsSection(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().testTag("admin_chats_search")
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("all" to "All", "direct" to "Direct", "group" to "Groups").forEach { (key, label) ->
+                            FilterChip(
+                                selected = typeFilter == key,
+                                onClick = {
+                                    typeFilter = key
+                                    onSearchServerChats?.invoke(search, key, true)
+                                },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("admin_chats_type_$key")
+                            )
+                        }
+                    }
                     if (isBackendConfigured && onSearchServerChats != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -535,11 +556,36 @@ fun AdminMessagesChatsSection(
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedButton(
-                                onClick = { onSearchServerChats(search, true) },
+                                onClick = { onSearchServerChats(search, typeFilter, true) },
                                 enabled = !paginatedChatsLoading,
                                 modifier = Modifier.testTag("admin_chats_search_server")
                             ) {
                                 Text("Search All")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!chatsError.isNullOrBlank()) {
+                item {
+                    AdminPanelCard(accentBorder = AdminTokens.Rose.copy(alpha = 0.5f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = chatsError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AdminTokens.Rose,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = { onSearchServerChats?.invoke(search, typeFilter, true) },
+                                enabled = !paginatedChatsLoading
+                            ) {
+                                Text("Retry")
                             }
                         }
                     }
@@ -579,7 +625,7 @@ fun AdminMessagesChatsSection(
                     if (paginatedChats.hasMore) {
                         item {
                             OutlinedButton(
-                                onClick = { onSearchServerChats?.invoke(search, false) },
+                                onClick = { onSearchServerChats?.invoke(search, typeFilter, false) },
                                 enabled = !paginatedChatsLoading,
                                 modifier = Modifier.fillMaxWidth().testTag("admin_chats_load_more")
                             ) {
